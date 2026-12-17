@@ -19,6 +19,7 @@ use discovery::discover_test_files;
 use planner::build_plan;
 use runner::{is_cancelled, run_plan, PytestCmd, RunConfig, RunOutcome, ShardResult};
 
+#[derive(Debug)]
 struct CliOptions {
     root: PathBuf,
     search_paths: Vec<PathBuf>,
@@ -308,97 +309,74 @@ where
     let mut extra_pytest_args = Vec::new();
 
     while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "-h" | "--help" => {
+        if arg == "--" {
+            extra_pytest_args.extend(args);
+            break;
+        }
+        if let Some(raw) = arg.strip_prefix("-j").filter(|r| !r.is_empty()) {
+            let val = raw.strip_prefix('=').unwrap_or(raw);
+            jobs = parse_jobs_value(val)?;
+            continue;
+        }
+
+        let (flag, inline_val) = if arg.starts_with("--") {
+            match arg.split_once('=') {
+                Some((f, v)) => (f, Some(v)),
+                None => (arg.as_str(), None),
+            }
+        } else {
+            (arg.as_str(), None)
+        };
+
+        match flag {
+            "-h" | "--help" if inline_val.is_none() => {
                 print_help();
                 return Ok(None);
             }
-            "--" => {
-                extra_pytest_args.extend(args);
-                break;
-            }
             "-j" | "--jobs" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "missing value for --jobs".to_string())?;
+                let val = take_flag_value("--jobs", inline_val, &mut args)?;
                 jobs = parse_jobs_value(&val)?;
             }
             "--root" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "missing value for --root".to_string())?;
+                let val = take_flag_value("--root", inline_val, &mut args)?;
                 raw_root = PathBuf::from(val);
             }
-            "--changed" => {
+            "--changed" if inline_val.is_none() => {
                 changed = true;
             }
             "--base" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "missing value for --base".to_string())?;
+                let val = take_flag_value("--base", inline_val, &mut args)?;
                 base_ref = Some(val);
                 changed = true;
             }
             "--serial-pattern" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "missing value for --serial-pattern".to_string())?;
+                let val = take_flag_value("--serial-pattern", inline_val, &mut args)?;
                 serial_patterns.push(val);
             }
             "--pytest" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "missing value for --pytest".to_string())?;
+                let val = take_flag_value("--pytest", inline_val, &mut args)?;
                 pytest_cmd = Some(parse_pytest_cmd(&val)?);
             }
             "--cache-file" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "missing value for --cache-file".to_string())?;
+                let val = take_flag_value("--cache-file", inline_val, &mut args)?;
                 cache_file_override = Some(PathBuf::from(val));
             }
-            "--no-cache" => {
+            "--no-cache" if inline_val.is_none() => {
                 use_cache = false;
             }
-            "--dry-run" => {
+            "--dry-run" if inline_val.is_none() => {
                 dry_run = true;
             }
-            "-v" | "--verbose" => {
+            "-v" | "--verbose" if inline_val.is_none() => {
                 verbose = true;
             }
-            other if other.starts_with("-j") && other.len() > 2 => {
-                let raw = &other[2..];
-                let val = raw.strip_prefix('=').unwrap_or(raw);
-                jobs = parse_jobs_value(val)?;
-            }
-            other if other.starts_with("--") && other.contains('=') => {
-                let Some((flag, val)) = other.split_once('=') else {
-                    unreachable!();
-                };
-                match flag {
-                    "--jobs" => jobs = parse_jobs_value(val)?,
-                    "--root" => raw_root = PathBuf::from(val),
-                    "--base" => {
-                        base_ref = Some(val.to_string());
-                        changed = true;
-                    }
-                    "--serial-pattern" => serial_patterns.push(val.to_string()),
-                    "--pytest" => pytest_cmd = Some(parse_pytest_cmd(val)?),
-                    "--cache-file" => cache_file_override = Some(PathBuf::from(val)),
-                    _ => {
-                        return Err(format!(
-                            "unknown option '{other}' (pass extra pytest flags after `--`)"
-                        ));
-                    }
-                }
-            }
-            other if other.starts_with('-') => {
+            _ if arg.starts_with('-') => {
                 return Err(format!(
-                    "unknown option '{other}' (pass extra pytest flags after `--`)"
+                    "unknown option '{arg}' (pass extra pytest flags after `--`)"
                 ));
             }
-            path_arg => {
-                search_paths.push(PathBuf::from(path_arg));
+            _ => {
+                search_paths.push(PathBuf::from(arg));
             }
         }
     }
@@ -423,6 +401,26 @@ where
         verbose,
         extra_pytest_args,
     }))
+}
+
+fn take_flag_value<I>(
+    flag: &str,
+    inline_val: Option<&str>,
+    args: &mut I,
+) -> Result<String, String>
+where
+    I: Iterator<Item = String>,
+{
+    let val = match inline_val {
+        Some(v) => v.to_string(),
+        None => args
+            .next()
+            .ok_or_else(|| format!("missing value for {flag}"))?,
+    };
+    if val.trim().is_empty() {
+        return Err(format!("missing value for {flag}"));
+    }
+    Ok(val)
 }
 
 fn parse_jobs_value(val: &str) -> Result<usize, String> {
@@ -610,8 +608,7 @@ mod tests {
     fn parse_args_from_should_reject_missing_root_directory() {
         let tmp = TestDir::new("missing-root");
         let err = parse_args_from(["--root".to_string(), "does-not-exist".to_string()], &tmp.0)
-            .err()
-            .expect("expected error for missing --root");
+            .expect_err("expected error for missing --root");
 
         assert!(
             err.contains("root path does not exist or is not a directory"),
@@ -700,6 +697,23 @@ mod tests {
             .unwrap()
             .expect("expected CliOptions for -j3");
         assert_eq!(compact.jobs, 3);
+
+        for empty_flag in [
+            "--root=",
+            "--base=",
+            "--serial-pattern=",
+            "--cache-file=",
+            "--pytest=",
+            "--jobs=",
+            "-j=",
+        ] {
+            let err = parse_args_from([empty_flag.to_string()], &tmp.0)
+                .expect_err(&format!("expected error for {empty_flag}"));
+            assert!(
+                err.contains("missing value") || err.contains("invalid --jobs"),
+                "unexpected error for {empty_flag}: {err}"
+            );
+        }
     }
 
     #[test]

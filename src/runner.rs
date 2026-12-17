@@ -32,8 +32,12 @@ mod signal_handler {
     }
 
     unsafe extern "system" fn handler(_ctrl_type: u32) -> i32 {
-        CANCELLED.store(true, Ordering::SeqCst);
-        1
+        if CANCELLED.swap(true, Ordering::SeqCst) {
+            // Second interrupt: fall through to the OS default handler for immediate exit.
+            0
+        } else {
+            1
+        }
     }
 
     pub fn install() {
@@ -52,20 +56,28 @@ mod signal_handler {
 
     const SIGINT: i32 = 2;
     const SIGTERM: i32 = 15;
+    const SIG_DFL: usize = 0;
 
     extern "C" {
-        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+        fn signal(sig: i32, handler: usize) -> usize;
+        fn raise(sig: i32) -> i32;
     }
 
-    extern "C" fn handler(_sig: i32) {
-        CANCELLED.store(true, Ordering::SeqCst);
+    extern "C" fn handler(sig: i32) {
+        if CANCELLED.swap(true, Ordering::SeqCst) {
+            // Second interrupt: restore default disposition and re-raise for immediate exit.
+            unsafe {
+                signal(sig, SIG_DFL);
+                raise(sig);
+            }
+        }
     }
 
     pub fn install() {
         static ONCE: Once = Once::new();
         ONCE.call_once(|| unsafe {
-            signal(SIGINT, handler);
-            signal(SIGTERM, handler);
+            signal(SIGINT, handler as *const () as usize);
+            signal(SIGTERM, handler as *const () as usize);
         });
     }
 }
@@ -239,12 +251,25 @@ impl Drop for TempDir {
 pub fn run_plan<F>(
     plan: &ExecutionPlan,
     config: &RunConfig,
-    mut on_shard_finish: F,
+    on_shard_finish: F,
 ) -> Result<RunSummary, String>
 where
     F: FnMut(&ShardResult),
 {
     signal_handler::install();
+    run_plan_with_options(plan, config, MAX_CMDLINE_LEN, &CANCELLED, on_shard_finish)
+}
+
+fn run_plan_with_options<F>(
+    plan: &ExecutionPlan,
+    config: &RunConfig,
+    max_cmdline_len: usize,
+    cancel: &AtomicBool,
+    mut on_shard_finish: F,
+) -> Result<RunSummary, String>
+where
+    F: FnMut(&ShardResult),
+{
     let run_start = Instant::now();
     let temp_dir = TempDir::create()?;
 
@@ -262,7 +287,14 @@ where
             for bucket in &plan.parallel_buckets {
                 let tx_clone = tx.clone();
                 s.spawn(move || {
-                    let res = run_bucket(bucket, parallel_count, config, temp_path);
+                    let res = run_bucket(
+                        bucket,
+                        parallel_count,
+                        config,
+                        temp_path,
+                        max_cmdline_len,
+                        cancel,
+                    );
                     let _ = tx_clone.send(res);
                 });
             }
@@ -289,7 +321,7 @@ where
         }
     }
 
-    if is_cancelled() {
+    if cancel.load(Ordering::SeqCst) {
         return Err("interrupted by signal".to_string());
     }
 
@@ -301,6 +333,8 @@ where
             &plan.serial_files,
             config,
             &temp_dir.path().join("junit-serial.xml"),
+            max_cmdline_len,
+            cancel,
         )?;
         on_shard_finish(&res);
         outcomes.push(res.outcome);
@@ -321,6 +355,8 @@ fn run_bucket(
     total_shards: usize,
     config: &RunConfig,
     temp_dir: &Path,
+    max_cmdline_len: usize,
+    cancel: &AtomicBool,
 ) -> Result<ShardResult, String> {
     let label = format!("shard-{}", bucket.id);
     let shard_id_str = bucket.id.to_string();
@@ -332,6 +368,8 @@ fn run_bucket(
         &bucket.files,
         config,
         &junit_path,
+        max_cmdline_len,
+        cancel,
     )
 }
 
@@ -379,6 +417,7 @@ fn chunk_files_for_cmdline(
     chunks
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_shard_process(
     label: String,
     shard_id: &str,
@@ -386,6 +425,8 @@ fn run_shard_process(
     files: &[String],
     config: &RunConfig,
     junit_path: &Path,
+    max_cmdline_len: usize,
+    cancel: &AtomicBool,
 ) -> Result<ShardResult, String> {
     let collect_junit = config.record_timings && !has_junitxml_arg(&config.extra_args);
     let base_len = config.pytest_cmd.program.as_os_str().len()
@@ -406,7 +447,7 @@ fn run_shard_process(
             0
         };
 
-    let chunks = chunk_files_for_cmdline(files, base_len, MAX_CMDLINE_LEN);
+    let chunks = chunk_files_for_cmdline(files, base_len, max_cmdline_len);
     let multi_chunk = chunks.len() > 1;
 
     let start = Instant::now();
@@ -416,7 +457,7 @@ fn run_shard_process(
     let mut file_durations = BTreeMap::new();
 
     for (chunk_idx, chunk_files) in chunks.into_iter().enumerate() {
-        if is_cancelled() {
+        if cancel.load(Ordering::SeqCst) {
             return Err("interrupted by signal".to_string());
         }
 
@@ -445,7 +486,7 @@ fn run_shard_process(
         cmd.args(chunk_files);
 
         let (status, stdout_bytes, stderr_bytes) =
-            run_child_cancellable(&mut cmd, &label, &config.pytest_cmd.program)?;
+            run_child_cancellable(&mut cmd, &label, &config.pytest_cmd.program, cancel)?;
 
         let chunk_outcome = RunOutcome::from_pytest_exit(status.code().unwrap_or(1));
         outcomes.push(chunk_outcome);
@@ -494,6 +535,7 @@ fn run_child_cancellable(
     cmd: &mut Command,
     label: &str,
     program: &Path,
+    cancel: &AtomicBool,
 ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), String> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd
@@ -503,45 +545,43 @@ fn run_child_cancellable(
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
 
-    thread::scope(|s| {
-        let out_handle = s.spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(ref mut pipe) = stdout_pipe {
-                let _ = pipe.read_to_end(&mut buf);
-            }
-            buf
-        });
-        let err_handle = s.spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(ref mut pipe) = stderr_pipe {
-                let _ = pipe.read_to_end(&mut buf);
-            }
-            buf
-        });
+    // Use detached reader threads rather than `thread::scope` so cancellation returns
+    // immediately even if a grandchild process inherited stdout/stderr pipe handles.
+    let out_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
 
-        let status = loop {
-            if is_cancelled() {
+    let status = loop {
+        if cancel.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("interrupted by signal".to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => thread::sleep(Duration::from_millis(25)),
+            Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = out_handle.join();
-                let _ = err_handle.join();
-                return Err("interrupted by signal".to_string());
+                return Err(format!("failed waiting on {label}: {e}"));
             }
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => thread::sleep(Duration::from_millis(25)),
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("failed waiting on {label}: {e}"));
-                }
-            }
-        };
+        }
+    };
 
-        let stdout_bytes = out_handle.join().unwrap_or_default();
-        let stderr_bytes = err_handle.join().unwrap_or_default();
-        Ok((status, stdout_bytes, stderr_bytes))
-    })
+    let stdout_bytes = out_handle.join().unwrap_or_default();
+    let stderr_bytes = err_handle.join().unwrap_or_default();
+    Ok((status, stdout_bytes, stderr_bytes))
 }
 
 #[cfg(test)]
@@ -625,5 +665,239 @@ mod tests {
         drop(d2);
         assert!(!p1.exists());
         assert!(!p2.exists());
+    }
+
+    /// Create a cross-platform stub "pytest" script in `dir` that:
+    /// - counts `--junitxml` flags and prints `JUNIT_COUNT=<n>`
+    /// - prints `SHARD=<PYTEST_SHARD_ID> FILE=<file>` for each `.py` arg
+    /// - writes a minimal JUnit XML file when `--junitxml=<path>` is provided
+    /// - exits 1 if any arg contains `fail`, otherwise 0
+    fn create_stub_pytest(dir: &Path) -> PytestCmd {
+        #[cfg(windows)]
+        {
+            let script = dir.join("fake_pytest.cmd");
+            let body = r#"@echo off
+setlocal enabledelayedexpansion
+set "JUNIT="
+set "JUNIT_COUNT=0"
+set "EXIT_CODE=0"
+set "FIRST_FILE="
+:loop
+if "%~1"=="" goto done
+if "%~1"=="--junitxml" (
+    set /a JUNIT_COUNT+=1
+    set "JUNIT=%~2"
+    shift
+    shift
+    goto loop
+)
+if "!FIRST_FILE!"=="" set "FIRST_FILE=%~1"
+echo SHARD=%PYTEST_SHARD_ID% ARG=%~1
+echo %~1 | findstr /I "fail" >nul && set "EXIT_CODE=1"
+shift
+goto loop
+:done
+echo JUNIT_COUNT=!JUNIT_COUNT!
+if not "!JUNIT!"=="" (
+    echo ^<testsuite^>^<testcase classname="stub" file="!FIRST_FILE!" time="1.25"/^>^</testsuite^>> "!JUNIT!"
+)
+exit /b !EXIT_CODE!
+"#;
+            fs::write(&script, body).expect("write fake_pytest.cmd");
+            PytestCmd::new(
+                "cmd",
+                vec!["/C".to_string(), script.to_string_lossy().into_owned()],
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            let script = dir.join("fake_pytest.sh");
+            let body = r#"#!/bin/sh
+JUNIT=""
+JUNIT_COUNT=0
+EXIT_CODE=0
+FIRST_FILE=""
+for arg in "$@"; do
+    case "$arg" in
+        --junitxml=*)
+            JUNIT_COUNT=$((JUNIT_COUNT + 1))
+            JUNIT="${arg#--junitxml=}"
+            ;;
+        --junitxml)
+            JUNIT_COUNT=$((JUNIT_COUNT + 1))
+            ;;
+        *)
+            if [ -z "$FIRST_FILE" ]; then
+                FIRST_FILE="$arg"
+            fi
+            echo "SHARD=$PYTEST_SHARD_ID ARG=$arg"
+            case "$arg" in
+                *fail*) EXIT_CODE=1 ;;
+            esac
+            ;;
+    esac
+done
+echo "JUNIT_COUNT=$JUNIT_COUNT"
+if [ -n "$JUNIT" ]; then
+    printf '<testsuite><testcase classname="stub" file="%s" time="1.25"/></testsuite>\n' "$FIRST_FILE" > "$JUNIT"
+fi
+exit "$EXIT_CODE"
+"#;
+            fs::write(&script, body).expect("write fake_pytest.sh");
+            PytestCmd::new("sh", vec![script.to_string_lossy().into_owned()])
+        }
+    }
+
+    #[test]
+    fn run_plan_should_stream_shards_and_capture_timings_only_for_passing_shards() {
+        let tmp = TempDir::create().expect("create test temp dir");
+        let pytest_cmd = create_stub_pytest(tmp.path());
+        let plan = ExecutionPlan {
+            parallel_buckets: vec![
+                Bucket {
+                    id: 0,
+                    files: vec!["tests/test_a.py".to_string()],
+                    estimated_secs: 1.0,
+                    affinity_groups: vec![],
+                },
+                Bucket {
+                    id: 1,
+                    files: vec!["tests/test_fail.py".to_string()],
+                    estimated_secs: 1.0,
+                    affinity_groups: vec![],
+                },
+            ],
+            serial_files: vec!["tests/test_serial.py".to_string()],
+        };
+        let config = RunConfig {
+            root: tmp.path().to_path_buf(),
+            pytest_cmd,
+            extra_args: vec![],
+            record_timings: true,
+        };
+        let cancel = AtomicBool::new(false);
+        let mut streamed_labels = Vec::new();
+
+        let summary = run_plan_with_options(&plan, &config, MAX_CMDLINE_LEN, &cancel, |sr| {
+            streamed_labels.push(sr.label.clone());
+        })
+        .expect("run_plan_with_options");
+
+        assert_eq!(streamed_labels.len(), 3);
+        assert_eq!(streamed_labels.last().map(String::as_str), Some("serial"));
+        assert_eq!(summary.outcome, RunOutcome::Failed);
+        assert!(summary.updated_timings.contains_key("tests/test_a.py"));
+        assert!(summary.updated_timings.contains_key("tests/test_serial.py"));
+        assert!(
+            !summary.updated_timings.contains_key("tests/test_fail.py"),
+            "failed shard timings must not be recorded: {:?}",
+            summary.updated_timings
+        );
+    }
+
+    #[test]
+    fn run_shard_process_should_split_chunks_and_clear_timings_when_a_chunk_fails() {
+        let tmp = TempDir::create().expect("create test temp dir");
+        let pytest_cmd = create_stub_pytest(tmp.path());
+        let config = RunConfig {
+            root: tmp.path().to_path_buf(),
+            pytest_cmd,
+            extra_args: vec![],
+            record_timings: true,
+        };
+        let files = vec![
+            "tests/test_pass.py".to_string(),
+            "tests/test_fail.py".to_string(),
+        ];
+        let junit_path = tmp.path().join("junit-shard-0.xml");
+        let cancel = AtomicBool::new(false);
+
+        // Force 1 file per chunk with a tiny command-line budget.
+        let sr = run_shard_process(
+            "shard-0".to_string(),
+            "0",
+            1,
+            &files,
+            &config,
+            &junit_path,
+            1,
+            &cancel,
+        )
+        .expect("run_shard_process");
+
+        assert_eq!(sr.outcome, RunOutcome::Failed);
+        assert!(sr.stdout.contains("ARG=tests/test_pass.py"));
+        assert!(sr.stdout.contains("ARG=tests/test_fail.py"));
+        assert!(
+            sr.file_durations.is_empty(),
+            "shard with a failing chunk must clear collected timings"
+        );
+    }
+
+    #[test]
+    fn run_shard_process_should_skip_junitxml_injection_when_user_supplies_it() {
+        let tmp = TempDir::create().expect("create test temp dir");
+        let pytest_cmd = create_stub_pytest(tmp.path());
+        let user_xml = tmp.path().join("user-report.xml");
+        let config = RunConfig {
+            root: tmp.path().to_path_buf(),
+            pytest_cmd,
+            extra_args: vec![format!("--junitxml={}", user_xml.display())],
+            record_timings: true,
+        };
+        let files = vec!["tests/test_a.py".to_string()];
+        let junit_path = tmp.path().join("junit-shard-0.xml");
+        let cancel = AtomicBool::new(false);
+
+        let sr = run_shard_process(
+            "shard-0".to_string(),
+            "0",
+            1,
+            &files,
+            &config,
+            &junit_path,
+            MAX_CMDLINE_LEN,
+            &cancel,
+        )
+        .expect("run_shard_process");
+
+        assert_eq!(sr.outcome, RunOutcome::Passed);
+        assert!(
+            sr.stdout.contains("JUNIT_COUNT=1"),
+            "expected only the user's --junitxml flag, got stdout:\n{}",
+            sr.stdout
+        );
+        assert!(sr.file_durations.is_empty());
+    }
+
+    #[test]
+    fn run_plan_should_abort_when_cancelled() {
+        let tmp = TempDir::create().expect("create test temp dir");
+        let pytest_cmd = create_stub_pytest(tmp.path());
+        let plan = ExecutionPlan {
+            parallel_buckets: vec![Bucket {
+                id: 0,
+                files: vec!["tests/test_a.py".to_string()],
+                estimated_secs: 1.0,
+                affinity_groups: vec![],
+            }],
+            serial_files: vec!["tests/test_serial.py".to_string()],
+        };
+        let config = RunConfig {
+            root: tmp.path().to_path_buf(),
+            pytest_cmd,
+            extra_args: vec![],
+            record_timings: false,
+        };
+        let cancel = AtomicBool::new(true);
+        let mut callbacks = 0;
+
+        let err = run_plan_with_options(&plan, &config, MAX_CMDLINE_LEN, &cancel, |_| {
+            callbacks += 1;
+        })
+        .expect_err("expected cancelled run to return Err");
+
+        assert!(err.contains("interrupted"), "unexpected error: {err}");
+        assert_eq!(callbacks, 0);
     }
 }
