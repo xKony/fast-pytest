@@ -95,6 +95,13 @@ pub fn discover_changed_tests(
     let mut conftest_dirs: BTreeSet<String> = BTreeSet::new();
     let mut discovered_tests: BTreeMap<String, TestFile> = BTreeMap::new();
 
+    let changed_data_files: Vec<ChangedDataFile> = changed_files
+        .iter()
+        .filter_map(|f| ChangedDataFile::from_changed_path(f))
+        .collect();
+    let mut data_direct_matches: Vec<Vec<usize>> = vec![Vec::new(); changed_data_files.len()];
+    let mut data_dir_matches: Vec<Vec<usize>> = vec![Vec::new(); changed_data_files.len()];
+
     walk_files(root, &pytest_cfg.norecursedirs, &mut |path, name| {
         if name == "conftest.py" {
             if let Some(dir) = path.parent() {
@@ -123,6 +130,14 @@ pub fn discover_changed_tests(
                 .push(file_id);
         }
 
+        for (idx, data_file) in changed_data_files.iter().enumerate() {
+            if data_file.matches_direct(&src) {
+                data_direct_matches[idx].push(file_id);
+            } else if data_file.matches_parent_dir(&src) {
+                data_dir_matches[idx].push(file_id);
+            }
+        }
+
         let is_explicit_file = explicit_file_keys.contains(&key);
         let in_dir_scope = is_test_filename(name)
             && (walk_all_dirs || dir_prefixes.iter().any(|p| key.starts_with(p)));
@@ -144,9 +159,19 @@ pub fn discover_changed_tests(
         test.conftest_dir = find_nearest_conftest(Path::new(&test.key), &conftest_dirs);
     }
 
+    let mut extra_affected_ids: Vec<usize> = Vec::new();
+    for idx in 0..changed_data_files.len() {
+        if !data_direct_matches[idx].is_empty() {
+            extra_affected_ids.extend_from_slice(&data_direct_matches[idx]);
+        } else {
+            extra_affected_ids.extend_from_slice(&data_dir_matches[idx]);
+        }
+    }
+
     Ok(select_affected_tests(
         all_tests,
         &changed_files,
+        &extra_affected_ids,
         &mut interner,
         &target_to_importers,
     ))
@@ -156,6 +181,7 @@ pub fn discover_changed_tests(
 fn select_affected_tests(
     all_tests: Vec<TestFile>,
     changed_files: &BTreeSet<String>,
+    extra_affected_ids: &[usize],
     interner: &mut FileInterner,
     target_to_importers: &BTreeMap<String, Vec<usize>>,
 ) -> Vec<TestFile> {
@@ -165,6 +191,11 @@ fn select_affected_tests(
 
     for changed in changed_files {
         let id = interner.intern(changed.clone());
+        if affected_ids.insert(id) {
+            queue.push_back(id);
+        }
+    }
+    for &id in extra_affected_ids {
         if affected_ids.insert(id) {
             queue.push_back(id);
         }
@@ -375,6 +406,185 @@ fn is_ignored_changed_file(path: &str, ignored_cache_key: Option<&str>) -> bool 
         || ignored_cache_key.is_some_and(|key| path == key)
 }
 
+/// Generic directory names excluded from parent-directory fallback matching for non-Python files.
+const GENERIC_PARENT_DIRS: &[&str] = &[
+    "tests", "test", "src", "app", "docs", ".github", "scripts", "bench",
+];
+
+/// Directory-listing API calls that indicate a Python file dynamically loads files from a directory.
+const DIR_SCAN_MARKERS: &[&str] = &[
+    "glob(",
+    "rglob(",
+    "iterdir(",
+    "listdir(",
+    "scandir(",
+    "os.walk(",
+];
+
+/// Precomputed match patterns for a changed non-Python data/fixture/reference file
+/// (e.g. `.xlsx`, `.csv`, `.json`, `.yaml`, `.sql`, golden snapshots).
+struct ChangedDataFile {
+    file_name: String,
+    ext: Option<String>,
+    template_prefixes: Vec<String>,
+    parent_dir_name: Option<String>,
+}
+
+impl ChangedDataFile {
+    fn from_changed_path(changed_path: &str) -> Option<Self> {
+        if changed_path.ends_with(".py") {
+            return None;
+        }
+        let path = Path::new(changed_path);
+        let file_name = path.file_name()?.to_str()?.to_string();
+        if file_name.is_empty() {
+            return None;
+        }
+
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| !e.is_empty())
+            .map(|e| format!(".{e}"));
+
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&file_name);
+        let template_prefixes = extract_template_prefixes(stem);
+
+        let parent_dir_name = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .filter(|name| {
+                name.len() >= 3
+                    && !GENERIC_PARENT_DIRS
+                        .iter()
+                        .any(|g| g.eq_ignore_ascii_case(name))
+            })
+            .map(ToString::to_string);
+
+        Some(Self {
+            file_name,
+            ext,
+            template_prefixes,
+            parent_dir_name,
+        })
+    }
+
+    /// True if `src` directly references this file by exact filename or by a dynamic
+    /// filename template (e.g. `f"ref_sales_q{quarter}.xlsx"`, `f"ledger_{entity}.xlsx"`).
+    fn matches_direct(&self, src: &str) -> bool {
+        if contains_filename_token(src, &self.file_name) {
+            return true;
+        }
+        if self.template_prefixes.is_empty() {
+            return false;
+        }
+        if let Some(ext) = &self.ext {
+            if !src.contains(ext.as_str()) {
+                return false;
+            }
+        }
+        self.template_prefixes
+            .iter()
+            .any(|pfx| contains_template_prefix(src, pfx))
+    }
+
+    /// Fallback match when no Python file references this file's name directly:
+    /// true if `src` references its parent directory name as a path/quoted token AND
+    /// mentions either this file's extension or a directory-scanning call (`glob`, `iterdir`, etc.).
+    fn matches_parent_dir(&self, src: &str) -> bool {
+        let Some(dir) = &self.parent_dir_name else {
+            return false;
+        };
+        if !contains_dir_token(src, dir) {
+            return false;
+        }
+        if let Some(ext) = &self.ext {
+            if src.contains(ext.as_str()) {
+                return true;
+            }
+        }
+        DIR_SCAN_MARKERS.iter().any(|m| src.contains(m))
+    }
+}
+
+fn extract_template_prefixes(stem: &str) -> Vec<String> {
+    let mut prefixes = Vec::new();
+    let trimmed_digits = stem.trim_end_matches(|c: char| c.is_ascii_digit());
+    if trimmed_digits.len() != stem.len() && trimmed_digits.len() >= 3 {
+        prefixes.push(trimmed_digits.to_string());
+    }
+    let base = if trimmed_digits.len() >= 3 {
+        trimmed_digits.trim_end_matches(['_', '-'])
+    } else {
+        stem
+    };
+    if let Some(sep_idx) = base.rfind(['_', '-']) {
+        let pfx = &base[..=sep_idx];
+        if pfx.len() >= 3 && !prefixes.iter().any(|p| p == pfx) {
+            prefixes.push(pfx.to_string());
+        }
+    }
+    prefixes
+}
+
+fn is_filename_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn contains_filename_token(src: &str, file_name: &str) -> bool {
+    let bytes = src.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = src[offset..].find(file_name) {
+        let start = offset + rel;
+        let end = start + file_name.len();
+        let start_ok = start == 0 || !is_filename_word_byte(bytes[start - 1]);
+        let end_ok =
+            end == bytes.len() || !(is_filename_word_byte(bytes[end]) || bytes[end] == b'.');
+        if start_ok && end_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+fn contains_template_prefix(src: &str, prefix: &str) -> bool {
+    let bytes = src.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = src[offset..].find(prefix) {
+        let start = offset + rel;
+        let end = start + prefix.len();
+        let start_ok = start == 0 || !is_filename_word_byte(bytes[start - 1]);
+        let next_ok = end < bytes.len() && matches!(bytes[end], b'{' | b'%' | b'\'' | b'"');
+        if start_ok && next_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
+fn contains_dir_token(src: &str, dir_name: &str) -> bool {
+    let bytes = src.as_bytes();
+    let is_delim = |b: u8| matches!(b, b'\'' | b'"' | b'/' | b'\\');
+    let mut offset = 0;
+    while let Some(rel) = src[offset..].find(dir_name) {
+        let start = offset + rel;
+        let end = start + dir_name.len();
+        let start_ok = start > 0 && is_delim(bytes[start - 1]);
+        let end_ok = end < bytes.len() && is_delim(bytes[end]);
+        if start_ok && end_ok {
+            return true;
+        }
+        offset = start + 1;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -423,7 +633,7 @@ mod tests {
         ]);
 
         let selected: Vec<String> =
-            select_affected_tests(tests, &changed, &mut interner, &target_to_importers)
+            select_affected_tests(tests, &changed, &[], &mut interner, &target_to_importers)
                 .into_iter()
                 .map(|t| t.key)
                 .collect();
@@ -449,7 +659,7 @@ mod tests {
 
         let changed = BTreeSet::from(["src/pkg/fixtures.py".to_string()]);
         let selected: Vec<String> =
-            select_affected_tests(tests, &changed, &mut interner, &target_to_importers)
+            select_affected_tests(tests, &changed, &[], &mut interner, &target_to_importers)
                 .into_iter()
                 .map(|t| t.key)
                 .collect();
@@ -472,7 +682,7 @@ mod tests {
 
         let changed = BTreeSet::from(["src/pkg/fixtures.py".to_string()]);
         let selected: Vec<String> =
-            select_affected_tests(tests, &changed, &mut interner, &target_to_importers)
+            select_affected_tests(tests, &changed, &[], &mut interner, &target_to_importers)
                 .into_iter()
                 .map(|t| t.key)
                 .collect();
@@ -670,5 +880,140 @@ mod tests {
 
         assert_eq!(selected, vec!["tests/test_latin1.py".to_string()]);
         assert!(selected_tests[0].affinity_imports.contains("pkg"));
+    }
+
+    #[test]
+    fn changed_data_file_should_match_exact_template_and_directory_fallback() {
+        let sales = ChangedDataFile::from_changed_path("data/inputs/sales_q2.xlsx").unwrap();
+        assert!(sales.matches_direct("df = load(inputs_dir / 'sales_q2.xlsx')"));
+        assert!(sales.matches_direct("df = load(inputs_dir / f'sales_q{quarter}.xlsx')"));
+        // Boundary check: `sales_q2.xlsx` must NOT match `ref_sales_q{quarter}.xlsx`.
+        assert!(!sales.matches_direct("df = load(refs_dir / f'ref_sales_q{quarter}.xlsx')"));
+        assert!(!sales.matches_direct("def test_unit(): assert 1 + 1 == 2"));
+
+        let ledger = ChangedDataFile::from_changed_path("data/inputs/ledger_eu.xlsx").unwrap();
+        assert!(ledger.matches_direct("p = inputs_dir / f'ledger_{entity}.xlsx'"));
+        assert!(!ledger.matches_direct("p = refs_dir / f'ref_ledger_{entity}.xlsx'"));
+
+        let globbed =
+            ChangedDataFile::from_changed_path("data/golden_sheets/new_case.xlsx").unwrap();
+        assert!(!globbed.matches_direct("for p in (ROOT / 'golden_sheets').glob('*.xlsx'): pass"));
+        assert!(
+            globbed.matches_parent_dir("for p in (ROOT / 'golden_sheets').glob('*.xlsx'): pass")
+        );
+        assert!(!globbed.matches_parent_dir("def test_unit(): assert True"));
+    }
+
+    #[test]
+    fn discover_changed_tests_should_select_tests_for_excel_and_reference_files() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        struct TempRepo(PathBuf);
+        impl Drop for TempRepo {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let repo_root = std::env::temp_dir().join(format!(
+            "fast-pytest-changed-excel-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(repo_root.join("app")).unwrap();
+        fs::create_dir_all(repo_root.join("data/inputs")).unwrap();
+        fs::create_dir_all(repo_root.join("data/golden_sheets")).unwrap();
+        fs::create_dir_all(repo_root.join("tests")).unwrap();
+        let _guard = TempRepo(repo_root.clone());
+
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&repo_root)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+
+        fs::write(repo_root.join("README.md"), "# Demo\n").unwrap();
+        fs::write(repo_root.join("data/inputs/sales_q1.xlsx"), b"v1").unwrap();
+        fs::write(repo_root.join("data/inputs/ledger_eu.xlsx"), b"v1").unwrap();
+        fs::write(repo_root.join("data/golden_sheets/case_a.xlsx"), b"v1").unwrap();
+        fs::write(
+            repo_root.join("app/loader.py"),
+            "def load_sales(): return 'sales_q1.xlsx'\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_root.join("tests/test_via_helper.py"),
+            "from app.loader import load_sales\ndef test_s(): assert load_sales()\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_root.join("tests/test_ledger_param.py"),
+            "def test_l(entity='eu'): return f'ledger_{entity}.xlsx'\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_root.join("tests/test_golden_glob.py"),
+            "from pathlib import Path\ndef test_g(): return list(Path('data/golden_sheets').glob('*.xlsx'))\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_root.join("tests/test_pure_unit.py"),
+            "def test_u(): assert 2 + 2 == 4\n",
+        )
+        .unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "initial"]);
+
+        let cache = repo_root.join(".fast-pytest-cache.json");
+
+        // 1. Editing README.md should select 0 tests.
+        fs::write(repo_root.join("README.md"), "# Demo updated\n").unwrap();
+        let selected = discover_changed_tests(&repo_root, &[], &[], None, &cache).unwrap();
+        assert!(selected.is_empty());
+        run_git(&["checkout", "--", "README.md"]);
+
+        // 2. Editing sales_q1.xlsx referenced in app/loader.py propagates to tests/test_via_helper.py.
+        fs::write(repo_root.join("data/inputs/sales_q1.xlsx"), b"v2").unwrap();
+        let selected: Vec<String> = discover_changed_tests(&repo_root, &[], &[], None, &cache)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.key)
+            .collect();
+        assert_eq!(selected, vec!["tests/test_via_helper.py".to_string()]);
+        run_git(&["checkout", "--", "data/inputs/sales_q1.xlsx"]);
+
+        // 3. Editing ledger_eu.xlsx matches parametrized f'ledger_{entity}.xlsx'.
+        fs::write(repo_root.join("data/inputs/ledger_eu.xlsx"), b"v2").unwrap();
+        let selected: Vec<String> = discover_changed_tests(&repo_root, &[], &[], None, &cache)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.key)
+            .collect();
+        assert_eq!(selected, vec!["tests/test_ledger_param.py".to_string()]);
+        run_git(&["checkout", "--", "data/inputs/ledger_eu.xlsx"]);
+
+        // 4. Editing a glob-loaded golden sheet triggers only the globbing test via directory fallback.
+        fs::write(repo_root.join("data/golden_sheets/case_a.xlsx"), b"v2").unwrap();
+        let selected: Vec<String> = discover_changed_tests(&repo_root, &[], &[], None, &cache)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.key)
+            .collect();
+        assert_eq!(selected, vec!["tests/test_golden_glob.py".to_string()]);
     }
 }
