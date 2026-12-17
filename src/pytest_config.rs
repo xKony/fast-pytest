@@ -67,6 +67,7 @@ pub fn load_pytest_config(root: &Path) -> PytestConfig {
 }
 
 pub fn parse_pyproject_pytest_config(content: &str) -> PytestConfig {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut cfg = PytestConfig::default();
     let mut in_section = false;
     let mut active_array_key: Option<ConfigKey> = None;
@@ -81,7 +82,7 @@ pub fn parse_pyproject_pytest_config(content: &str) -> PytestConfig {
         if let Some(key) = active_array_key {
             array_buf.push(' ');
             array_buf.push_str(line);
-            if line.contains(']') {
+            if contains_unquoted_close_bracket(line) {
                 *cfg.list_mut(key) = parse_toml_string_list(&array_buf);
                 active_array_key = None;
                 array_buf.clear();
@@ -107,7 +108,7 @@ pub fn parse_pyproject_pytest_config(content: &str) -> PytestConfig {
         };
         let val = v.trim();
         if val.starts_with('[') {
-            if val.contains(']') {
+            if contains_unquoted_close_bracket(val) {
                 *cfg.list_mut(key) = parse_toml_string_list(val);
             } else {
                 active_array_key = Some(key);
@@ -124,6 +125,7 @@ pub fn parse_pyproject_pytest_config(content: &str) -> PytestConfig {
 }
 
 pub fn parse_ini_pytest_config(content: &str, section_name: &str) -> PytestConfig {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut cfg = PytestConfig::default();
     let mut in_section = false;
     let mut active_key: Option<ConfigKey> = None;
@@ -185,10 +187,33 @@ fn strip_toml_comment(line: &str) -> &str {
     line
 }
 
+fn contains_unquoted_close_bracket(line: &str) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in line.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            ']' if !in_single && !in_double => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 fn parse_toml_string_list(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {
+        if ch == ']' {
+            break;
+        }
         if ch == '"' || ch == '\'' {
             let quote = ch;
             let mut item = String::new();
@@ -243,5 +268,32 @@ norecursedirs = examples dist
         let cfg = parse_ini_pytest_config(ini, "pytest");
         assert_eq!(cfg.testpaths, vec!["tests", "extra_tests"]);
         assert_eq!(cfg.norecursedirs, vec!["examples", "dist"]);
+    }
+
+    #[test]
+    fn parse_configs_should_strip_leading_utf8_bom() {
+        let bom_ini = "\u{feff}[pytest]\ntestpaths = tests\nnorecursedirs = dist\n";
+        let ini_cfg = parse_ini_pytest_config(bom_ini, "pytest");
+        assert_eq!(ini_cfg.testpaths, vec!["tests"]);
+        assert_eq!(ini_cfg.norecursedirs, vec!["dist"]);
+
+        let bom_toml = "\u{feff}[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n";
+        let toml_cfg = parse_pyproject_pytest_config(bom_toml);
+        assert_eq!(toml_cfg.testpaths, vec!["tests"]);
+    }
+
+    #[test]
+    fn parse_pyproject_should_handle_brackets_inside_quoted_toml_array_elements() {
+        let toml = r#"
+[tool.pytest.ini_options]
+norecursedirs = ["[cache]", "dist", '[tmp]']
+testpaths = [
+    "[unit]",
+    "integration",
+]
+"#;
+        let cfg = parse_pyproject_pytest_config(toml);
+        assert_eq!(cfg.norecursedirs, vec!["[cache]", "dist", "[tmp]"]);
+        assert_eq!(cfg.testpaths, vec!["[unit]", "integration"]);
     }
 }
