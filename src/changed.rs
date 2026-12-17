@@ -1,9 +1,13 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::discovery::{normalize_rel_path, read_python_source, walk_files, TestFile};
-use crate::imports::{extract_import_targets, ModulePath};
+use crate::discovery::{
+    discover_test_files_with_config, find_nearest_conftest, has_serial_marker, is_test_filename,
+    normalize_rel_path, read_python_source, resolve_walk_roots, walk_files, wildcard_match,
+    TestFile,
+};
+use crate::imports::{affinity_imports_from_targets, extract_import_targets, ModulePath};
 use crate::pytest_config::load_pytest_config;
 
 /// Root-level config/fixture files whose modification conservatively triggers all tests.
@@ -15,10 +19,38 @@ const FULL_RUN_TRIGGERS: &[&str] = &[
     "conftest.py",
 ];
 
-/// Filter discovered tests to only those affected by changed files in Git.
-pub fn filter_changed_tests(
+/// String interner mapping normalized relative file keys to compact `usize` IDs.
+#[derive(Default)]
+struct FileInterner {
+    keys: Vec<String>,
+    key_to_id: HashMap<String, usize>,
+}
+
+impl FileInterner {
+    fn intern(&mut self, key: String) -> usize {
+        if let Some(&id) = self.key_to_id.get(&key) {
+            return id;
+        }
+        let id = self.keys.len();
+        self.key_to_id.insert(key.clone(), id);
+        self.keys.push(key);
+        id
+    }
+
+    fn key(&self, id: usize) -> &str {
+        &self.keys[id]
+    }
+}
+
+/// Discover test files affected by changed files in Git in a single repository scan.
+///
+/// Collects Git changes *before* walking the repo so clean trees return immediately
+/// with zero file reads. Otherwise loads `PytestConfig` once and combines test discovery
+/// with reverse-import-graph construction so every `.py` file is read and parsed at most once.
+pub fn discover_changed_tests(
     root: &Path,
-    all_tests: Vec<TestFile>,
+    search_paths: &[PathBuf],
+    serial_patterns: &[String],
     base_ref: Option<&str>,
     cache_file: &Path,
 ) -> Result<Vec<TestFile>, String> {
@@ -33,17 +65,44 @@ pub fn filter_changed_tests(
         return Ok(Vec::new());
     }
 
+    let pytest_cfg = load_pytest_config(root);
+
     if changed_files
         .iter()
         .any(|f| FULL_RUN_TRIGGERS.contains(&f.as_str()))
     {
-        return Ok(all_tests);
+        return discover_test_files_with_config(root, search_paths, serial_patterns, &pytest_cfg);
     }
 
-    let pytest_cfg = load_pytest_config(root);
-    let mut target_to_importers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let roots_to_walk = resolve_walk_roots(root, search_paths, &pytest_cfg)?;
+    let mut explicit_file_keys: HashSet<String> = HashSet::new();
+    let mut dir_prefixes: Vec<String> = Vec::new();
+    let mut walk_all_dirs = false;
+    for r in &roots_to_walk {
+        let rel = r.strip_prefix(root).unwrap_or(r);
+        let norm = normalize_rel_path(rel);
+        if r.is_file() {
+            explicit_file_keys.insert(norm);
+        } else if norm.is_empty() {
+            walk_all_dirs = true;
+        } else {
+            dir_prefixes.push(format!("{norm}/"));
+        }
+    }
+
+    let mut interner = FileInterner::default();
+    let mut target_to_importers: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut conftest_dirs: BTreeSet<String> = BTreeSet::new();
+    let mut discovered_tests: BTreeMap<String, TestFile> = BTreeMap::new();
 
     walk_files(root, &pytest_cfg.norecursedirs, &mut |path, name| {
+        if name == "conftest.py" {
+            if let Some(dir) = path.parent() {
+                if let Ok(rel_dir) = dir.strip_prefix(root) {
+                    conftest_dirs.insert(normalize_rel_path(rel_dir));
+                }
+            }
+        }
         if !name.ends_with(".py") {
             return;
         }
@@ -51,40 +110,68 @@ pub fn filter_changed_tests(
             return;
         };
         let key = normalize_rel_path(rel);
-        if let Ok(src) = read_python_source(path) {
-            for target in extract_import_targets(&src, &key) {
-                target_to_importers
-                    .entry(target)
-                    .or_default()
-                    .push(key.clone());
-            }
+        let Ok(src) = read_python_source(path) else {
+            return;
+        };
+
+        let file_id = interner.intern(key.clone());
+        let import_targets = extract_import_targets(&src, &key);
+        for target in &import_targets {
+            target_to_importers
+                .entry(target.clone())
+                .or_default()
+                .push(file_id);
+        }
+
+        let is_explicit_file = explicit_file_keys.contains(&key);
+        let in_dir_scope = is_test_filename(name)
+            && (walk_all_dirs || dir_prefixes.iter().any(|p| key.starts_with(p)));
+        if is_explicit_file || in_dir_scope {
+            let affinity_imports = affinity_imports_from_targets(&import_targets);
+            let is_serial = has_serial_marker(&src)
+                || serial_patterns.iter().any(|pat| wildcard_match(pat, &key));
+            discovered_tests.entry(key.clone()).or_insert(TestFile {
+                key,
+                affinity_imports,
+                conftest_dir: String::new(),
+                is_serial,
+            });
         }
     })?;
+
+    let mut all_tests: Vec<TestFile> = discovered_tests.into_values().collect();
+    for test in &mut all_tests {
+        test.conftest_dir = find_nearest_conftest(Path::new(&test.key), &conftest_dirs);
+    }
 
     Ok(select_affected_tests(
         all_tests,
         &changed_files,
+        &mut interner,
         &target_to_importers,
     ))
 }
 
-/// Propagate changed files through the reverse dotted-import graph and select affected tests.
+/// Propagate changed files through the interned reverse dotted-import graph and select affected tests.
 fn select_affected_tests(
     all_tests: Vec<TestFile>,
     changed_files: &BTreeSet<String>,
-    target_to_importers: &BTreeMap<String, Vec<String>>,
+    interner: &mut FileInterner,
+    target_to_importers: &BTreeMap<String, Vec<usize>>,
 ) -> Vec<TestFile> {
-    let mut affected_files: BTreeSet<String> = BTreeSet::new();
+    let mut affected_ids: HashSet<usize> = HashSet::new();
     let mut changed_conftest_prefixes: BTreeSet<String> = BTreeSet::new();
-    let mut queue: VecDeque<String> = VecDeque::new();
+    let mut queue: VecDeque<usize> = VecDeque::new();
 
     for changed in changed_files {
-        if affected_files.insert(changed.clone()) {
-            queue.push_back(changed.clone());
+        let id = interner.intern(changed.clone());
+        if affected_ids.insert(id) {
+            queue.push_back(id);
         }
     }
 
-    while let Some(file_key) = queue.pop_front() {
+    while let Some(file_id) = queue.pop_front() {
+        let file_key = interner.key(file_id);
         // Any direct or transitive dependency on root `conftest.py` affects all tests.
         if file_key == "conftest.py" {
             return all_tests;
@@ -93,13 +180,13 @@ fn select_affected_tests(
             changed_conftest_prefixes.insert(format!("{dir}/"));
         }
 
-        let Some(module_path) = ModulePath::from_file_key(&file_key) else {
+        let Some(module_path) = ModulePath::from_file_key(file_key) else {
             continue;
         };
         let canonical_mod = module_path.canonical();
 
         if let Some(importers) = target_to_importers.get(&canonical_mod) {
-            enqueue_importers(importers, &mut affected_files, &mut queue);
+            enqueue_importers(importers, &mut affected_ids, &mut queue);
         }
 
         // Editing a package's `__init__.py` affects any file importing `pkg.*` as well.
@@ -109,7 +196,7 @@ fn select_affected_tests(
                 .range(prefix.clone()..)
                 .take_while(|(k, _)| k.starts_with(&prefix))
             {
-                enqueue_importers(importers, &mut affected_files, &mut queue);
+                enqueue_importers(importers, &mut affected_ids, &mut queue);
             }
         }
     }
@@ -117,7 +204,10 @@ fn select_affected_tests(
     all_tests
         .into_iter()
         .filter(|t| {
-            affected_files.contains(&t.key)
+            interner
+                .key_to_id
+                .get(&t.key)
+                .is_some_and(|id| affected_ids.contains(id))
                 || changed_conftest_prefixes
                     .iter()
                     .any(|prefix| t.key.starts_with(prefix))
@@ -126,13 +216,13 @@ fn select_affected_tests(
 }
 
 fn enqueue_importers(
-    importers: &[String],
-    affected_files: &mut BTreeSet<String>,
-    queue: &mut VecDeque<String>,
+    importers: &[usize],
+    affected_ids: &mut HashSet<usize>,
+    queue: &mut VecDeque<usize>,
 ) {
-    for importer in importers {
-        if affected_files.insert(importer.clone()) {
-            queue.push_back(importer.clone());
+    for &importer in importers {
+        if affected_ids.insert(importer) {
+            queue.push_back(importer);
         }
     }
 }
@@ -299,6 +389,21 @@ mod tests {
         }
     }
 
+    fn build_interned_graph(
+        edges: &[(&str, &[&str])],
+    ) -> (FileInterner, BTreeMap<String, Vec<usize>>) {
+        let mut interner = FileInterner::default();
+        let mut graph: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (target, importers) in edges {
+            let ids = importers
+                .iter()
+                .map(|imp| interner.intern((*imp).to_string()))
+                .collect();
+            graph.insert((*target).to_string(), ids);
+        }
+        (interner, graph)
+    }
+
     #[test]
     fn select_affected_tests_should_propagate_through_init_prefix_and_conftest() {
         let tests = vec![
@@ -307,25 +412,21 @@ mod tests {
             test_file("tests/test_unrelated.py"),
         ];
 
-        let mut target_to_importers: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        target_to_importers.insert(
-            "pkg.helpers".to_string(),
-            vec!["tests/test_pkg_sub.py".to_string()],
-        );
-        target_to_importers.insert(
-            "other.mod".to_string(),
-            vec!["tests/test_unrelated.py".to_string()],
-        );
+        let (mut interner, target_to_importers) = build_interned_graph(&[
+            ("pkg.helpers", &["tests/test_pkg_sub.py"]),
+            ("other.mod", &["tests/test_unrelated.py"]),
+        ]);
 
         let changed = BTreeSet::from([
             "src/pkg/__init__.py".to_string(),
             "tests/sub/conftest.py".to_string(),
         ]);
 
-        let selected: Vec<String> = select_affected_tests(tests, &changed, &target_to_importers)
-            .into_iter()
-            .map(|t| t.key)
-            .collect();
+        let selected: Vec<String> =
+            select_affected_tests(tests, &changed, &mut interner, &target_to_importers)
+                .into_iter()
+                .map(|t| t.key)
+                .collect();
 
         assert_eq!(
             selected,
@@ -343,17 +444,15 @@ mod tests {
             test_file("tests/test_unrelated.py"),
         ];
 
-        let mut target_to_importers: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        target_to_importers.insert(
-            "pkg.fixtures".to_string(),
-            vec!["tests/sub/conftest.py".to_string()],
-        );
+        let (mut interner, target_to_importers) =
+            build_interned_graph(&[("pkg.fixtures", &["tests/sub/conftest.py"])]);
 
         let changed = BTreeSet::from(["src/pkg/fixtures.py".to_string()]);
-        let selected: Vec<String> = select_affected_tests(tests, &changed, &target_to_importers)
-            .into_iter()
-            .map(|t| t.key)
-            .collect();
+        let selected: Vec<String> =
+            select_affected_tests(tests, &changed, &mut interner, &target_to_importers)
+                .into_iter()
+                .map(|t| t.key)
+                .collect();
 
         assert_eq!(
             selected,
@@ -368,14 +467,15 @@ mod tests {
             test_file("tests/sub/test_b.py"),
         ];
 
-        let mut target_to_importers: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        target_to_importers.insert("pkg.fixtures".to_string(), vec!["conftest.py".to_string()]);
+        let (mut interner, target_to_importers) =
+            build_interned_graph(&[("pkg.fixtures", &["conftest.py"])]);
 
         let changed = BTreeSet::from(["src/pkg/fixtures.py".to_string()]);
-        let selected: Vec<String> = select_affected_tests(tests, &changed, &target_to_importers)
-            .into_iter()
-            .map(|t| t.key)
-            .collect();
+        let selected: Vec<String> =
+            select_affected_tests(tests, &changed, &mut interner, &target_to_importers)
+                .into_iter()
+                .map(|t| t.key)
+                .collect();
 
         assert_eq!(
             selected,
@@ -540,6 +640,17 @@ mod tests {
         run_git(&["add", "."]);
         run_git(&["commit", "-q", "-m", "initial"]);
 
+        // Clean working tree should short-circuit before walking/validating search paths.
+        let clean_selected = discover_changed_tests(
+            &repo_root,
+            &[PathBuf::from("nonexistent_should_not_be_checked")],
+            &[],
+            None,
+            &repo_root.join(".fast-pytest-cache.json"),
+        )
+        .expect("clean tree should return immediately without walking");
+        assert!(clean_selected.is_empty());
+
         // Modify the latin-1 helper module.
         fs::write(
             repo_root.join("src/pkg/helper.py"),
@@ -547,21 +658,17 @@ mod tests {
         )
         .unwrap();
 
-        let all_tests = vec![
-            test_file("tests/test_latin1.py"),
-            test_file("tests/test_unrelated.py"),
-        ];
-        let selected: Vec<String> = filter_changed_tests(
+        let selected_tests = discover_changed_tests(
             &repo_root,
-            all_tests,
+            &[],
+            &[],
             None,
             &repo_root.join(".fast-pytest-cache.json"),
         )
-        .expect("filter changed tests with latin-1 files")
-        .into_iter()
-        .map(|t| t.key)
-        .collect();
+        .expect("discover changed tests with latin-1 files");
+        let selected: Vec<String> = selected_tests.iter().map(|t| t.key.clone()).collect();
 
         assert_eq!(selected, vec!["tests/test_latin1.py".to_string()]);
+        assert!(selected_tests[0].affinity_imports.contains("pkg"));
     }
 }

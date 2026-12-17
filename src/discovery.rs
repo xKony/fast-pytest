@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use crate::imports::extract_affinity_imports;
-use crate::pytest_config::load_pytest_config;
+use crate::pytest_config::{load_pytest_config, PytestConfig};
 
 /// Directories skipped during recursive file discovery.
 const IGNORED_DIRS: &[&str] = &[
@@ -104,18 +104,13 @@ pub fn walk_files(
     Ok(())
 }
 
-/// Discover test files under `root` (restricted to `search_paths` if non-empty,
-/// or pytest's configured `testpaths` when present).
-pub fn discover_test_files(
+/// Resolve the directories/files to walk based on explicit `search_paths` or `pytest_cfg.testpaths`.
+pub fn resolve_walk_roots(
     root: &Path,
     search_paths: &[PathBuf],
-    serial_patterns: &[String],
-) -> Result<Vec<TestFile>, String> {
-    let mut conftest_dirs = BTreeSet::new();
-    let mut discovered: BTreeMap<String, PathBuf> = BTreeMap::new();
-    let pytest_cfg = load_pytest_config(root);
-
-    let roots_to_walk: Vec<PathBuf> = if search_paths.is_empty() {
+    pytest_cfg: &PytestConfig,
+) -> Result<Vec<PathBuf>, String> {
+    if search_paths.is_empty() {
         let configured: Vec<PathBuf> = pytest_cfg
             .testpaths
             .iter()
@@ -123,9 +118,9 @@ pub fn discover_test_files(
             .filter(|p| p.exists())
             .collect();
         if configured.is_empty() {
-            vec![root.to_path_buf()]
+            Ok(vec![root.to_path_buf()])
         } else {
-            configured
+            Ok(configured)
         }
     } else {
         let mut explicit = Vec::with_capacity(search_paths.len());
@@ -140,8 +135,31 @@ pub fn discover_test_files(
             }
             explicit.push(full);
         }
-        explicit
-    };
+        Ok(explicit)
+    }
+}
+
+/// Discover test files under `root` (restricted to `search_paths` if non-empty,
+/// or pytest's configured `testpaths` when present).
+pub fn discover_test_files(
+    root: &Path,
+    search_paths: &[PathBuf],
+    serial_patterns: &[String],
+) -> Result<Vec<TestFile>, String> {
+    let pytest_cfg = load_pytest_config(root);
+    discover_test_files_with_config(root, search_paths, serial_patterns, &pytest_cfg)
+}
+
+/// Discover test files using a pre-loaded `PytestConfig`.
+pub fn discover_test_files_with_config(
+    root: &Path,
+    search_paths: &[PathBuf],
+    serial_patterns: &[String],
+    pytest_cfg: &PytestConfig,
+) -> Result<Vec<TestFile>, String> {
+    let mut conftest_dirs = BTreeSet::new();
+    let mut discovered: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let roots_to_walk = resolve_walk_roots(root, search_paths, pytest_cfg)?;
 
     for walk_root in &roots_to_walk {
         if walk_root.is_file() {
@@ -201,7 +219,7 @@ pub fn discover_test_files(
     Ok(results)
 }
 
-fn find_nearest_conftest(rel_path: &Path, conftest_dirs: &BTreeSet<String>) -> String {
+pub(crate) fn find_nearest_conftest(rel_path: &Path, conftest_dirs: &BTreeSet<String>) -> String {
     let mut cursor = rel_path.parent();
     while let Some(dir) = cursor {
         let norm = normalize_rel_path(dir);

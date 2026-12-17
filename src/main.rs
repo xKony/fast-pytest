@@ -13,7 +13,7 @@ use std::thread;
 use std::time::Instant;
 
 use cache::{has_partial_run_flags, load_cache, save_cache};
-use changed::filter_changed_tests;
+use changed::discover_changed_tests;
 use discovery::discover_test_files;
 use planner::build_plan;
 use runner::{run_plan, PytestCmd, RunConfig};
@@ -49,16 +49,17 @@ fn run() -> Result<ExitCode, String> {
     };
 
     let plan_start = Instant::now();
-    let mut tests = discover_test_files(&opts.root, &opts.search_paths, &opts.serial_patterns)?;
-
-    if opts.changed {
-        tests = filter_changed_tests(
+    let tests = if opts.changed {
+        discover_changed_tests(
             &opts.root,
-            tests,
+            &opts.search_paths,
+            &opts.serial_patterns,
             opts.base_ref.as_deref(),
             &opts.cache_file,
-        )?;
-    }
+        )?
+    } else {
+        discover_test_files(&opts.root, &opts.search_paths, &opts.serial_patterns)?
+    };
 
     if tests.is_empty() {
         println!("fast-pytest: no matching test files to run.");

@@ -230,10 +230,17 @@ impl ModulePath {
 
 /// Extract top-level non-stdlib module names for import-affinity bucketing.
 pub fn extract_affinity_imports(source: &str, file_key: &str) -> BTreeSet<String> {
-    extract_import_targets(source, file_key)
-        .into_iter()
-        .filter_map(|target| target.split('.').next().map(String::from))
+    let targets = extract_import_targets(source, file_key);
+    affinity_imports_from_targets(&targets)
+}
+
+/// Derive top-level non-stdlib affinity imports from already-parsed dotted import targets.
+pub fn affinity_imports_from_targets(targets: &BTreeSet<String>) -> BTreeSet<String> {
+    targets
+        .iter()
+        .filter_map(|target| target.split('.').next())
         .filter(|top| !is_stdlib(top))
+        .map(String::from)
         .collect()
 }
 
