@@ -3,6 +3,9 @@ name = "fast-pytest"
 version = "0.1.0"
 edition = "2021"
 description = "Smart parallel pytest runner with import-affinity bucketing, duration balancing, and changed-test selection"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/xKony/fast-pytest"
 
 [profile.release]
 lto = true

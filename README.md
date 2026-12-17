@@ -26,19 +26,41 @@ On Windows, `pytest-xdist` often feels slower than expected because it spawns N 
 - Supports `--changed` and `--base <REF>`, tracing `git status` / `git diff` through a static dotted + relative Python import graph (plus non-Python fixture/reference files like `.xlsx`, `.csv`, `.json` via exact filenames, f-string/template patterns, helper imports, and directory-glob fallback) to run only affected test files.
 - Auto-detects the project's `.venv`/`venv` `pytest` binary first (falling back to `uv run --no-sync pytest` when `uv.lock` is present, or `pytest` on `PATH`), so existing `pytest` plugins and config work as-is.
 - Handles `pytest` exit code `5` (no tests collected) cleanly when `-k` or `-m` deselects everything in a subset of shards.
+- Aggregates total `passed / failed / skipped / xfailed / errors` counts across all shards in the final summary.
+- Merges per-shard JUnit XML reports when `--junitxml <PATH>` is passed (either directly or after `--`), and automatically isolates `COVERAGE_FILE` per shard and combines coverage reports when `--cov` (`pytest-cov`) is passed.
+- Cancels sibling parallel shards (and skips the serial lane) on the first failure when `-x`, `--exitfirst`, or `--maxfail=1` is passed.
+- Supports project defaults under `[tool.fast-pytest]` in `pyproject.toml` (`jobs`, `serial_patterns`, `cache_file`, `no_cache`, `junitxml`, `pytest`).
 
-## Build and install
+## Install
+
+### With `pip` or `uv` (recommended, no Rust required)
+
+```bash
+pip install fast-pytest
+```
+
+Or run directly without installing into your project environment:
+
+```bash
+uvx fast-pytest
+```
+
+### Prebuilt binaries
+
+Download a standalone archive for Windows (`x86_64`), macOS (`arm64` / `x86_64`), or Linux (`x86_64` / `aarch64`) from [GitHub Releases](https://github.com/xKony/fast-pytest/releases) and place `fast-pytest` on your `PATH`.
+
+### Build from source
 
 Requires Rust (`cargo`):
 
 ```powershell
-cargo build --release
+cargo install --path .
 ```
 
-The binary is written to `target/release/fast-pytest.exe` (or `target/release/fast-pytest` on macOS/Linux). To install it onto your `PATH`:
+Or build without installing (writes `target/release/fast-pytest.exe` on Windows or `target/release/fast-pytest` on macOS/Linux):
 
 ```powershell
-cargo install --path .
+cargo build --release
 ```
 
 ## Usage

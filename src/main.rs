@@ -4,6 +4,7 @@ mod discovery;
 mod imports;
 mod planner;
 mod pytest_config;
+mod reports;
 mod runner;
 
 use std::env;
@@ -17,7 +18,11 @@ use cache::{has_partial_run_flags, load_cache, save_cache};
 use changed::discover_changed_tests;
 use discovery::discover_test_files;
 use planner::build_plan;
-use runner::{is_cancelled, run_plan, PytestCmd, RunConfig, RunOutcome, ShardResult};
+use pytest_config::load_fast_pytest_config;
+use reports::{extract_coverage_config, extract_junitxml_arg};
+use runner::{
+    has_fail_fast_flag, is_cancelled, run_plan, PytestCmd, RunConfig, RunOutcome, ShardResult,
+};
 
 #[derive(Debug)]
 struct CliOptions {
@@ -30,6 +35,7 @@ struct CliOptions {
     pytest_cmd: Option<PytestCmd>,
     cache_file: PathBuf,
     use_cache: bool,
+    junit_output: Option<PathBuf>,
     dry_run: bool,
     verbose: bool,
     extra_pytest_args: Vec<String>,
@@ -134,13 +140,22 @@ fn run() -> Result<ExitCode, String> {
         .pytest_cmd
         .unwrap_or_else(|| detect_pytest_cmd(&opts.root));
 
-    let record_timings = opts.use_cache && !has_partial_run_flags(&opts.extra_pytest_args);
+    let (forwarded_junit, after_junit_args) = extract_junitxml_arg(&opts.extra_pytest_args);
+    let junit_output = opts
+        .junit_output
+        .or_else(|| forwarded_junit.map(|p| resolve_path(Path::new(&p), &opts.root)));
+    let (coverage, shard_extra_args) = extract_coverage_config(&after_junit_args);
+    let fail_fast = has_fail_fast_flag(&shard_extra_args);
+    let record_timings = opts.use_cache && !has_partial_run_flags(&shard_extra_args);
 
     let config = RunConfig {
         root: opts.root.clone(),
         pytest_cmd,
-        extra_args: opts.extra_pytest_args,
+        extra_args: shard_extra_args,
         record_timings,
+        junit_output,
+        coverage,
+        fail_fast,
     };
 
     let verbose = opts.verbose;
@@ -155,11 +170,19 @@ fn run() -> Result<ExitCode, String> {
         }
     }
 
-    println!(
-        "fast-pytest: {} in {:.2}s wall time",
-        summary.outcome.verdict(),
-        summary.wall_elapsed.as_secs_f64()
-    );
+    if let Some(counts_str) = summary.counts.format_summary() {
+        println!(
+            "fast-pytest: {} ({counts_str}) in {:.2}s wall time",
+            summary.outcome.verdict(),
+            summary.wall_elapsed.as_secs_f64()
+        );
+    } else {
+        println!(
+            "fast-pytest: {} in {:.2}s wall time",
+            summary.outcome.verdict(),
+            summary.wall_elapsed.as_secs_f64()
+        );
+    }
 
     Ok(ExitCode::from(summary.outcome.exit_code()))
 }
@@ -297,13 +320,14 @@ where
     let mut args = args.into_iter();
     let mut raw_root = cwd.to_path_buf();
     let mut search_paths = Vec::new();
-    let mut jobs = default_jobs();
+    let mut cli_jobs: Option<usize> = None;
     let mut changed = false;
     let mut base_ref = None;
-    let mut serial_patterns = Vec::new();
-    let mut pytest_cmd = None;
+    let mut cli_serial_patterns = Vec::new();
+    let mut cli_pytest_cmd = None;
     let mut cache_file_override: Option<PathBuf> = None;
-    let mut use_cache = true;
+    let mut cli_no_cache = false;
+    let mut junit_output_override: Option<PathBuf> = None;
     let mut dry_run = false;
     let mut verbose = false;
     let mut extra_pytest_args = Vec::new();
@@ -315,7 +339,7 @@ where
         }
         if let Some(raw) = arg.strip_prefix("-j").filter(|r| !r.is_empty()) {
             let val = raw.strip_prefix('=').unwrap_or(raw);
-            jobs = parse_jobs_value(val)?;
+            cli_jobs = Some(parse_jobs_value(val)?);
             continue;
         }
 
@@ -333,9 +357,13 @@ where
                 print_help();
                 return Ok(None);
             }
+            "-V" | "--version" if inline_val.is_none() => {
+                println!("{}", version_string());
+                return Ok(None);
+            }
             "-j" | "--jobs" => {
                 let val = take_flag_value("--jobs", inline_val, &mut args)?;
-                jobs = parse_jobs_value(&val)?;
+                cli_jobs = Some(parse_jobs_value(&val)?);
             }
             "--root" => {
                 let val = take_flag_value("--root", inline_val, &mut args)?;
@@ -351,18 +379,22 @@ where
             }
             "--serial-pattern" => {
                 let val = take_flag_value("--serial-pattern", inline_val, &mut args)?;
-                serial_patterns.push(val);
+                cli_serial_patterns.push(val);
             }
             "--pytest" => {
                 let val = take_flag_value("--pytest", inline_val, &mut args)?;
-                pytest_cmd = Some(parse_pytest_cmd(&val)?);
+                cli_pytest_cmd = Some(parse_pytest_cmd(&val)?);
             }
             "--cache-file" => {
                 let val = take_flag_value("--cache-file", inline_val, &mut args)?;
                 cache_file_override = Some(PathBuf::from(val));
             }
             "--no-cache" if inline_val.is_none() => {
-                use_cache = false;
+                cli_no_cache = true;
+            }
+            "--junitxml" | "--junit-xml" => {
+                let val = take_flag_value(flag, inline_val, &mut args)?;
+                junit_output_override = Some(PathBuf::from(val));
             }
             "--dry-run" if inline_val.is_none() => {
                 dry_run = true;
@@ -382,9 +414,40 @@ where
     }
 
     let root = resolve_root(&raw_root, cwd)?;
+    let project_cfg = load_fast_pytest_config(&root)?;
+
+    let jobs = cli_jobs.or(project_cfg.jobs).unwrap_or_else(default_jobs);
+
+    let mut serial_patterns = project_cfg.serial_patterns;
+    serial_patterns.extend(cli_serial_patterns);
+
+    let pytest_cmd = match cli_pytest_cmd {
+        Some(cmd) => Some(cmd),
+        None => match project_cfg.pytest {
+            Some(raw) => Some(parse_pytest_cmd(&raw)?),
+            None => None,
+        },
+    };
+
     let cache_file = match cache_file_override {
         Some(path) => resolve_path(&path, cwd),
-        None => root.join(".fast-pytest-cache.json"),
+        None => match project_cfg.cache_file {
+            Some(cfg_path) => resolve_path(Path::new(&cfg_path), &root),
+            None => root.join(".fast-pytest-cache.json"),
+        },
+    };
+
+    let use_cache = if cli_no_cache {
+        false
+    } else {
+        !project_cfg.no_cache.unwrap_or(false)
+    };
+
+    let junit_output = match junit_output_override {
+        Some(path) => Some(resolve_path(&path, cwd)),
+        None => project_cfg
+            .junitxml
+            .map(|cfg_path| resolve_path(Path::new(&cfg_path), &root)),
     };
 
     Ok(Some(CliOptions {
@@ -397,6 +460,7 @@ where
         pytest_cmd,
         cache_file,
         use_cache,
+        junit_output,
         dry_run,
         verbose,
         extra_pytest_args,
@@ -497,6 +561,10 @@ fn split_command_line(input: &str) -> Result<Vec<String>, String> {
     Ok(tokens)
 }
 
+fn version_string() -> &'static str {
+    concat!("fast-pytest ", env!("CARGO_PKG_VERSION"))
+}
+
 fn print_help() {
     println!(
         "\
@@ -514,13 +582,19 @@ OPTIONS:
       --pytest <CMD>         Override pytest command (e.g. \"python -m pytest\" or \"uv run pytest\")
       --cache-file <PATH>    Path to timing cache JSON (default: <root>/.fast-pytest-cache.json)
       --no-cache             Disable reading/writing the timing cache
+      --junitxml <PATH>      Write a merged JUnit XML report across all shards
       --dry-run              Print planned shards and exit without running pytest
   -v, --verbose              Show full shard output even on passing shards
+  -V, --version              Show version information and exit
   -h, --help                 Show this help message
 
 NOTES:
+  - Project defaults can be configured under [tool.fast-pytest] in pyproject.toml
+    (jobs, serial_patterns, cache_file, no_cache, junitxml, pytest).
   - Tests decorated with @pytest.mark.serial or matching --serial-pattern run in a dedicated
     serial lane after parallel shards, preventing file-lock collisions (e.g. shared Excel files).
+  - Passing --cov after `--` isolates COVERAGE_FILE per shard and combines coverage at the end.
+  - Passing -x / --exitfirst / --maxfail=1 after `--` cancels sibling shards on first failure.
   - Each worker receives PYTEST_SHARD_ID and PYTEST_SHARD_COUNT environment variables."
     );
 }
@@ -719,5 +793,84 @@ mod tests {
     fn empty_discovery_exit_code_should_be_5_outside_changed_mode_and_0_in_changed_mode() {
         assert_eq!(empty_discovery_exit_code(false), ExitCode::from(5));
         assert_eq!(empty_discovery_exit_code(true), ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn parse_args_from_should_apply_pyproject_config_and_allow_cli_overrides() {
+        let tmp = TestDir::new("pyproject-cfg");
+        let proj = tmp.0.join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(
+            proj.join("pyproject.toml"),
+            r#"
+[tool.fast-pytest]
+jobs = 3
+serial_patterns = ["*excel*"]
+cache_file = ".cache/timings.json"
+no_cache = false
+junitxml = "reports/junit.xml"
+pytest = "python -m pytest"
+"#,
+        )
+        .unwrap();
+
+        // 1. Defaults come from [tool.fast-pytest].
+        let opts = parse_args_from(["--root".to_string(), "proj".to_string()], &tmp.0)
+            .unwrap()
+            .expect("expected CliOptions");
+        assert_eq!(opts.jobs, 3);
+        assert_eq!(opts.serial_patterns, vec!["*excel*"]);
+        assert_eq!(
+            opts.cache_file,
+            resolve_path(Path::new("proj/.cache/timings.json"), &tmp.0)
+        );
+        assert!(opts.use_cache);
+        assert_eq!(
+            opts.junit_output,
+            Some(resolve_path(Path::new("proj/reports/junit.xml"), &tmp.0))
+        );
+        let cmd = opts.pytest_cmd.expect("expected pytest_cmd from config");
+        assert_eq!(cmd.program, PathBuf::from("python"));
+        assert_eq!(cmd.args, vec!["-m", "pytest"]);
+
+        // 2. CLI flags override scalar config options and append serial patterns.
+        let opts2 = parse_args_from(
+            [
+                "--root=proj".to_string(),
+                "-j5".to_string(),
+                "--serial-pattern=tests/db/*".to_string(),
+                "--no-cache".to_string(),
+                "--junitxml=custom.xml".to_string(),
+            ],
+            &tmp.0,
+        )
+        .unwrap()
+        .expect("expected overridden CliOptions");
+        assert_eq!(opts2.jobs, 5);
+        assert_eq!(opts2.serial_patterns, vec!["*excel*", "tests/db/*"]);
+        assert!(!opts2.use_cache);
+        assert_eq!(
+            opts2.junit_output,
+            Some(resolve_path(Path::new("custom.xml"), &tmp.0))
+        );
+    }
+
+    #[test]
+    fn parse_args_from_should_handle_version_flags() {
+        let tmp = TestDir::new("version-flag");
+        assert!(parse_args_from(["-V".to_string()], &tmp.0)
+            .unwrap()
+            .is_none());
+        assert!(parse_args_from(["--version".to_string()], &tmp.0)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            version_string(),
+            format!("fast-pytest {}", env!("CARGO_PKG_VERSION"))
+        );
+
+        let err = parse_args_from(["--version=1".to_string()], &tmp.0)
+            .expect_err("expected error for --version=1");
+        assert!(err.contains("unknown option"), "unexpected error: {err}");
     }
 }

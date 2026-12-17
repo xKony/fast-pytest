@@ -1,0 +1,420 @@
+#!/usr/bin/env python3
+"""Cross-platform end-to-end integration tests for fast-pytest.
+
+Runs the compiled `fast-pytest` binary against a temporary real pytest project
+to verify parallel execution, aggregated summary counts, JUnit XML merging,
+timing cache recording, serial lanes, `[tool.fast-pytest]` config, `--changed`,
+exit code 5, cross-shard fail-fast (`-x`), and `pytest-cov` combining.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+
+def resolve_binary(argv: list[str]) -> Path:
+    if len(argv) > 1:
+        candidate = Path(argv[1]).resolve()
+        if not candidate.is_file():
+            raise SystemExit(f"fast-pytest binary not found: {candidate}")
+        return candidate
+
+    repo_root = Path(__file__).resolve().parent.parent
+    exe = "fast-pytest.exe" if os.name == "nt" else "fast-pytest"
+    for profile in ("release", "debug"):
+        candidate = repo_root / "target" / profile / exe
+        if candidate.is_file():
+            return candidate
+    raise SystemExit(
+        "fast-pytest binary not found in target/release or target/debug; build it first"
+    )
+
+
+def run_cmd(
+    args: list[str], cwd: Path, check: bool = True
+) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(
+        args,
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if check and proc.returncode != 0:
+        raise AssertionError(
+            f"Command failed (exit {proc.returncode}): {args}\n"
+            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
+    return proc
+
+
+def write_file(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+
+
+def setup_sample_repo(repo: Path) -> None:
+    write_file(
+        repo / "pyproject.toml",
+        """[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "serial: tests that must run sequentially",
+]
+""",
+    )
+    write_file(repo / "pkg" / "__init__.py", "")
+    write_file(
+        repo / "pkg" / "math_ops.py",
+        """def add(a: int, b: int) -> int:
+    return a + b
+
+
+def unused_branch(x: int) -> int:
+    return x * 2
+""",
+    )
+    write_file(
+        repo / "pkg" / "text_ops.py",
+        """def shout(s: str) -> str:
+    return s.upper()
+""",
+    )
+    write_file(repo / "data" / "sample.json", '{"value": 42}\n')
+
+    write_file(
+        repo / "tests" / "test_math.py",
+        """from pkg.math_ops import add
+
+
+def test_add_positive():
+    assert add(2, 3) == 5
+
+
+def test_add_zero():
+    assert add(0, 0) == 0
+""",
+    )
+    write_file(
+        repo / "tests" / "test_text.py",
+        """import json
+from pathlib import Path
+from pkg.text_ops import shout
+
+
+def test_shout():
+    assert shout("hello") == "HELLO"
+
+
+def test_reads_sample_json():
+    data = json.loads(Path("data/sample.json").read_text(encoding="utf-8"))
+    assert data["value"] == 42
+""",
+    )
+    write_file(
+        repo / "tests" / "test_outcomes.py",
+        """import pytest
+
+
+def test_ok():
+    assert True
+
+
+@pytest.mark.skip(reason="intentional skip")
+def test_skipped():
+    assert False
+
+
+@pytest.mark.xfail(reason="intentional xfail")
+def test_xfailed():
+    assert False
+""",
+    )
+    write_file(
+        repo / "tests" / "test_serial.py",
+        """import os
+import pytest
+
+
+@pytest.mark.serial
+def test_serial_lane_env():
+    assert os.environ.get("PYTEST_SHARD_ID") == "serial"
+""",
+    )
+
+    run_cmd(["git", "init", "-q"], repo)
+    run_cmd(["git", "config", "user.email", "e2e@example.com"], repo)
+    run_cmd(["git", "config", "user.name", "E2E"], repo)
+    run_cmd(["git", "add", "."], repo)
+    run_cmd(["git", "commit", "-q", "-m", "initial"], repo)
+
+
+def main() -> None:
+    binary = resolve_binary(sys.argv)
+    pytest_override = f'"{sys.executable}" -m pytest'
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="fast-pytest-e2e-"))
+    try:
+        # 0. Version flag (-V / --version)
+        for flag in ("-V", "--version"):
+            res_ver = run_cmd([str(binary), flag], tmp_dir)
+            out = res_ver.stdout.strip()
+            assert out.startswith("fast-pytest "), f"unexpected {flag} output: {out!r}"
+
+        repo = tmp_dir / "sample-repo"
+        repo.mkdir()
+        setup_sample_repo(repo)
+
+        # 1. Parallel run + serial lane + aggregated summary + timing cache + merged JUnit XML
+        print("[1/7] Parallel run, serial lane, summary counts, cache, merged JUnit XML...")
+        res = run_cmd(
+            [
+                str(binary),
+                "-j",
+                "2",
+                "--pytest",
+                pytest_override,
+                "--junitxml",
+                "reports/junit.xml",
+            ],
+            repo,
+        )
+        assert "PASSED (6 passed, 1 skipped, 1 xfailed)" in res.stdout, res.stdout
+        assert "[PASS] serial" in res.stdout, res.stdout
+
+        cache_path = repo / ".fast-pytest-cache.json"
+        assert cache_path.is_file(), "timing cache was not written"
+        timings = json.loads(cache_path.read_text(encoding="utf-8"))
+        for key in (
+            "tests/test_math.py",
+            "tests/test_text.py",
+            "tests/test_outcomes.py",
+            "tests/test_serial.py",
+        ):
+            assert key in timings, f"missing {key} in cache: {timings}"
+
+        junit_path = repo / "reports" / "junit.xml"
+        assert junit_path.is_file(), "merged JUnit XML was not written"
+        tree = ET.parse(junit_path)
+        root = tree.getroot()
+        assert root.tag == "testsuites"
+        assert root.attrib.get("name") == "fast-pytest"
+        assert int(root.attrib["tests"]) == 8, root.attrib
+        assert int(root.attrib["failures"]) == 0, root.attrib
+        assert int(root.attrib["errors"]) == 0, root.attrib
+        assert len(root.findall("testsuite")) >= 2
+
+        # 2. Forwarded --junitxml after `--` should also merge cleanly
+        print("[2/7] Forwarded --junitxml after `--`...")
+        res_fwd = run_cmd(
+            [
+                str(binary),
+                "-j",
+                "2",
+                "--pytest",
+                pytest_override,
+                "--",
+                "--junitxml=reports/forwarded.xml",
+            ],
+            repo,
+        )
+        assert "PASSED (6 passed, 1 skipped, 1 xfailed)" in res_fwd.stdout, res_fwd.stdout
+        fwd_tree = ET.parse(repo / "reports" / "forwarded.xml")
+        assert int(fwd_tree.getroot().attrib["tests"]) == 8
+
+        # 3. [tool.fast-pytest] project config in pyproject.toml
+        print("[3/7] [tool.fast-pytest] config in pyproject.toml...")
+        write_file(
+            repo / "tests" / "test_pattern_serial.py",
+            """import os
+
+
+def test_pattern_serial():
+    assert os.environ.get("PYTEST_SHARD_ID") == "serial"
+""",
+        )
+        write_file(
+            repo / "pyproject.toml",
+            """[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "serial: tests that must run sequentially",
+]
+
+[tool.fast-pytest]
+jobs = 2
+serial_patterns = ["*pattern_serial*"]
+cache_file = ".cache/custom-timings.json"
+""",
+        )
+        res_cfg = run_cmd(
+            [str(binary), "--pytest", pytest_override],
+            repo,
+        )
+        assert "PASSED (7 passed, 1 skipped, 1 xfailed)" in res_cfg.stdout, res_cfg.stdout
+        custom_cache = repo / ".cache" / "custom-timings.json"
+        assert custom_cache.is_file(), "custom cache_file from pyproject.toml was not written"
+        custom_timings = json.loads(custom_cache.read_text(encoding="utf-8"))
+        assert "tests/test_pattern_serial.py" in custom_timings
+
+        # Restore clean git state after pyproject.toml test
+        (repo / "tests" / "test_pattern_serial.py").unlink()
+        run_cmd(["git", "checkout", "--", "pyproject.toml"], repo)
+
+        # 4. --changed mode (Python import graph + non-Python data file)
+        print("[4/7] --changed mode (Python import + data file)...")
+        write_file(
+            repo / "pkg" / "math_ops.py",
+            """def add(a: int, b: int) -> int:
+    return a + b  # touched
+
+
+def unused_branch(x: int) -> int:
+    return x * 2
+""",
+        )
+        res_changed_py = run_cmd(
+            [str(binary), "--changed", "--dry-run"],
+            repo,
+        )
+        assert "tests/test_math.py" in res_changed_py.stdout, res_changed_py.stdout
+        assert "tests/test_text.py" not in res_changed_py.stdout, res_changed_py.stdout
+        run_cmd(["git", "checkout", "--", "pkg/math_ops.py"], repo)
+
+        write_file(repo / "data" / "sample.json", '{"value": 42, "updated": true}\n')
+        res_changed_data = run_cmd(
+            [str(binary), "--changed", "--dry-run"],
+            repo,
+        )
+        assert "tests/test_text.py" in res_changed_data.stdout, res_changed_data.stdout
+        assert "tests/test_math.py" not in res_changed_data.stdout, res_changed_data.stdout
+        run_cmd(["git", "checkout", "--", "data/sample.json"], repo)
+
+        # 5. Exit code 5 when no tests collected
+        print("[5/7] Exit code 5 when -k selects nothing...")
+        res_empty = run_cmd(
+            [
+                str(binary),
+                "-j",
+                "2",
+                "--pytest",
+                pytest_override,
+                "--",
+                "-k",
+                "nonexistent_test_xyz",
+            ],
+            repo,
+            check=False,
+        )
+        assert res_empty.returncode == 5, (
+            f"expected exit code 5, got {res_empty.returncode}\n{res_empty.stdout}"
+        )
+        assert "NO TESTS COLLECTED" in res_empty.stdout, res_empty.stdout
+
+        # 6. Cross-shard fail-fast (-x) cancels slow sibling shard and skips serial lane
+        print("[6/7] Cross-shard fail-fast (-x)...")
+        ff_repo = tmp_dir / "failfast-repo"
+        ff_repo.mkdir()
+        write_file(
+            ff_repo / "tests" / "test_fast_fail.py",
+            """def test_boom():
+    assert False, "intentional failure"
+""",
+        )
+        write_file(
+            ff_repo / "tests" / "test_slow_sibling.py",
+            """import time
+
+
+def test_slow():
+    time.sleep(10)
+    assert True
+""",
+        )
+        write_file(
+            ff_repo / "tests" / "test_serial_should_skip.py",
+            """import pytest
+
+
+@pytest.mark.serial
+def test_serial_skipped():
+    assert True
+""",
+        )
+        t0 = time.monotonic()
+        res_ff = run_cmd(
+            [str(binary), "-j", "2", "--pytest", pytest_override, "--", "-x"],
+            ff_repo,
+            check=False,
+        )
+        elapsed = time.monotonic() - t0
+        assert res_ff.returncode == 1, f"expected exit code 1, got {res_ff.returncode}"
+        assert elapsed < 6.0, f"fail-fast took too long ({elapsed:.2f}s); sibling not cancelled"
+        assert "[PASS] serial" not in res_ff.stdout, res_ff.stdout
+        assert "FAILED (1 failed)" in res_ff.stdout, res_ff.stdout
+
+        # 7. Coverage isolation & combining (--cov) when pytest-cov is installed
+        has_pytest_cov = (
+            importlib.util.find_spec("pytest_cov") is not None
+            and importlib.util.find_spec("coverage") is not None
+        )
+        if has_pytest_cov:
+            print("[7/7] Coverage isolation & combining (--cov)...")
+            res_cov = run_cmd(
+                [
+                    str(binary),
+                    "-j",
+                    "2",
+                    "--pytest",
+                    pytest_override,
+                    "--",
+                    "--cov=pkg",
+                    "--cov-report=term",
+                    "--cov-report=xml:reports/coverage.xml",
+                ],
+                repo,
+            )
+            assert "PASSED (6 passed, 1 skipped, 1 xfailed)" in res_cov.stdout, res_cov.stdout
+            cov_xml = repo / "reports" / "coverage.xml"
+            assert cov_xml.is_file(), "combined coverage.xml was not generated"
+            cov_text = cov_xml.read_text(encoding="utf-8")
+            assert "math_ops.py" in cov_text and "text_ops.py" in cov_text, cov_text
+
+            # Verify --cov-fail-under=100 fails because unused_branch is uncovered
+            res_cov_fail = run_cmd(
+                [
+                    str(binary),
+                    "-j",
+                    "2",
+                    "--pytest",
+                    pytest_override,
+                    "--",
+                    "--cov=pkg",
+                    "--cov-fail-under=100",
+                ],
+                repo,
+                check=False,
+            )
+            assert res_cov_fail.returncode == 1, (
+                f"expected exit code 1 for --cov-fail-under=100, got {res_cov_fail.returncode}"
+            )
+        else:
+            print("[7/7] Skipping --cov E2E test (pytest-cov not installed in this Python)")
+
+        print("All E2E tests passed!")
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

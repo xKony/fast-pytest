@@ -8,6 +8,167 @@ pub struct PytestConfig {
     pub norecursedirs: Vec<String>,
 }
 
+/// Project-level `fast-pytest` settings read from `[tool.fast-pytest]` in `pyproject.toml`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct FastPytestConfig {
+    pub jobs: Option<usize>,
+    pub serial_patterns: Vec<String>,
+    pub cache_file: Option<String>,
+    pub no_cache: Option<bool>,
+    pub junitxml: Option<String>,
+    pub pytest: Option<String>,
+}
+
+/// Load `[tool.fast-pytest]` settings from `<root>/pyproject.toml`, if present.
+pub fn load_fast_pytest_config(root: &Path) -> Result<FastPytestConfig, String> {
+    let Ok(text) = fs::read_to_string(root.join("pyproject.toml")) else {
+        return Ok(FastPytestConfig::default());
+    };
+    parse_fast_pytest_config(&text)
+}
+
+/// Parse `[tool.fast-pytest]` settings from `pyproject.toml` text.
+pub fn parse_fast_pytest_config(content: &str) -> Result<FastPytestConfig, String> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let mut cfg = FastPytestConfig::default();
+    let mut in_section = false;
+    let mut reading_serial_array = false;
+    let mut array_buf = String::new();
+
+    for raw_line in content.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        if reading_serial_array {
+            array_buf.push(' ');
+            array_buf.push_str(line);
+            if contains_unquoted_close_bracket(line) {
+                cfg.serial_patterns = parse_toml_string_list(&array_buf);
+                reading_serial_array = false;
+                array_buf.clear();
+            }
+            continue;
+        }
+
+        if line.starts_with('[') && line.ends_with(']') {
+            let header = line[1..line.len() - 1].trim();
+            in_section = header == "tool.fast-pytest";
+            continue;
+        }
+
+        if !in_section {
+            continue;
+        }
+
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+
+        match key {
+            "jobs" => {
+                let parsed = val.parse::<usize>().map_err(|_| {
+                    format!("invalid [tool.fast-pytest] jobs value in pyproject.toml: {val}")
+                })?;
+                if parsed == 0 {
+                    return Err(
+                        "[tool.fast-pytest] jobs in pyproject.toml must be at least 1".to_string(),
+                    );
+                }
+                cfg.jobs = Some(parsed);
+            }
+            "serial_patterns" | "serial-patterns" => {
+                if val.starts_with('[') {
+                    if contains_unquoted_close_bracket(val) {
+                        cfg.serial_patterns = parse_toml_string_list(val);
+                    } else {
+                        reading_serial_array = true;
+                        array_buf.clear();
+                        array_buf.push_str(val);
+                    }
+                } else if let Some(s) = parse_toml_string_value(val) {
+                    if !s.trim().is_empty() {
+                        cfg.serial_patterns = vec![s];
+                    }
+                } else {
+                    return Err(format!(
+                        "invalid [tool.fast-pytest] {key} value in pyproject.toml: {val}"
+                    ));
+                }
+            }
+            "cache_file" | "cache-file" => {
+                let s = parse_toml_string_value(val).ok_or_else(|| {
+                    format!("invalid [tool.fast-pytest] {key} value in pyproject.toml: {val}")
+                })?;
+                if !s.trim().is_empty() {
+                    cfg.cache_file = Some(s);
+                }
+            }
+            "no_cache" | "no-cache" => match val {
+                "true" => cfg.no_cache = Some(true),
+                "false" => cfg.no_cache = Some(false),
+                _ => {
+                    return Err(format!(
+                        "invalid [tool.fast-pytest] {key} value in pyproject.toml: {val}"
+                    ));
+                }
+            },
+            "junitxml" | "junit-xml" => {
+                let s = parse_toml_string_value(val).ok_or_else(|| {
+                    format!("invalid [tool.fast-pytest] {key} value in pyproject.toml: {val}")
+                })?;
+                if !s.trim().is_empty() {
+                    cfg.junitxml = Some(s);
+                }
+            }
+            "pytest" => {
+                let s = parse_toml_string_value(val).ok_or_else(|| {
+                    format!("invalid [tool.fast-pytest] pytest value in pyproject.toml: {val}")
+                })?;
+                if !s.trim().is_empty() {
+                    cfg.pytest = Some(s);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(cfg)
+}
+
+fn parse_toml_string_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 2 {
+        return None;
+    }
+    let quote = trimmed.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    if !trimmed.ends_with(quote) {
+        return None;
+    }
+    let inner = &trimmed[1..trimmed.len() - 1];
+    if quote == '\'' {
+        return Some(inner.to_string());
+    }
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next_c) = chars.next() {
+                out.push(next_c);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
 impl PytestConfig {
     pub fn is_empty(&self) -> bool {
         self.testpaths.is_empty() && self.norecursedirs.is_empty()
@@ -295,5 +456,53 @@ testpaths = [
         let cfg = parse_pyproject_pytest_config(toml);
         assert_eq!(cfg.norecursedirs, vec!["[cache]", "dist", "[tmp]"]);
         assert_eq!(cfg.testpaths, vec!["[unit]", "integration"]);
+    }
+
+    #[test]
+    fn parse_fast_pytest_config_should_extract_project_options() {
+        let toml = r#"
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.fast-pytest]
+jobs = 6
+serial_patterns = [
+    "*excel*", # shared workbook tests
+    "tests/db/*",
+]
+cache_file = ".cache/fast-pytest.json"
+no_cache = false
+junitxml = "reports/junit.xml"
+pytest = "uv run --no-sync pytest"
+"#;
+        let cfg = parse_fast_pytest_config(toml).expect("parse [tool.fast-pytest]");
+        assert_eq!(cfg.jobs, Some(6));
+        assert_eq!(cfg.serial_patterns, vec!["*excel*", "tests/db/*"]);
+        assert_eq!(cfg.cache_file.as_deref(), Some(".cache/fast-pytest.json"));
+        assert_eq!(cfg.no_cache, Some(false));
+        assert_eq!(cfg.junitxml.as_deref(), Some("reports/junit.xml"));
+        assert_eq!(cfg.pytest.as_deref(), Some("uv run --no-sync pytest"));
+    }
+
+    #[test]
+    fn parse_fast_pytest_config_should_support_kebab_case_and_reject_invalid_values() {
+        let toml = r#"
+[tool.fast-pytest]
+serial-patterns = "*serial*"
+cache-file = 'custom-cache.json'
+no-cache = true
+junit-xml = "out.xml"
+"#;
+        let cfg = parse_fast_pytest_config(toml).expect("parse kebab-case [tool.fast-pytest]");
+        assert_eq!(cfg.serial_patterns, vec!["*serial*"]);
+        assert_eq!(cfg.cache_file.as_deref(), Some("custom-cache.json"));
+        assert_eq!(cfg.no_cache, Some(true));
+        assert_eq!(cfg.junitxml.as_deref(), Some("out.xml"));
+
+        let bad_jobs = "[tool.fast-pytest]\njobs = 0\n";
+        assert!(parse_fast_pytest_config(bad_jobs).is_err());
+
+        let bad_bool = "[tool.fast-pytest]\nno_cache = maybe\n";
+        assert!(parse_fast_pytest_config(bad_bool).is_err());
     }
 }

@@ -10,6 +10,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::cache::{parse_junit_durations, TimingCache};
 use crate::planner::{Bucket, ExecutionPlan};
+use crate::reports::{
+    finalize_coverage, parse_pytest_summary_counts, write_merged_junit_xml, CoverageConfig,
+    TestCounts,
+};
 
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 
@@ -186,6 +190,9 @@ pub struct RunConfig {
     pub pytest_cmd: PytestCmd,
     pub extra_args: Vec<String>,
     pub record_timings: bool,
+    pub junit_output: Option<PathBuf>,
+    pub coverage: Option<CoverageConfig>,
+    pub fail_fast: bool,
 }
 
 /// Output captured from a single shard (parallel bucket or serial lane).
@@ -196,7 +203,11 @@ pub struct ShardResult {
     pub elapsed: Duration,
     pub stdout: String,
     pub stderr: String,
+    pub counts: TestCounts,
+    pub aborted: bool,
     pub file_durations: BTreeMap<String, f64>,
+    pub junit_xmls: Vec<String>,
+    pub coverage_files: Vec<PathBuf>,
 }
 
 /// Aggregated result across all shards.
@@ -204,6 +215,7 @@ pub struct ShardResult {
 pub struct RunSummary {
     pub wall_elapsed: Duration,
     pub outcome: RunOutcome,
+    pub counts: TestCounts,
     pub updated_timings: TimingCache,
 }
 
@@ -272,17 +284,22 @@ where
 {
     let run_start = Instant::now();
     let temp_dir = TempDir::create()?;
+    let fail_fast_triggered = AtomicBool::new(false);
 
     let parallel_count = plan.parallel_buckets.len();
     let total_shards = parallel_count + usize::from(!plan.serial_files.is_empty());
     let mut outcomes = Vec::with_capacity(total_shards);
     let mut updated_timings = BTreeMap::new();
+    let mut total_counts = TestCounts::default();
+    let mut all_junit_xmls = Vec::new();
+    let mut all_coverage_files = Vec::new();
 
     if parallel_count > 0 {
         let mut first_err: Option<String> = None;
         thread::scope(|s| {
             let (tx, rx) = mpsc::channel::<Result<ShardResult, String>>();
             let temp_path = temp_dir.path();
+            let abort_flag = &fail_fast_triggered;
 
             for bucket in &plan.parallel_buckets {
                 let tx_clone = tx.clone();
@@ -294,6 +311,7 @@ where
                         temp_path,
                         max_cmdline_len,
                         cancel,
+                        abort_flag,
                     );
                     let _ = tx_clone.send(res);
                 });
@@ -303,9 +321,18 @@ where
             for res in rx {
                 match res {
                     Ok(sr) => {
+                        if sr.aborted {
+                            continue;
+                        }
+                        if config.fail_fast && sr.outcome == RunOutcome::Failed {
+                            fail_fast_triggered.store(true, Ordering::SeqCst);
+                        }
                         on_shard_finish(&sr);
                         outcomes.push(sr.outcome);
+                        total_counts.merge(&sr.counts);
                         updated_timings.extend(sr.file_durations);
+                        all_junit_xmls.extend(sr.junit_xmls);
+                        all_coverage_files.extend(sr.coverage_files);
                     }
                     Err(err) => {
                         if first_err.is_none() {
@@ -325,31 +352,55 @@ where
         return Err("interrupted by signal".to_string());
     }
 
-    if !plan.serial_files.is_empty() {
+    if !plan.serial_files.is_empty() && !fail_fast_triggered.load(Ordering::SeqCst) {
         let res = run_shard_process(
             "serial".to_string(),
             "serial",
             1,
             &plan.serial_files,
             config,
+            temp_dir.path(),
             &temp_dir.path().join("junit-serial.xml"),
             max_cmdline_len,
             cancel,
+            &fail_fast_triggered,
         )?;
-        on_shard_finish(&res);
-        outcomes.push(res.outcome);
-        updated_timings.extend(res.file_durations);
+        if !res.aborted {
+            on_shard_finish(&res);
+            outcomes.push(res.outcome);
+            total_counts.merge(&res.counts);
+            updated_timings.extend(res.file_durations);
+            all_junit_xmls.extend(res.junit_xmls);
+            all_coverage_files.extend(res.coverage_files);
+        }
     }
 
-    let outcome = RunOutcome::aggregate(&outcomes);
+    if let Some(ref junit_out) = config.junit_output {
+        write_merged_junit_xml(&all_junit_xmls, junit_out)?;
+    }
+
+    let mut outcome = RunOutcome::aggregate(&outcomes);
+    if let Some(ref cov_cfg) = config.coverage {
+        let cov_ok = finalize_coverage(
+            cov_cfg,
+            &all_coverage_files,
+            &config.root,
+            &config.pytest_cmd,
+        )?;
+        if !cov_ok && outcome == RunOutcome::Passed {
+            outcome = RunOutcome::Failed;
+        }
+    }
 
     Ok(RunSummary {
         wall_elapsed: run_start.elapsed(),
         outcome,
+        counts: total_counts,
         updated_timings,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_bucket(
     bucket: &Bucket,
     total_shards: usize,
@@ -357,6 +408,7 @@ fn run_bucket(
     temp_dir: &Path,
     max_cmdline_len: usize,
     cancel: &AtomicBool,
+    abort: &AtomicBool,
 ) -> Result<ShardResult, String> {
     let label = format!("shard-{}", bucket.id);
     let shard_id_str = bucket.id.to_string();
@@ -367,9 +419,11 @@ fn run_bucket(
         total_shards,
         &bucket.files,
         config,
+        temp_dir,
         &junit_path,
         max_cmdline_len,
         cancel,
+        abort,
     )
 }
 
@@ -380,6 +434,20 @@ pub fn has_junitxml_arg(extra_args: &[String]) -> bool {
             || arg.starts_with("--junitxml=")
             || arg.starts_with("--junit-xml=")
     })
+}
+
+/// Returns true if pytest `extra_args` request fail-fast behavior (`-x`, `--exitfirst`,
+/// or `--maxfail=1` / `--maxfail 1`).
+pub fn has_fail_fast_flag(extra_args: &[String]) -> bool {
+    let mut iter = extra_args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "-x" | "--exitfirst" | "--maxfail=1" => return true,
+            "--maxfail" if iter.next().map(String::as_str) == Some("1") => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Conservative command-line length budget so invocations stay safely below Windows'
@@ -424,11 +492,14 @@ fn run_shard_process(
     shard_count: usize,
     files: &[String],
     config: &RunConfig,
+    temp_dir: &Path,
     junit_path: &Path,
     max_cmdline_len: usize,
     cancel: &AtomicBool,
+    abort: &AtomicBool,
 ) -> Result<ShardResult, String> {
-    let collect_junit = config.record_timings && !has_junitxml_arg(&config.extra_args);
+    let want_junit = config.record_timings || config.junit_output.is_some();
+    let collect_junit = want_junit && !has_junitxml_arg(&config.extra_args);
     let base_len = config.pytest_cmd.program.as_os_str().len()
         + config
             .pytest_cmd
@@ -451,10 +522,17 @@ fn run_shard_process(
     let mut combined_stdout = String::new();
     let mut combined_stderr = String::new();
     let mut file_durations = BTreeMap::new();
+    let mut junit_xmls = Vec::new();
+    let mut coverage_files = Vec::new();
+    let mut aborted = false;
 
     for (chunk_idx, chunk_files) in chunks.into_iter().enumerate() {
         if cancel.load(Ordering::SeqCst) {
             return Err("interrupted by signal".to_string());
+        }
+        if abort.load(Ordering::SeqCst) {
+            aborted = true;
+            break;
         }
 
         let chunk_junit_path = if multi_chunk {
@@ -474,6 +552,12 @@ fn run_shard_process(
         cmd.env("PYTEST_SHARD_COUNT", shard_count.to_string());
         cmd.env("PYTHONUTF8", "1");
 
+        if config.coverage.is_some() {
+            let cov_file = temp_dir.join(format!("coverage-{shard_id}-{chunk_idx}"));
+            cmd.env("COVERAGE_FILE", &cov_file);
+            coverage_files.push(cov_file);
+        }
+
         if collect_junit {
             cmd.arg(format!("--junitxml={}", chunk_junit_path.display()));
         }
@@ -481,8 +565,12 @@ fn run_shard_process(
         cmd.args(&config.extra_args);
         cmd.args(chunk_files);
 
-        let (status, stdout_bytes, stderr_bytes) =
-            run_child_cancellable(&mut cmd, &label, &config.pytest_cmd.program, cancel)?;
+        let Some((status, stdout_bytes, stderr_bytes)) =
+            run_child_cancellable(&mut cmd, &label, &config.pytest_cmd.program, cancel, abort)?
+        else {
+            aborted = true;
+            break;
+        };
 
         let chunk_outcome = RunOutcome::from_pytest_exit(status.code().unwrap_or(1));
         outcomes.push(chunk_outcome);
@@ -502,20 +590,31 @@ fn run_shard_process(
             combined_stderr.push_str(&err_str);
         }
 
-        if collect_junit && chunk_outcome == RunOutcome::Passed {
+        if collect_junit {
             if let Ok(xml) = fs::read_to_string(&chunk_junit_path) {
-                for (k, v) in parse_junit_durations(&xml, chunk_files) {
-                    file_durations.insert(k, v);
+                if config.record_timings && chunk_outcome == RunOutcome::Passed {
+                    for (k, v) in parse_junit_durations(&xml, chunk_files) {
+                        file_durations.insert(k, v);
+                    }
+                }
+                if config.junit_output.is_some() {
+                    junit_xmls.push(xml);
                 }
             }
+        }
+
+        if config.fail_fast && chunk_outcome == RunOutcome::Failed {
+            abort.store(true, Ordering::SeqCst);
+            break;
         }
     }
 
     let elapsed = start.elapsed();
     let outcome = RunOutcome::aggregate(&outcomes);
-    if outcome != RunOutcome::Passed {
+    if outcome != RunOutcome::Passed || aborted {
         file_durations.clear();
     }
+    let counts = parse_pytest_summary_counts(&combined_stdout);
 
     Ok(ShardResult {
         label,
@@ -523,16 +622,23 @@ fn run_shard_process(
         elapsed,
         stdout: combined_stdout,
         stderr: combined_stderr,
+        counts,
+        aborted,
         file_durations,
+        junit_xmls,
+        coverage_files,
     })
 }
+
+type ChildOutput = (ExitStatus, Vec<u8>, Vec<u8>);
 
 fn run_child_cancellable(
     cmd: &mut Command,
     label: &str,
     program: &Path,
     cancel: &AtomicBool,
-) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), String> {
+    abort: &AtomicBool,
+) -> Result<Option<ChildOutput>, String> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd
         .spawn()
@@ -564,6 +670,11 @@ fn run_child_cancellable(
             let _ = child.wait();
             return Err("interrupted by signal".to_string());
         }
+        if abort.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => thread::sleep(Duration::from_millis(25)),
@@ -577,7 +688,7 @@ fn run_child_cancellable(
 
     let stdout_bytes = out_handle.join().unwrap_or_default();
     let stderr_bytes = err_handle.join().unwrap_or_default();
-    Ok((status, stdout_bytes, stderr_bytes))
+    Ok(Some((status, stdout_bytes, stderr_bytes)))
 }
 
 #[cfg(test)]
@@ -770,6 +881,9 @@ exit "$EXIT_CODE"
             pytest_cmd,
             extra_args: vec![],
             record_timings: true,
+            junit_output: None,
+            coverage: None,
+            fail_fast: false,
         };
         let cancel = AtomicBool::new(false);
         let mut streamed_labels = Vec::new();
@@ -800,6 +914,9 @@ exit "$EXIT_CODE"
             pytest_cmd,
             extra_args: vec![],
             record_timings: true,
+            junit_output: None,
+            coverage: None,
+            fail_fast: false,
         };
         let files = vec![
             "tests/test_pass.py".to_string(),
@@ -807,6 +924,7 @@ exit "$EXIT_CODE"
         ];
         let junit_path = tmp.path().join("junit-shard-0.xml");
         let cancel = AtomicBool::new(false);
+        let abort = AtomicBool::new(false);
 
         // Force 1 file per chunk with a tiny command-line budget.
         let sr = run_shard_process(
@@ -815,9 +933,11 @@ exit "$EXIT_CODE"
             1,
             &files,
             &config,
+            tmp.path(),
             &junit_path,
             1,
             &cancel,
+            &abort,
         )
         .expect("run_shard_process");
 
@@ -840,10 +960,14 @@ exit "$EXIT_CODE"
             pytest_cmd,
             extra_args: vec![format!("--junitxml={}", user_xml.display())],
             record_timings: true,
+            junit_output: None,
+            coverage: None,
+            fail_fast: false,
         };
         let files = vec!["tests/test_a.py".to_string()];
         let junit_path = tmp.path().join("junit-shard-0.xml");
         let cancel = AtomicBool::new(false);
+        let abort = AtomicBool::new(false);
 
         let sr = run_shard_process(
             "shard-0".to_string(),
@@ -851,9 +975,11 @@ exit "$EXIT_CODE"
             1,
             &files,
             &config,
+            tmp.path(),
             &junit_path,
             MAX_CMDLINE_LEN,
             &cancel,
+            &abort,
         )
         .expect("run_shard_process");
 
@@ -884,6 +1010,9 @@ exit "$EXIT_CODE"
             pytest_cmd,
             extra_args: vec![],
             record_timings: false,
+            junit_output: None,
+            coverage: None,
+            fail_fast: false,
         };
         let cancel = AtomicBool::new(true);
         let mut callbacks = 0;
@@ -895,5 +1024,65 @@ exit "$EXIT_CODE"
 
         assert!(err.contains("interrupted"), "unexpected error: {err}");
         assert_eq!(callbacks, 0);
+    }
+
+    #[test]
+    fn has_fail_fast_flag_should_detect_exitfirst_and_maxfail_one() {
+        let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert!(has_fail_fast_flag(&to_vec(&["-x"])));
+        assert!(has_fail_fast_flag(&to_vec(&["--exitfirst"])));
+        assert!(has_fail_fast_flag(&to_vec(&["--maxfail=1"])));
+        assert!(has_fail_fast_flag(&to_vec(&["--maxfail", "1"])));
+        assert!(!has_fail_fast_flag(&to_vec(&["--maxfail=2"])));
+        assert!(!has_fail_fast_flag(&to_vec(&["-q", "--tb=short"])));
+    }
+
+    #[test]
+    fn run_plan_should_merge_junit_xml_and_skip_serial_lane_on_fail_fast() {
+        let tmp = TempDir::create().expect("create test temp dir");
+        let pytest_cmd = create_stub_pytest(tmp.path());
+        let merged_xml = tmp.path().join("reports").join("merged.xml");
+        let plan = ExecutionPlan {
+            parallel_buckets: vec![
+                Bucket {
+                    id: 0,
+                    files: vec!["tests/test_a.py".to_string()],
+                    estimated_secs: 1.0,
+                    affinity_groups: vec![],
+                },
+                Bucket {
+                    id: 1,
+                    files: vec!["tests/test_fail.py".to_string()],
+                    estimated_secs: 1.0,
+                    affinity_groups: vec![],
+                },
+            ],
+            serial_files: vec!["tests/test_serial.py".to_string()],
+        };
+        let config = RunConfig {
+            root: tmp.path().to_path_buf(),
+            pytest_cmd,
+            extra_args: vec![],
+            record_timings: false,
+            junit_output: Some(merged_xml.clone()),
+            coverage: None,
+            fail_fast: true,
+        };
+        let cancel = AtomicBool::new(false);
+        let mut streamed_labels = Vec::new();
+
+        let summary = run_plan_with_options(&plan, &config, MAX_CMDLINE_LEN, &cancel, |sr| {
+            streamed_labels.push(sr.label.clone());
+        })
+        .expect("run_plan_with_options with fail_fast + junit_output");
+
+        assert_eq!(summary.outcome, RunOutcome::Failed);
+        assert!(
+            !streamed_labels.iter().any(|l| l == "serial"),
+            "serial lane must be skipped when fail_fast triggers: {streamed_labels:?}"
+        );
+        let xml_text = fs::read_to_string(&merged_xml).expect("read merged JUnit XML");
+        assert!(xml_text.contains("<testsuites name=\"fast-pytest\""));
+        assert!(xml_text.contains("tests/test_fail.py"));
     }
 }
