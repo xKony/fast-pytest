@@ -12,7 +12,7 @@ use std::process::{Command, ExitCode};
 use std::thread;
 use std::time::Instant;
 
-use cache::{load_cache, save_cache};
+use cache::{has_partial_run_flags, load_cache, save_cache};
 use changed::filter_changed_tests;
 use discovery::discover_test_files;
 use planner::build_plan;
@@ -114,11 +114,13 @@ fn run() -> Result<ExitCode, String> {
         .pytest_cmd
         .unwrap_or_else(|| detect_pytest_cmd(&opts.root));
 
+    let record_timings = opts.use_cache && !has_partial_run_flags(&opts.extra_pytest_args);
+
     let config = RunConfig {
         root: opts.root.clone(),
         pytest_cmd,
         extra_args: opts.extra_pytest_args,
-        record_timings: opts.use_cache,
+        record_timings,
     };
 
     let summary = run_plan(&plan, &config)?;
@@ -142,7 +144,7 @@ fn run() -> Result<ExitCode, String> {
         }
     }
 
-    if opts.use_cache && !summary.updated_timings.is_empty() {
+    if record_timings && !summary.updated_timings.is_empty() {
         for (k, v) in summary.updated_timings {
             timing_cache.insert(k, v);
         }

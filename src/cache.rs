@@ -1,9 +1,33 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Cached per-file test durations (in seconds), keyed by normalized relative path.
 pub type TimingCache = BTreeMap<String, f64>;
+
+/// Returns true if pytest `extra_args` contain selection or early-exit flags that
+/// would execute only a subset of tests and therefore poison full-file timing caches.
+pub fn has_partial_run_flags(extra_args: &[String]) -> bool {
+    extra_args.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "-k" | "-m"
+                | "-x"
+                | "--exitfirst"
+                | "--maxfail"
+                | "--lf"
+                | "--last-failed"
+                | "--ff"
+                | "--failed-first"
+                | "--collect-only"
+                | "--co"
+        ) || arg.starts_with("-k")
+            || arg.starts_with("-m")
+            || arg.starts_with("--maxfail=")
+    })
+}
 
 /// Load timing cache from JSON file, returning an empty map if missing or unreadable.
 pub fn load_cache(path: &Path) -> TimingCache {
@@ -13,8 +37,19 @@ pub fn load_cache(path: &Path) -> TimingCache {
     parse_flat_json_map(&content)
 }
 
-/// Save timing cache as a flat, deterministic JSON object.
+/// Save timing cache atomically as a flat, deterministic JSON object.
 pub fn save_cache(path: &Path, cache: &TimingCache) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed to create cache directory {}: {e}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+
     let mut out = String::from("{\n");
     let total = cache.len();
     for (idx, (key, secs)) in cache.iter().enumerate() {
@@ -24,7 +59,34 @@ pub fn save_cache(path: &Path, cache: &TimingCache) -> Result<(), String> {
     }
     out.push_str("}\n");
 
-    fs::write(path, out).map_err(|e| format!("failed to write cache {}: {e}", path.display()))
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(".fast-pytest-cache.json");
+    let tmp_name = format!(".{file_name}.tmp-{}-{nanos}-{seq}", std::process::id());
+    let tmp_path = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => std::path::PathBuf::from(tmp_name),
+    };
+
+    fs::write(&tmp_path, out)
+        .map_err(|e| format!("failed to write temp cache {}: {e}", tmp_path.display()))?;
+
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to replace cache {}: {e}",
+            path.display()
+        ));
+    }
+
+    Ok(())
 }
 
 fn parse_flat_json_map(content: &str) -> TimingCache {
@@ -151,5 +213,62 @@ mod tests {
         let durations = parse_junit_durations(xml, &files);
         assert!((durations["tests/unit/test_math.py"] - 1.0).abs() < 1e-6);
         assert!((durations["tests/api/test_users.py"] - 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn has_partial_run_flags_should_detect_selection_and_early_exit_flags() {
+        let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert!(has_partial_run_flags(&to_vec(&["-k", "test_one"])));
+        assert!(has_partial_run_flags(&to_vec(&["-ktest_one"])));
+        assert!(has_partial_run_flags(&to_vec(&["-m", "smoke"])));
+        assert!(has_partial_run_flags(&to_vec(&["-msmoke"])));
+        assert!(has_partial_run_flags(&to_vec(&["-x"])));
+        assert!(has_partial_run_flags(&to_vec(&["--exitfirst"])));
+        assert!(has_partial_run_flags(&to_vec(&["--maxfail", "2"])));
+        assert!(has_partial_run_flags(&to_vec(&["--maxfail=1"])));
+        assert!(has_partial_run_flags(&to_vec(&["--lf"])));
+        assert!(has_partial_run_flags(&to_vec(&["--last-failed"])));
+        assert!(has_partial_run_flags(&to_vec(&["--ff"])));
+        assert!(has_partial_run_flags(&to_vec(&["--failed-first"])));
+        assert!(has_partial_run_flags(&to_vec(&["--collect-only"])));
+        assert!(has_partial_run_flags(&to_vec(&["--co"])));
+
+        assert!(!has_partial_run_flags(&to_vec(&["-q", "--tb=short", "-rx"])));
+        assert!(!has_partial_run_flags(&[]));
+    }
+
+    #[test]
+    fn save_cache_should_create_parent_dirs_and_roundtrip_atomically() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "fast-pytest-cache-atomic-{}-{nanos}",
+            std::process::id()
+        ));
+        let cache_path = root.join("nested").join("dir").join("timings.json");
+
+        let mut cache = BTreeMap::new();
+        cache.insert("tests/test_a.py".to_string(), 1.25);
+        save_cache(&cache_path, &cache).expect("initial save_cache");
+
+        // Overwrite existing file atomically with updated values.
+        cache.insert("tests/test_b.py".to_string(), 2.5);
+        save_cache(&cache_path, &cache).expect("overwrite save_cache");
+
+        let loaded = load_cache(&cache_path);
+        assert_eq!(loaded.len(), 2);
+        assert!((loaded["tests/test_a.py"] - 1.25).abs() < 1e-6);
+        assert!((loaded["tests/test_b.py"] - 2.5).abs() < 1e-6);
+
+        // No leftover temp files in parent directory.
+        let leftover: Vec<_> = fs::read_dir(cache_path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(leftover, vec!["timings.json".to_string()]);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

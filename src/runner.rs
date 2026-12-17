@@ -274,7 +274,7 @@ fn run_shard_process(
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
-    let file_durations = if config.record_timings {
+    let file_durations = if config.record_timings && outcome == RunOutcome::Passed {
         fs::read_to_string(junit_path)
             .map(|xml| parse_junit_durations(&xml, files))
             .unwrap_or_default()
