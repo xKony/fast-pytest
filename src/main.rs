@@ -403,11 +403,7 @@ where
     }))
 }
 
-fn take_flag_value<I>(
-    flag: &str,
-    inline_val: Option<&str>,
-    args: &mut I,
-) -> Result<String, String>
+fn take_flag_value<I>(flag: &str, inline_val: Option<&str>, args: &mut I) -> Result<String, String>
 where
     I: Iterator<Item = String>,
 {
@@ -688,7 +684,10 @@ mod tests {
         assert!(opts.changed);
         assert_eq!(opts.base_ref.as_deref(), Some("main"));
         assert_eq!(opts.serial_patterns, vec!["*excel*".to_string()]);
-        assert_eq!(opts.cache_file, resolve_path(Path::new("custom.json"), &tmp.0));
+        assert_eq!(
+            opts.cache_file,
+            resolve_path(Path::new("custom.json"), &tmp.0)
+        );
         let cmd = opts.pytest_cmd.expect("expected pytest_cmd");
         assert_eq!(cmd.program, PathBuf::from("python"));
         assert_eq!(cmd.args, vec!["-m", "pytest"]);

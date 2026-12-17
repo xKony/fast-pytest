@@ -43,10 +43,7 @@ pub fn save_cache(path: &Path, cache: &TimingCache) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| {
-                format!(
-                    "failed to create cache directory {}: {e}",
-                    parent.display()
-                )
+                format!("failed to create cache directory {}: {e}", parent.display())
             })?;
         }
     }
@@ -81,10 +78,7 @@ pub fn save_cache(path: &Path, cache: &TimingCache) -> Result<(), String> {
 
     if let Err(e) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "failed to replace cache {}: {e}",
-            path.display()
-        ));
+        return Err(format!("failed to replace cache {}: {e}", path.display()));
     }
 
     Ok(())
@@ -231,10 +225,7 @@ fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
     while let Some(rel) = tag[offset..].find(attr) {
         let idx = offset + rel;
         let after = idx + attr.len();
-        if idx > 0
-            && bytes[idx - 1].is_ascii_whitespace()
-            && tag[after..].starts_with("=\"")
-        {
+        if idx > 0 && bytes[idx - 1].is_ascii_whitespace() && tag[after..].starts_with("=\"") {
             let val_start = after + 2;
             let rest = &tag[val_start..];
             let end = rest.find('"')?;
@@ -318,7 +309,11 @@ mod tests {
         assert!(has_partial_run_flags(&to_vec(&["--collect-only"])));
         assert!(has_partial_run_flags(&to_vec(&["--co"])));
 
-        assert!(!has_partial_run_flags(&to_vec(&["-q", "--tb=short", "-rx"])));
+        assert!(!has_partial_run_flags(&to_vec(&[
+            "-q",
+            "--tb=short",
+            "-rx"
+        ])));
         assert!(!has_partial_run_flags(&[]));
     }
 

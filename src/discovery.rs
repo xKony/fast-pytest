@@ -337,13 +337,17 @@ mod tests {
         ));
         assert!(has_serial_marker("pytestmark = pytest.mark.serial"));
         assert!(has_serial_marker("pytestmark = [pytest.mark.serial]"));
-        assert!(has_serial_marker("@pytest.mark.serial()\ndef test_x(): pass"));
+        assert!(has_serial_marker(
+            "@pytest.mark.serial()\ndef test_x(): pass"
+        ));
         assert!(!has_serial_marker("def test_fast(): pass"));
     }
 
     #[test]
     fn has_serial_marker_should_ignore_comments_docstrings_and_longer_names() {
-        assert!(!has_serial_marker("# @pytest.mark.serial\ndef test_a(): pass"));
+        assert!(!has_serial_marker(
+            "# @pytest.mark.serial\ndef test_a(): pass"
+        ));
         assert!(!has_serial_marker(
             "\"\"\"@pytest.mark.serial\"\"\"\ndef test_b(): pass"
         ));

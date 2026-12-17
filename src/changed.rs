@@ -413,12 +413,7 @@ const GENERIC_PARENT_DIRS: &[&str] = &[
 
 /// Directory-listing API calls that indicate a Python file dynamically loads files from a directory.
 const DIR_SCAN_MARKERS: &[&str] = &[
-    "glob(",
-    "rglob(",
-    "iterdir(",
-    "listdir(",
-    "scandir(",
-    "os.walk(",
+    "glob(", "rglob(", "iterdir(", "listdir(", "scandir(", "os.walk(",
 ];
 
 /// Precomputed match patterns for a changed non-Python data/fixture/reference file

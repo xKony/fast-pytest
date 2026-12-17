@@ -436,11 +436,7 @@ fn run_shard_process(
             .iter()
             .map(|a| a.len() + 3)
             .sum::<usize>()
-        + config
-            .extra_args
-            .iter()
-            .map(|a| a.len() + 3)
-            .sum::<usize>()
+        + config.extra_args.iter().map(|a| a.len() + 3).sum::<usize>()
         + if collect_junit {
             junit_path.as_os_str().len() + 24
         } else {
