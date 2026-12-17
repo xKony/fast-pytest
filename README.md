@@ -4,6 +4,55 @@ A small, zero-dependency Rust CLI that runs `pytest` in parallel across separate
 
 On Windows, `pytest-xdist` often feels slower than expected because it spawns N workers and has every worker collect the entire test suite, re-importing heavy dependencies N times. `fast-pytest` scans test files in Rust without starting Python, groups files by `conftest.py` and third-party imports, balances shards using cached per-file timings, and invokes plain `pytest` processes that only import what their own shard needs.
 
+## How it works
+
+### `pytest-xdist` vs `fast-pytest`
+
+```mermaid
+flowchart TB
+    subgraph xdist["pytest-xdist (-n 4)"]
+        direction TB
+        XC["pytest -n 4 controller"] --> XW0["Worker 0: collects ALL 72 files, imports pandas + polars + openpyxl"]
+        XC --> XW1["Worker 1: collects ALL 72 files, imports pandas + polars + openpyxl"]
+        XC --> XW2["Worker 2: collects ALL 72 files, imports pandas + polars + openpyxl"]
+        XC --> XW3["Worker 3: collects ALL 72 files, imports pandas + polars + openpyxl"]
+        XW0 & XW1 & XW2 & XW3 --> XEND["Heavy imports paid N times; shared files/ports can race"]
+    end
+
+    subgraph fast["fast-pytest (-j 4)"]
+        direction TB
+        FC["Rust static scan (~15 ms, zero Python startup)"] --> FP["Import-affinity + conftest.py + LPT timing cache"]
+        FP --> FW0["Shard 0: pandas files only"]
+        FP --> FW1["Shard 1: polars files only"]
+        FP --> FW2["Shard 2: pure unit files (no heavy imports)"]
+        FP --> FS["Serial lane: @pytest.mark.serial (runs after shards)"]
+        FW0 & FW1 & FW2 --> FS
+        FS --> FCACHE["Update .fast-pytest-cache.json from JUnit XML"]
+    end
+```
+
+### How `--changed` targets only affected tests
+
+```mermaid
+flowchart LR
+    GIT["git status + git diff"] --> PY[".py edits"]
+    GIT --> DATA[".xlsx / .csv / .json fixture edits"]
+    GIT --> CFG["pyproject.toml / pytest.ini / root conftest.py"]
+
+    PY --> GRAPH["Reverse import graph (dotted, relative, __init__.py, conftest.py)"]
+    DATA --> MATCH["Filename, f-string template, or dir-glob match"] --> GRAPH
+    GRAPH --> RUN["Run only affected test files"]
+    CFG --> FULL["Conservative full-suite run"]
+```
+
+| Capability | `pytest` | `pytest-xdist` | `fast-pytest` |
+| --- | --- | --- | --- |
+| Test discovery | Python (1×) | Python (N× full collection) | Rust static scan (~15 ms, 0 Python) |
+| Heavy imports (`pandas`, `polars`, etc.) | 1× | N× (every worker imports all) | Grouped by import affinity |
+| Duration balancing across workers | N/A | Dynamic per-test queue | Cached per-file LPT scheduling |
+| Shared-file / fixed-port tests | Safe | Needs manual `-m` split | Built-in `@pytest.mark.serial` lane |
+| Run only affected tests (`--changed`) | No | No | Yes (`.py` imports + `.xlsx`/fixture files) |
+
 ## What it does
 
 - Discovers test files in Rust while respecting `testpaths` and `norecursedirs` in `pytest.ini`, `pyproject.toml`, `tox.ini`, or `setup.cfg`.
