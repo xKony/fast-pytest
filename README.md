@@ -1,27 +1,21 @@
 # fast-pytest
 
-A zero-dependency Rust CLI that runs `pytest` in parallel using **import-affinity bucketing**, **duration-balanced bin packing**, a **serial lane** for shared-state tests, and **Git-aware `--changed` test selection**.
+A small, zero-dependency Rust CLI that runs `pytest` in parallel across separate worker processes.
 
-Built to solve why `pytest-xdist` often feels slow on Windows:
-- `pytest-xdist` spawns N workers and makes **every worker collect the entire test suite** (re-importing heavy dependencies N times).
-- `fast-pytest` discovers test files in Rust (~2 ms, zero Python imports), clusters files by `conftest.py` and third-party imports, balances shards by cached per-file durations, and spawns plain `pytest` processes that only import the modules needed by their own bucket.
-- Tests that mutate shared files (like Excel workbooks, SQLite databases, or fixed ports) can opt into a dedicated **serial lane** via `@pytest.mark.serial` or `--serial-pattern`, preventing Windows file-lock collisions (`WinError 32`).
+On Windows, `pytest-xdist` often feels slower than expected because it spawns N workers and has every worker collect the entire test suite, re-importing heavy dependencies N times. `fast-pytest` scans test files in Rust without starting Python, groups files by `conftest.py` and third-party imports, balances shards using cached per-file timings, and invokes plain `pytest` processes that only import what their own shard needs.
 
----
+## What it does
 
-## Features
+- Discovers test files in Rust while respecting `testpaths` and `norecursedirs` in `pytest.ini`, `pyproject.toml`, `tox.ini`, or `setup.cfg`.
+- Groups files by nearest `conftest.py` and third-party imports so heavy-import tests stay together and unit-test workers stay light.
+- Saves per-file durations from JUnit XML to `.fast-pytest-cache.json` and packs future runs with Longest Processing Time (LPT) scheduling.
+- Runs tests marked `@pytest.mark.serial` or matched by `--serial-pattern` sequentially after the parallel shards finish, avoiding file-lock collisions (`WinError 32`) or fixed-port conflicts.
+- Passes `PYTEST_SHARD_ID` and `PYTEST_SHARD_COUNT` to every worker.
+- Supports `--changed` and `--base <REF>`, tracing `git status` / `git diff` through a static dotted + relative Python import graph to run only affected test files.
+- Auto-detects the project's `.venv`/`venv` `pytest` binary first (falling back to `uv run --no-sync pytest` when `uv.lock` is present, or `pytest` on `PATH`), so existing `pytest` plugins and config work as-is.
+- Handles `pytest` exit code `5` (no tests collected) cleanly when `-k` or `-m` deselects everything in a subset of shards.
 
-- **Zero external Rust dependencies** - compiles fast, tiny single binary.
-- **Import-affinity + `conftest.py` clustering** - keeps heavy-import tests grouped so light unit-test workers stay fast and low-memory.
-- **LPT duration bin packing** - records per-file timings from JUnit XML into `.fast-pytest-cache.json` and balances future runs so no straggler shard holds up the suite.
-- **Serial lane for shared-state tests** - `@pytest.mark.serial` or `--serial-pattern "*excel*"` runs sequentially after parallel shards finish.
-- **Per-shard isolation env vars** - every worker receives `PYTEST_SHARD_ID` and `PYTEST_SHARD_COUNT`.
-- **Static import-graph `--changed` mode** - uses `git status` / `git diff` + static Python import scanning to run only affected tests during agent or human debug loops.
-- **100% `pytest` plugin compatible** - delegates execution to plain `uv run pytest` / `pytest`.
-
----
-
-## Build & Install
+## Build and install
 
 Requires Rust (`cargo`):
 
@@ -29,15 +23,11 @@ Requires Rust (`cargo`):
 cargo build --release
 ```
 
-Binary output: `target/release/fast-pytest.exe` (or `target/release/fast-pytest` on macOS/Linux).
-
-To install onto your `PATH`:
+The binary is written to `target/release/fast-pytest.exe` (or `target/release/fast-pytest` on macOS/Linux). To install it onto your `PATH`:
 
 ```powershell
 cargo install --path .
 ```
-
----
 
 ## Usage
 
@@ -45,48 +35,59 @@ cargo install --path .
 # Run all tests in parallel (default: min(cores, 4) on Windows, min(cores, 8) on Linux/macOS)
 fast-pytest
 
-# Choose worker count explicitly
+# Pick the worker count
 fast-pytest -j 4
 
-# Preview planned shards and import affinities without running pytest
+# Print planned shards and import affinities without running pytest
 fast-pytest --dry-run
 
-# Run only tests affected by uncommitted Git changes (fast debug loop)
+# Run only tests affected by uncommitted Git changes
 fast-pytest --changed
 
 # Run tests affected since main
 fast-pytest --base main
 
-# Force tests matching a glob into the serial lane
+# Force matching files into the serial lane
 fast-pytest --serial-pattern "*excel*" --serial-pattern "tests/db/*"
 
-# Pass extra flags directly to pytest after `--`
+# Forward extra flags to pytest after `--`
 fast-pytest -j 4 -- -q --maxfail=1
 ```
 
----
-
 ## Benchmarks
 
-Run the included synthetic benchmark suite (22 test files: 12 pure-unit, 8 heavy-import, 2 `@pytest.mark.serial` shared-file tests):
+### Real-world open-source repos
+
+Measured on Windows (16-thread CPU, Python 3.13 `.venv`, `-j 4`, wall-clock time):
+
+| Repository | Test Files | `pytest` (sequential) | `fast-pytest -j 4` (cold) | `fast-pytest -j 4` (warm) | Warm Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [pallets/flask](https://github.com/pallets/flask) | 22 | 6.63s | 2.37s | 1.78s | 3.7x |
+| [pallets/click](https://github.com/pallets/click) | 43 | 10.93s | 5.43s | 3.25s | 3.4x |
+| [Textualize/rich](https://github.com/Textualize/rich) | 63 | 8.89s | 4.44s | 2.81s | 3.2x |
+| [encode/starlette](https://github.com/encode/starlette) | 31 | 20.51s | 8.61s | 6.91s (`5.44s` at `-j 8`) | 3.0x (`3.8x` at `-j 8`) |
+
+All four runs matched sequential `pytest` test counts identically. On `starlette`, editing `starlette/schemas.py` with `--changed` selected 1 of 31 test files; on `rich`, editing `rich/bar.py` selected 1 of 63 (`tests/test_block_bar.py`).
+
+Because sharding is file-level, a single slow file sets a floor on full-suite speedup (for example, `rich/tests/test_live.py` takes ~2.3s by itself). Suites with hardcoded shared ports (such as `encode/httpx`, whose `conftest.py` binds port `8000`) need `--serial-pattern` for the files that use that fixture so parallel workers do not collide on the port.
+
+### Included synthetic suite
+
+The repo also ships a small synthetic benchmark (22 test files: 12 pure-unit, 8 heavy-import, 2 `@pytest.mark.serial` shared-file tests):
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\bench\run_bench.ps1 -Jobs 4
 ```
 
-Measured on Windows (Python 3.15, 22 test files: 12 unit, 8 heavy-import, 2 `@pytest.mark.serial` shared-file tests):
+Measured on Windows (Python 3.15):
 
-| Runner | Wall Time | Speedup vs Sequential |
+| Runner | Wall Time | Speedup |
 | --- | ---: | ---: |
 | `pytest` (sequential) | 4.40s | 1.0x |
 | `fast-pytest -j 4` (cold) | 2.59s | 1.7x |
 | `fast-pytest -j 4` (warm cache) | 2.54s | 1.7x |
 | `fast-pytest --changed` (1 module edited) | 1.50s | 2.9x |
 
-*(Speedup scales much higher on larger real-world suites where sequential runs take 30-120s+.)*
-
----
-
 ## License
 
-MIT - see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE).
