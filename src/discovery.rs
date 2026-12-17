@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -167,9 +167,13 @@ pub fn discover_test_files(
     }
 
     // Also check ancestor conftest.py files when search_paths points into a subdirectory.
+    let mut checked_ancestor_dirs: HashSet<&Path> = HashSet::new();
     for key in discovered.keys() {
         let mut cursor = Path::new(key).parent();
         while let Some(dir) = cursor {
+            if !checked_ancestor_dirs.insert(dir) {
+                break;
+            }
             if root.join(dir).join("conftest.py").is_file() {
                 conftest_dirs.insert(normalize_rel_path(dir));
             }
@@ -241,33 +245,36 @@ pub fn has_serial_marker(source: &str) -> bool {
 }
 
 /// Simple `*` and `?` glob matcher for `--serial-pattern` and `norecursedirs`.
+/// Operates directly on `&str` slices without heap allocations.
 pub fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0, 0);
-    let (mut star_pi, mut star_ti) = (None, 0);
+    let mut p = pattern;
+    let mut t = text;
+    let mut star: Option<(&str, &str)> = None;
 
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_pi = Some(pi);
-            star_ti = ti;
-            pi += 1;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
+    while let Some(tc) = t.chars().next() {
+        if let Some(pc) = p.chars().next() {
+            if pc == '?' || pc == tc {
+                p = &p[pc.len_utf8()..];
+                t = &t[tc.len_utf8()..];
+                continue;
+            }
+            if pc == '*' {
+                p = &p[1..];
+                star = Some((p, t));
+                continue;
+            }
+        }
+        if let Some((sp, st)) = star {
+            let next_st = &st[st.chars().next().map_or(0, char::len_utf8)..];
+            p = sp;
+            t = next_st;
+            star = Some((sp, next_st));
         } else {
             return false;
         }
     }
 
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
+    p.bytes().all(|b| b == b'*')
 }
 
 #[cfg(test)]

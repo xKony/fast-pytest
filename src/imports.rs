@@ -15,6 +15,7 @@ const STDLIB_MODULES: &[&str] = &[
     "bisect",
     "builtins",
     "bz2",
+    "cProfile",
     "calendar",
     "cmath",
     "cmd",
@@ -30,7 +31,6 @@ const STDLIB_MODULES: &[&str] = &[
     "contextvars",
     "copy",
     "copyreg",
-    "cProfile",
     "csv",
     "ctypes",
     "curses",
@@ -184,7 +184,7 @@ const STDLIB_MODULES: &[&str] = &[
 ];
 
 pub fn is_stdlib(module: &str) -> bool {
-    STDLIB_MODULES.contains(&module)
+    STDLIB_MODULES.binary_search(&module).is_ok()
 }
 
 /// Canonical Python module path derived from a normalized relative `.py` file key.
@@ -556,5 +556,21 @@ import alpha, \\
         assert!(targets.contains("pkg.sub.bar"));
         assert!(targets.contains("alpha"));
         assert!(targets.contains("beta"));
+    }
+
+    #[test]
+    fn stdlib_modules_should_be_strictly_sorted_in_ascii_order() {
+        for pair in STDLIB_MODULES.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "STDLIB_MODULES out of ASCII order: {:?} >= {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        assert!(is_stdlib("cProfile"));
+        assert!(is_stdlib("__future__"));
+        assert!(is_stdlib("zoneinfo"));
+        assert!(!is_stdlib("numpy"));
     }
 }
