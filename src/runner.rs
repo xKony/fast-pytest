@@ -246,6 +246,41 @@ pub fn has_junitxml_arg(extra_args: &[String]) -> bool {
     })
 }
 
+/// Conservative command-line length budget so invocations stay safely below Windows'
+/// 8,191-char `.bat`/`.cmd` wrapper limit and 32,767-char `CreateProcessW` limit.
+#[cfg(windows)]
+const MAX_CMDLINE_LEN: usize = 7_000;
+#[cfg(not(windows))]
+const MAX_CMDLINE_LEN: usize = 100_000;
+
+/// Split `files` into contiguous chunks so each process invocation stays within `max_cmdline_len`.
+fn chunk_files_for_cmdline(
+    files: &[String],
+    base_len: usize,
+    max_cmdline_len: usize,
+) -> Vec<&[String]> {
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    let mut current_len = base_len;
+
+    for (idx, file) in files.iter().enumerate() {
+        // Account for space separator and potential quoting around the path.
+        let arg_cost = file.len() + 3;
+        if idx > start && current_len + arg_cost > max_cmdline_len {
+            chunks.push(&files[start..idx]);
+            start = idx;
+            current_len = base_len + arg_cost;
+        } else {
+            current_len += arg_cost;
+        }
+    }
+    chunks.push(&files[start..]);
+    chunks
+}
+
 fn run_shard_process(
     label: String,
     shard_id: &str,
@@ -254,48 +289,105 @@ fn run_shard_process(
     config: &RunConfig,
     junit_path: &Path,
 ) -> Result<ShardResult, String> {
-    let mut cmd = Command::new(&config.pytest_cmd.program);
-    cmd.args(&config.pytest_cmd.args);
-    cmd.current_dir(&config.root);
-    cmd.env("PYTEST_SHARD_ID", shard_id);
-    cmd.env("PYTEST_SHARD_COUNT", shard_count.to_string());
-    cmd.env("PYTHONUTF8", "1");
-
     let collect_junit = config.record_timings && !has_junitxml_arg(&config.extra_args);
-    if collect_junit {
-        cmd.arg(format!("--junitxml={}", junit_path.display()));
-    }
+    let base_len = config.pytest_cmd.program.as_os_str().len()
+        + config
+            .pytest_cmd
+            .args
+            .iter()
+            .map(|a| a.len() + 3)
+            .sum::<usize>()
+        + config
+            .extra_args
+            .iter()
+            .map(|a| a.len() + 3)
+            .sum::<usize>()
+        + if collect_junit {
+            junit_path.as_os_str().len() + 24
+        } else {
+            0
+        };
 
-    cmd.args(&config.extra_args);
-    cmd.args(files);
+    let chunks = chunk_files_for_cmdline(files, base_len, MAX_CMDLINE_LEN);
+    let multi_chunk = chunks.len() > 1;
 
     let start = Instant::now();
-    let output = cmd.output().map_err(|e| {
-        format!(
-            "failed to spawn `{}` for {label}: {e}",
-            config.pytest_cmd.program.display()
-        )
-    })?;
+    let mut outcomes = Vec::with_capacity(chunks.len());
+    let mut combined_stdout = String::new();
+    let mut combined_stderr = String::new();
+    let mut file_durations = BTreeMap::new();
+
+    for (chunk_idx, chunk_files) in chunks.into_iter().enumerate() {
+        let chunk_junit_path = if multi_chunk {
+            let stem = junit_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("junit");
+            junit_path.with_file_name(format!("{stem}-chunk-{chunk_idx}.xml"))
+        } else {
+            junit_path.to_path_buf()
+        };
+
+        let mut cmd = Command::new(&config.pytest_cmd.program);
+        cmd.args(&config.pytest_cmd.args);
+        cmd.current_dir(&config.root);
+        cmd.env("PYTEST_SHARD_ID", shard_id);
+        cmd.env("PYTEST_SHARD_COUNT", shard_count.to_string());
+        cmd.env("PYTHONUTF8", "1");
+
+        if collect_junit {
+            cmd.arg(format!("--junitxml={}", chunk_junit_path.display()));
+        }
+
+        cmd.args(&config.extra_args);
+        cmd.args(chunk_files);
+
+        let output = cmd.output().map_err(|e| {
+            format!(
+                "failed to spawn `{}` for {label}: {e}",
+                config.pytest_cmd.program.display()
+            )
+        })?;
+
+        let chunk_outcome = RunOutcome::from_pytest_exit(output.status.code().unwrap_or(1));
+        outcomes.push(chunk_outcome);
+
+        let out_str = String::from_utf8_lossy(&output.stdout);
+        if !out_str.is_empty() {
+            if !combined_stdout.is_empty() && !combined_stdout.ends_with('\n') {
+                combined_stdout.push('\n');
+            }
+            combined_stdout.push_str(&out_str);
+        }
+        let err_str = String::from_utf8_lossy(&output.stderr);
+        if !err_str.is_empty() {
+            if !combined_stderr.is_empty() && !combined_stderr.ends_with('\n') {
+                combined_stderr.push('\n');
+            }
+            combined_stderr.push_str(&err_str);
+        }
+
+        if collect_junit && chunk_outcome == RunOutcome::Passed {
+            if let Ok(xml) = fs::read_to_string(&chunk_junit_path) {
+                for (k, v) in parse_junit_durations(&xml, chunk_files) {
+                    file_durations.insert(k, v);
+                }
+            }
+        }
+    }
+
     let elapsed = start.elapsed();
-
-    let outcome = RunOutcome::from_pytest_exit(output.status.code().unwrap_or(1));
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-
-    let file_durations = if collect_junit && outcome == RunOutcome::Passed {
-        fs::read_to_string(junit_path)
-            .map(|xml| parse_junit_durations(&xml, files))
-            .unwrap_or_default()
-    } else {
-        BTreeMap::new()
-    };
+    let outcome = RunOutcome::aggregate(&outcomes);
+    if outcome != RunOutcome::Passed {
+        file_durations.clear();
+    }
 
     Ok(ShardResult {
         label,
         outcome,
         elapsed,
-        stdout,
-        stderr,
+        stdout: combined_stdout,
+        stderr: combined_stderr,
         file_durations,
     })
 }
@@ -353,5 +445,18 @@ mod tests {
         assert!(has_junitxml_arg(&to_vec(&["--junitxml", "report.xml"])));
         assert!(has_junitxml_arg(&to_vec(&["--junit-xml=report.xml"])));
         assert!(!has_junitxml_arg(&to_vec(&["-q", "--tb=short"])));
+    }
+
+    #[test]
+    fn chunk_files_for_cmdline_should_split_long_lists_within_budget() {
+        let files: Vec<String> = (0..10)
+            .map(|i| format!("tests/subdir/test_module_{i:02}.py"))
+            .collect();
+        // Each file is ~31 chars + 3 = 34 chars; base_len 20 + 2 files = 88 <= 100, 3 files = 122 > 100.
+        let chunks = chunk_files_for_cmdline(&files, 20, 100);
+        assert_eq!(chunks.len(), 5);
+        assert!(chunks.iter().all(|c| c.len() == 2));
+        let flattened: Vec<&String> = chunks.into_iter().flat_map(|c| c.iter()).collect();
+        assert_eq!(flattened.len(), 10);
     }
 }

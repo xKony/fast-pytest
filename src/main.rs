@@ -334,11 +334,7 @@ where
                 let val = args
                     .next()
                     .ok_or_else(|| "missing value for --pytest".to_string())?;
-                let mut parts = val.split_whitespace();
-                let Some(program) = parts.next() else {
-                    return Err("--pytest command cannot be empty".to_string());
-                };
-                pytest_cmd = Some(PytestCmd::new(program, parts.map(String::from).collect()));
+                pytest_cmd = Some(parse_pytest_cmd(&val)?);
             }
             "--cache-file" => {
                 let val = args
@@ -386,6 +382,74 @@ where
         verbose,
         extra_pytest_args,
     }))
+}
+
+fn parse_pytest_cmd(raw: &str) -> Result<PytestCmd, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--pytest command cannot be empty".to_string());
+    }
+    // If the entire value points to an existing executable (e.g. a path containing spaces),
+    // use it directly without splitting.
+    if Path::new(trimmed).is_file() {
+        return Ok(PytestCmd::new(trimmed, Vec::new()));
+    }
+
+    let parts = split_command_line(trimmed)?;
+    let mut iter = parts.into_iter();
+    let Some(program) = iter.next() else {
+        return Err("--pytest command cannot be empty".to_string());
+    };
+    Ok(PytestCmd::new(program, iter.collect()))
+}
+
+fn split_command_line(input: &str) -> Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                if ch == '\\' && q == '"' && matches!(chars.peek(), Some('"' | '\\')) {
+                    if let Some(escaped) = chars.next() {
+                        current.push(escaped);
+                    }
+                } else if ch == q {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => match ch {
+                '"' | '\'' => {
+                    quote = Some(ch);
+                    in_token = true;
+                }
+                c if c.is_whitespace() => {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                }
+                c => {
+                    current.push(c);
+                    in_token = true;
+                }
+            },
+        }
+    }
+
+    if quote.is_some() {
+        return Err("unclosed quote in --pytest command".to_string());
+    }
+    if in_token {
+        tokens.push(current);
+    }
+
+    Ok(tokens)
 }
 
 fn print_help() {
@@ -523,5 +587,31 @@ mod tests {
 
         assert!(cmd.program.is_absolute());
         assert_eq!(cmd.program, resolve_path(&venv_pytest, &tmp.0));
+    }
+
+    #[test]
+    fn parse_pytest_cmd_should_support_quoted_paths_with_spaces_and_direct_file_paths() {
+        let cmd = parse_pytest_cmd(r#""C:\Program Files\Python312\python.exe" -m pytest"#)
+            .expect("parse quoted Windows path");
+        assert_eq!(
+            cmd.program,
+            PathBuf::from(r"C:\Program Files\Python312\python.exe")
+        );
+        assert_eq!(cmd.args, vec!["-m", "pytest"]);
+
+        let single =
+            parse_pytest_cmd("'/opt/my python/bin/python' -m pytest").expect("parse single quotes");
+        assert_eq!(single.program, PathBuf::from("/opt/my python/bin/python"));
+        assert_eq!(single.args, vec!["-m", "pytest"]);
+
+        let tmp = TestDir::new("spaced-pytest-bin");
+        let spaced_dir = tmp.0.join("Program Files").join("Python");
+        fs::create_dir_all(&spaced_dir).unwrap();
+        let exe = spaced_dir.join("pytest.exe");
+        fs::write(&exe, "").unwrap();
+        let direct =
+            parse_pytest_cmd(&exe.to_string_lossy()).expect("parse existing unquoted file path");
+        assert_eq!(direct.program, exe);
+        assert!(direct.args.is_empty());
     }
 }
