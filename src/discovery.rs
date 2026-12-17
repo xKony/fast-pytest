@@ -210,9 +210,34 @@ fn find_nearest_conftest(rel_path: &Path, conftest_dirs: &BTreeSet<String>) -> S
 }
 
 /// Returns true if a test file opts into serial execution via `@pytest.mark.serial`
-/// or `pytestmark = pytest.mark.serial`.
+/// or `pytestmark = pytest.mark.serial`, ignoring comments, strings, and prefix matches
+/// like `pytest.mark.serializer`.
 pub fn has_serial_marker(source: &str) -> bool {
-    source.contains("pytest.mark.serial")
+    const NEEDLE: &str = "pytest.mark.serial";
+    if !source.contains(NEEDLE) {
+        return false;
+    }
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut found = false;
+    crate::imports::for_each_logical_code_line(source, |line| {
+        if found {
+            return;
+        }
+        let bytes = line.as_bytes();
+        let mut start = 0;
+        while let Some(rel) = line[start..].find(NEEDLE) {
+            let idx = start + rel;
+            let before_ok = idx == 0 || !is_ident(bytes[idx - 1]);
+            let after_idx = idx + NEEDLE.len();
+            let after_ok = after_idx == bytes.len() || !is_ident(bytes[after_idx]);
+            if before_ok && after_ok {
+                found = true;
+                return;
+            }
+            start = idx + 1;
+        }
+    });
+    found
 }
 
 /// Simple `*` and `?` glob matcher for `--serial-pattern` and `norecursedirs`.
@@ -286,7 +311,26 @@ mod tests {
             "@pytest.mark.serial\ndef test_excel(): pass"
         ));
         assert!(has_serial_marker("pytestmark = pytest.mark.serial"));
+        assert!(has_serial_marker("pytestmark = [pytest.mark.serial]"));
+        assert!(has_serial_marker("@pytest.mark.serial()\ndef test_x(): pass"));
         assert!(!has_serial_marker("def test_fast(): pass"));
+    }
+
+    #[test]
+    fn has_serial_marker_should_ignore_comments_docstrings_and_longer_names() {
+        assert!(!has_serial_marker("# @pytest.mark.serial\ndef test_a(): pass"));
+        assert!(!has_serial_marker(
+            "\"\"\"@pytest.mark.serial\"\"\"\ndef test_b(): pass"
+        ));
+        assert!(!has_serial_marker(
+            "msg = 'pytest.mark.serial'\ndef test_c(): pass"
+        ));
+        assert!(!has_serial_marker(
+            "@pytest.mark.serializer\ndef test_d(): pass"
+        ));
+        assert!(!has_serial_marker(
+            "custom_pytest.mark.serial = True\ndef test_e(): pass"
+        ));
     }
 
     #[test]

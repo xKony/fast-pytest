@@ -237,6 +237,101 @@ pub fn extract_affinity_imports(source: &str, file_key: &str) -> BTreeSet<String
         .collect()
 }
 
+/// Iterate over logical Python code lines with comments, string literals, and
+/// triple-quoted strings stripped, joining trailing `\` line continuations.
+pub(crate) fn for_each_logical_code_line(source: &str, mut on_line: impl FnMut(&str)) {
+    let mut in_triple: Option<u8> = None;
+    let mut continued = String::new();
+    let mut code_chunk = String::new();
+
+    for raw_line in source.lines() {
+        code_chunk.clear();
+        let bytes = raw_line.as_bytes();
+        let len = bytes.len();
+        let mut i = 0;
+        let mut seg_start = 0;
+        let mut hit_comment = false;
+
+        while i < len {
+            if let Some(q) = in_triple {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                    continue;
+                }
+                if i + 2 < len && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                    in_triple = None;
+                    i += 3;
+                    seg_start = i;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+
+            match bytes[i] {
+                b'#' => {
+                    code_chunk.push_str(&raw_line[seg_start..i]);
+                    seg_start = len;
+                    hit_comment = true;
+                    break;
+                }
+                b'"' | b'\'' => {
+                    let q = bytes[i];
+                    code_chunk.push_str(&raw_line[seg_start..i]);
+                    if i + 2 < len && bytes[i + 1] == q && bytes[i + 2] == q {
+                        in_triple = Some(q);
+                        i += 3;
+                        seg_start = len;
+                    } else {
+                        // Skip single-line string literal contents.
+                        i += 1;
+                        while i < len {
+                            if bytes[i] == b'\\' {
+                                i = (i + 2).min(len);
+                                continue;
+                            }
+                            if bytes[i] == q {
+                                i += 1;
+                                break;
+                            }
+                            i += 1;
+                        }
+                        code_chunk.push(' ');
+                        seg_start = i;
+                    }
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+
+        if in_triple.is_none() && seg_start < len {
+            code_chunk.push_str(&raw_line[seg_start..]);
+        }
+
+        let trimmed_end = code_chunk.trim_end_matches([' ', '\t', '\r']);
+        if in_triple.is_none() && !hit_comment && trimmed_end.ends_with('\\') {
+            let without_bs = &trimmed_end[..trimmed_end.len() - 1];
+            continued.push_str(without_bs);
+            continued.push(' ');
+            continue;
+        }
+
+        if !continued.is_empty() {
+            continued.push_str(&code_chunk);
+            on_line(&continued);
+            continued.clear();
+        } else {
+            on_line(&code_chunk);
+        }
+    }
+
+    if !continued.is_empty() {
+        on_line(&continued);
+    }
+}
+
 /// Extract full dotted import targets from Python source text, resolving relative imports
 /// against `importer_file_key` (e.g. `"rich/progress.py"` -> package `"rich"`).
 pub fn extract_import_targets(source: &str, importer_file_key: &str) -> BTreeSet<String> {
@@ -248,32 +343,32 @@ pub fn extract_import_targets(source: &str, importer_file_key: &str) -> BTreeSet
         .unwrap_or(&[]);
     let mut active_from_base: Option<String> = None;
 
-    for raw_line in source.lines() {
-        let before_comment = raw_line.split('#').next().unwrap_or("").trim();
-        if before_comment.is_empty() {
-            continue;
+    for_each_logical_code_line(source, |raw_code| {
+        let line = raw_code.trim();
+        if line.is_empty() {
+            return;
         }
 
         if let Some(base) = active_from_base.as_deref() {
-            let ended = before_comment.contains(')');
-            let chunk = before_comment.trim_end_matches(')').trim();
+            let ended = line.contains(')');
+            let chunk = line.split(')').next().unwrap_or("").trim();
             collect_from_imported_names(base, chunk, &mut targets);
             if ended {
                 active_from_base = None;
             }
-            continue;
+            return;
         }
 
-        if let Some(rest) = before_comment.strip_prefix("import ") {
+        if let Some(rest) = line.strip_prefix("import ") {
             for part in rest.split(',') {
                 let token = part.split_whitespace().next().unwrap_or("");
                 if is_valid_dotted_ident(token) {
                     targets.insert(token.to_string());
                 }
             }
-        } else if let Some(rest) = before_comment.strip_prefix("from ") {
+        } else if let Some(rest) = line.strip_prefix("from ") {
             let Some((raw_mod, raw_names)) = rest.split_once(" import ") else {
-                continue;
+                return;
             };
             let raw_mod = raw_mod.trim();
             let resolved_base = if raw_mod.starts_with('.') {
@@ -285,7 +380,7 @@ pub fn extract_import_targets(source: &str, importer_file_key: &str) -> BTreeSet
             };
 
             let Some(base) = resolved_base else {
-                continue;
+                return;
             };
 
             if !base.is_empty() {
@@ -304,7 +399,7 @@ pub fn extract_import_targets(source: &str, importer_file_key: &str) -> BTreeSet
                 collect_from_imported_names(&base, names_part, &mut targets);
             }
         }
-    }
+    });
 
     targets
 }
@@ -421,5 +516,45 @@ from ..utils import helper
         let top_src = ModulePath::from_file_key("src.py").unwrap();
         assert_eq!(top_src.canonical(), "src");
         assert!(top_src.package_parts().is_empty());
+    }
+
+    #[test]
+    fn extract_import_targets_should_ignore_imports_in_triple_quoted_strings() {
+        let src = r#"
+"""
+Example usage:
+from fake_pkg import (
+    unclosed_multiline
+"""
+import real_pkg
+'''
+from also_fake import (
+    something
+'''
+from another_real import helper
+"#;
+        let targets = extract_import_targets(src, "tests/test_docstrings.py");
+        assert!(targets.contains("real_pkg"));
+        assert!(targets.contains("another_real"));
+        assert!(targets.contains("another_real.helper"));
+        assert!(!targets.contains("fake_pkg"));
+        assert!(!targets.contains("also_fake"));
+        assert!(!targets.contains("fake_pkg.unclosed_multiline"));
+    }
+
+    #[test]
+    fn extract_import_targets_should_handle_backslash_line_continuations() {
+        let src = "\
+from pkg.sub import \\
+    foo, bar
+import alpha, \\
+    beta as b
+";
+        let targets = extract_import_targets(src, "tests/test_cont.py");
+        assert!(targets.contains("pkg.sub"));
+        assert!(targets.contains("pkg.sub.foo"));
+        assert!(targets.contains("pkg.sub.bar"));
+        assert!(targets.contains("alpha"));
+        assert!(targets.contains("beta"));
     }
 }
