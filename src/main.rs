@@ -7,6 +7,7 @@ mod pytest_config;
 mod runner;
 
 use std::env;
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::thread;
@@ -16,7 +17,7 @@ use cache::{has_partial_run_flags, load_cache, save_cache};
 use changed::discover_changed_tests;
 use discovery::discover_test_files;
 use planner::build_plan;
-use runner::{run_plan, PytestCmd, RunConfig};
+use runner::{is_cancelled, run_plan, PytestCmd, RunConfig, RunOutcome, ShardResult};
 
 struct CliOptions {
     root: PathBuf,
@@ -37,9 +38,22 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("fast-pytest: error: {err}");
-            ExitCode::from(2)
+            if is_cancelled() {
+                eprintln!("fast-pytest: interrupted");
+                ExitCode::from(130)
+            } else {
+                eprintln!("fast-pytest: error: {err}");
+                ExitCode::from(2)
+            }
         }
+    }
+}
+
+fn empty_discovery_exit_code(changed_mode: bool) -> ExitCode {
+    if changed_mode {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(RunOutcome::NoTests.exit_code())
     }
 }
 
@@ -62,8 +76,12 @@ fn run() -> Result<ExitCode, String> {
     };
 
     if tests.is_empty() {
-        println!("fast-pytest: no matching test files to run.");
-        return Ok(ExitCode::SUCCESS);
+        if opts.changed {
+            println!("fast-pytest: no affected test files to run.");
+        } else {
+            println!("fast-pytest: no matching test files found.");
+        }
+        return Ok(empty_discovery_exit_code(opts.changed));
     }
 
     let mut timing_cache = if opts.use_cache {
@@ -124,26 +142,8 @@ fn run() -> Result<ExitCode, String> {
         record_timings,
     };
 
-    let summary = run_plan(&plan, &config)?;
-
-    for sr in &summary.shard_results {
-        println!(
-            "[{}] {} ({:.2}s)",
-            sr.outcome.shard_label(),
-            sr.label,
-            sr.elapsed.as_secs_f64()
-        );
-        if sr.outcome.is_failure() || opts.verbose {
-            if !sr.stdout.trim().is_empty() {
-                println!("{}", sr.stdout.trim_end());
-            }
-            if !sr.stderr.trim().is_empty() {
-                eprintln!("{}", sr.stderr.trim_end());
-            }
-        } else if let Some(last_line) = sr.stdout.lines().rev().find(|l| !l.trim().is_empty()) {
-            println!("  {}", last_line.trim());
-        }
-    }
+    let verbose = opts.verbose;
+    let summary = run_plan(&plan, &config, |sr| print_shard_result(sr, verbose))?;
 
     if record_timings && !summary.updated_timings.is_empty() {
         for (k, v) in summary.updated_timings {
@@ -161,6 +161,26 @@ fn run() -> Result<ExitCode, String> {
     );
 
     Ok(ExitCode::from(summary.outcome.exit_code()))
+}
+
+fn print_shard_result(sr: &ShardResult, verbose: bool) {
+    println!(
+        "[{}] {} ({:.2}s)",
+        sr.outcome.shard_label(),
+        sr.label,
+        sr.elapsed.as_secs_f64()
+    );
+    if sr.outcome.is_failure() || verbose {
+        if !sr.stdout.trim().is_empty() {
+            println!("{}", sr.stdout.trim_end());
+        }
+        if !sr.stderr.trim().is_empty() {
+            eprintln!("{}", sr.stderr.trim_end());
+        }
+    } else if let Some(last_line) = sr.stdout.lines().rev().find(|l| !l.trim().is_empty()) {
+        println!("  {}", last_line.trim());
+    }
+    let _ = io::stdout().flush();
 }
 
 fn default_jobs() -> usize {
@@ -301,12 +321,7 @@ where
                 let val = args
                     .next()
                     .ok_or_else(|| "missing value for --jobs".to_string())?;
-                jobs = val
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid --jobs value: {val}"))?;
-                if jobs == 0 {
-                    return Err("--jobs must be at least 1".to_string());
-                }
+                jobs = parse_jobs_value(&val)?;
             }
             "--root" => {
                 let val = args
@@ -351,6 +366,32 @@ where
             "-v" | "--verbose" => {
                 verbose = true;
             }
+            other if other.starts_with("-j") && other.len() > 2 => {
+                let raw = &other[2..];
+                let val = raw.strip_prefix('=').unwrap_or(raw);
+                jobs = parse_jobs_value(val)?;
+            }
+            other if other.starts_with("--") && other.contains('=') => {
+                let Some((flag, val)) = other.split_once('=') else {
+                    unreachable!();
+                };
+                match flag {
+                    "--jobs" => jobs = parse_jobs_value(val)?,
+                    "--root" => raw_root = PathBuf::from(val),
+                    "--base" => {
+                        base_ref = Some(val.to_string());
+                        changed = true;
+                    }
+                    "--serial-pattern" => serial_patterns.push(val.to_string()),
+                    "--pytest" => pytest_cmd = Some(parse_pytest_cmd(val)?),
+                    "--cache-file" => cache_file_override = Some(PathBuf::from(val)),
+                    _ => {
+                        return Err(format!(
+                            "unknown option '{other}' (pass extra pytest flags after `--`)"
+                        ));
+                    }
+                }
+            }
             other if other.starts_with('-') => {
                 return Err(format!(
                     "unknown option '{other}' (pass extra pytest flags after `--`)"
@@ -382,6 +423,16 @@ where
         verbose,
         extra_pytest_args,
     }))
+}
+
+fn parse_jobs_value(val: &str) -> Result<usize, String> {
+    let jobs = val
+        .parse::<usize>()
+        .map_err(|_| format!("invalid --jobs value: {val}"))?;
+    if jobs == 0 {
+        return Err("--jobs must be at least 1".to_string());
+    }
+    Ok(jobs)
 }
 
 fn parse_pytest_cmd(raw: &str) -> Result<PytestCmd, String> {
@@ -613,5 +664,47 @@ mod tests {
             parse_pytest_cmd(&exe.to_string_lossy()).expect("parse existing unquoted file path");
         assert_eq!(direct.program, exe);
         assert!(direct.args.is_empty());
+    }
+
+    #[test]
+    fn parse_args_from_should_support_equals_and_compact_jobs_syntax() {
+        let tmp = TestDir::new("equals-flags");
+        let backend = tmp.0.join("backend");
+        fs::create_dir_all(&backend).unwrap();
+
+        let opts = parse_args_from(
+            [
+                "--jobs=6".to_string(),
+                "--root=backend".to_string(),
+                "--base=main".to_string(),
+                "--serial-pattern=*excel*".to_string(),
+                "--cache-file=custom.json".to_string(),
+                "--pytest=python -m pytest".to_string(),
+            ],
+            &tmp.0,
+        )
+        .unwrap()
+        .expect("expected CliOptions");
+
+        assert_eq!(opts.jobs, 6);
+        assert_eq!(opts.root, resolve_path(Path::new("backend"), &tmp.0));
+        assert!(opts.changed);
+        assert_eq!(opts.base_ref.as_deref(), Some("main"));
+        assert_eq!(opts.serial_patterns, vec!["*excel*".to_string()]);
+        assert_eq!(opts.cache_file, resolve_path(Path::new("custom.json"), &tmp.0));
+        let cmd = opts.pytest_cmd.expect("expected pytest_cmd");
+        assert_eq!(cmd.program, PathBuf::from("python"));
+        assert_eq!(cmd.args, vec!["-m", "pytest"]);
+
+        let compact = parse_args_from(["-j3".to_string()], &tmp.0)
+            .unwrap()
+            .expect("expected CliOptions for -j3");
+        assert_eq!(compact.jobs, 3);
+    }
+
+    #[test]
+    fn empty_discovery_exit_code_should_be_5_outside_changed_mode_and_0_in_changed_mode() {
+        assert_eq!(empty_discovery_exit_code(false), ExitCode::from(5));
+        assert_eq!(empty_discovery_exit_code(true), ExitCode::SUCCESS);
     }
 }

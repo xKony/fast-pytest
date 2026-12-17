@@ -1,12 +1,79 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::cache::{parse_junit_durations, TimingCache};
 use crate::planner::{Bucket, ExecutionPlan};
+
+static CANCELLED: AtomicBool = AtomicBool::new(false);
+
+/// Returns true if an interrupt/termination signal (`SIGINT`/`SIGTERM`/`Ctrl+C`) has been received.
+pub fn is_cancelled() -> bool {
+    CANCELLED.load(Ordering::SeqCst)
+}
+
+#[cfg(windows)]
+mod signal_handler {
+    use super::CANCELLED;
+    use std::sync::atomic::Ordering;
+    use std::sync::Once;
+
+    extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+
+    unsafe extern "system" fn handler(_ctrl_type: u32) -> i32 {
+        CANCELLED.store(true, Ordering::SeqCst);
+        1
+    }
+
+    pub fn install() {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| unsafe {
+            SetConsoleCtrlHandler(Some(handler), 1);
+        });
+    }
+}
+
+#[cfg(unix)]
+mod signal_handler {
+    use super::CANCELLED;
+    use std::sync::atomic::Ordering;
+    use std::sync::Once;
+
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+
+    extern "C" {
+        fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+
+    extern "C" fn handler(_sig: i32) {
+        CANCELLED.store(true, Ordering::SeqCst);
+    }
+
+    pub fn install() {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| unsafe {
+            signal(SIGINT, handler);
+            signal(SIGTERM, handler);
+        });
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+mod signal_handler {
+    pub fn install() {}
+}
 
 /// Non-empty command specification for invoking pytest.
 #[derive(Debug, Clone)]
@@ -123,7 +190,6 @@ pub struct ShardResult {
 /// Aggregated result across all shards.
 #[derive(Debug)]
 pub struct RunSummary {
-    pub shard_results: Vec<ShardResult>,
     pub wall_elapsed: Duration,
     pub outcome: RunOutcome,
     pub updated_timings: TimingCache,
@@ -134,14 +200,27 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn create() -> Result<Self, String> {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!("fast-pytest-{}-{nanos}", std::process::id()));
-        fs::create_dir_all(&dir)
-            .map_err(|e| format!("failed to create temp dir {}: {e}", dir.display()))?;
-        Ok(Self(dir))
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+
+        for _ in 0..100 {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!("fast-pytest-{pid}-{nanos}-{seq}"));
+            match fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!("failed to create temp dir {}: {e}", dir.display()));
+                }
+            }
+        }
+
+        Err("failed to allocate unique temp dir after 100 attempts".to_string())
     }
 
     fn path(&self) -> &Path {
@@ -155,38 +234,63 @@ impl Drop for TempDir {
     }
 }
 
-/// Execute the planned parallel buckets concurrently, followed by any serial lane.
-pub fn run_plan(plan: &ExecutionPlan, config: &RunConfig) -> Result<RunSummary, String> {
+/// Execute the planned parallel buckets concurrently, streaming each finished shard to
+/// `on_shard_finish` as soon as it completes, followed by any serial lane.
+pub fn run_plan<F>(
+    plan: &ExecutionPlan,
+    config: &RunConfig,
+    mut on_shard_finish: F,
+) -> Result<RunSummary, String>
+where
+    F: FnMut(&ShardResult),
+{
+    signal_handler::install();
     let run_start = Instant::now();
     let temp_dir = TempDir::create()?;
 
     let parallel_count = plan.parallel_buckets.len();
-    let mut shard_results =
-        Vec::with_capacity(parallel_count + usize::from(!plan.serial_files.is_empty()));
+    let total_shards = parallel_count + usize::from(!plan.serial_files.is_empty());
+    let mut outcomes = Vec::with_capacity(total_shards);
+    let mut updated_timings = BTreeMap::new();
 
     if parallel_count > 0 {
-        let parallel_results: Vec<Result<ShardResult, String>> = thread::scope(|s| {
-            let handles: Vec<_> = plan
-                .parallel_buckets
-                .iter()
-                .map(|bucket| {
-                    let temp_path = temp_dir.path();
-                    s.spawn(move || run_bucket(bucket, parallel_count, config, temp_path))
-                })
-                .collect();
+        let mut first_err: Option<String> = None;
+        thread::scope(|s| {
+            let (tx, rx) = mpsc::channel::<Result<ShardResult, String>>();
+            let temp_path = temp_dir.path();
 
-            handles
-                .into_iter()
-                .map(|h| {
-                    h.join()
-                        .unwrap_or_else(|_| Err("worker thread panicked".to_string()))
-                })
-                .collect()
+            for bucket in &plan.parallel_buckets {
+                let tx_clone = tx.clone();
+                s.spawn(move || {
+                    let res = run_bucket(bucket, parallel_count, config, temp_path);
+                    let _ = tx_clone.send(res);
+                });
+            }
+            drop(tx);
+
+            for res in rx {
+                match res {
+                    Ok(sr) => {
+                        on_shard_finish(&sr);
+                        outcomes.push(sr.outcome);
+                        updated_timings.extend(sr.file_durations);
+                    }
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+            }
         });
 
-        for res in parallel_results {
-            shard_results.push(res?);
+        if let Some(err) = first_err {
+            return Err(err);
         }
+    }
+
+    if is_cancelled() {
+        return Err("interrupted by signal".to_string());
     }
 
     if !plan.serial_files.is_empty() {
@@ -198,20 +302,14 @@ pub fn run_plan(plan: &ExecutionPlan, config: &RunConfig) -> Result<RunSummary, 
             config,
             &temp_dir.path().join("junit-serial.xml"),
         )?;
-        shard_results.push(res);
+        on_shard_finish(&res);
+        outcomes.push(res.outcome);
+        updated_timings.extend(res.file_durations);
     }
 
-    let mut updated_timings = BTreeMap::new();
-    let outcomes: Vec<RunOutcome> = shard_results.iter().map(|sr| sr.outcome).collect();
     let outcome = RunOutcome::aggregate(&outcomes);
-    for sr in &shard_results {
-        for (k, v) in &sr.file_durations {
-            updated_timings.insert(k.clone(), *v);
-        }
-    }
 
     Ok(RunSummary {
-        shard_results,
         wall_elapsed: run_start.elapsed(),
         outcome,
         updated_timings,
@@ -318,6 +416,10 @@ fn run_shard_process(
     let mut file_durations = BTreeMap::new();
 
     for (chunk_idx, chunk_files) in chunks.into_iter().enumerate() {
+        if is_cancelled() {
+            return Err("interrupted by signal".to_string());
+        }
+
         let chunk_junit_path = if multi_chunk {
             let stem = junit_path
                 .file_stem()
@@ -342,24 +444,20 @@ fn run_shard_process(
         cmd.args(&config.extra_args);
         cmd.args(chunk_files);
 
-        let output = cmd.output().map_err(|e| {
-            format!(
-                "failed to spawn `{}` for {label}: {e}",
-                config.pytest_cmd.program.display()
-            )
-        })?;
+        let (status, stdout_bytes, stderr_bytes) =
+            run_child_cancellable(&mut cmd, &label, &config.pytest_cmd.program)?;
 
-        let chunk_outcome = RunOutcome::from_pytest_exit(output.status.code().unwrap_or(1));
+        let chunk_outcome = RunOutcome::from_pytest_exit(status.code().unwrap_or(1));
         outcomes.push(chunk_outcome);
 
-        let out_str = String::from_utf8_lossy(&output.stdout);
+        let out_str = String::from_utf8_lossy(&stdout_bytes);
         if !out_str.is_empty() {
             if !combined_stdout.is_empty() && !combined_stdout.ends_with('\n') {
                 combined_stdout.push('\n');
             }
             combined_stdout.push_str(&out_str);
         }
-        let err_str = String::from_utf8_lossy(&output.stderr);
+        let err_str = String::from_utf8_lossy(&stderr_bytes);
         if !err_str.is_empty() {
             if !combined_stderr.is_empty() && !combined_stderr.ends_with('\n') {
                 combined_stderr.push('\n');
@@ -389,6 +487,60 @@ fn run_shard_process(
         stdout: combined_stdout,
         stderr: combined_stderr,
         file_durations,
+    })
+}
+
+fn run_child_cancellable(
+    cmd: &mut Command,
+    label: &str,
+    program: &Path,
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), String> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn `{}` for {label}: {e}", program.display()))?;
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    thread::scope(|s| {
+        let out_handle = s.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(ref mut pipe) = stdout_pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let err_handle = s.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(ref mut pipe) = stderr_pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let status = loop {
+            if is_cancelled() {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err("interrupted by signal".to_string());
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => thread::sleep(Duration::from_millis(25)),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("failed waiting on {label}: {e}"));
+                }
+            }
+        };
+
+        let stdout_bytes = out_handle.join().unwrap_or_default();
+        let stderr_bytes = err_handle.join().unwrap_or_default();
+        Ok((status, stdout_bytes, stderr_bytes))
     })
 }
 
@@ -458,5 +610,20 @@ mod tests {
         assert!(chunks.iter().all(|c| c.len() == 2));
         let flattened: Vec<&String> = chunks.into_iter().flat_map(|c| c.iter()).collect();
         assert_eq!(flattened.len(), 10);
+    }
+
+    #[test]
+    fn temp_dir_create_should_produce_unique_directories_and_clean_up() {
+        let d1 = TempDir::create().expect("create temp dir 1");
+        let d2 = TempDir::create().expect("create temp dir 2");
+        assert_ne!(d1.path(), d2.path());
+        assert!(d1.path().is_dir());
+        assert!(d2.path().is_dir());
+        let p1 = d1.path().to_path_buf();
+        let p2 = d2.path().to_path_buf();
+        drop(d1);
+        drop(d2);
+        assert!(!p1.exists());
+        assert!(!p2.exists());
     }
 }
