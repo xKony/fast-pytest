@@ -33,8 +33,36 @@ pub struct ShardResult {
 pub struct RunSummary {
     pub shard_results: Vec<ShardResult>,
     pub wall_elapsed: Duration,
-    pub all_passed: bool,
+    pub exit_code: u8,
     pub updated_timings: TimingCache,
+}
+
+/// Aggregate shard exit codes following pytest's conventions:
+/// - Exit code 0: tests ran and passed.
+/// - Exit code 5: no tests were collected (e.g. deselected by `-k` / `-m`).
+/// If at least one shard exited 0 and all others exited 0 or 5, the overall run passes (0).
+/// If every shard exited 5, the overall run returns 5.
+/// Otherwise, any non-zero/non-5 exit code fails the run (1).
+pub fn aggregate_exit_code(codes: &[i32]) -> u8 {
+    if codes.is_empty() {
+        return 0;
+    }
+    let mut saw_pass = false;
+    let mut saw_no_tests = false;
+    for &code in codes {
+        match code {
+            0 => saw_pass = true,
+            5 => saw_no_tests = true,
+            _ => return 1,
+        }
+    }
+    if saw_pass {
+        0
+    } else if saw_no_tests {
+        5
+    } else {
+        0
+    }
 }
 
 /// Execute the planned parallel buckets concurrently, followed by any serial lane.
@@ -93,11 +121,9 @@ pub fn run_plan(plan: &ExecutionPlan, config: &RunConfig) -> Result<RunSummary, 
     let _ = fs::remove_dir_all(&temp_dir);
 
     let mut updated_timings = BTreeMap::new();
-    let mut all_passed = true;
+    let codes: Vec<i32> = shard_results.iter().map(|sr| sr.exit_code).collect();
+    let exit_code = aggregate_exit_code(&codes);
     for sr in &shard_results {
-        if sr.exit_code != 0 {
-            all_passed = false;
-        }
         for (k, v) in &sr.file_durations {
             updated_timings.insert(k.clone(), *v);
         }
@@ -106,7 +132,7 @@ pub fn run_plan(plan: &ExecutionPlan, config: &RunConfig) -> Result<RunSummary, 
     Ok(RunSummary {
         shard_results,
         wall_elapsed: run_start.elapsed(),
-        all_passed,
+        exit_code,
         updated_timings,
     })
 }
@@ -195,4 +221,26 @@ fn make_temp_run_dir() -> Result<PathBuf, String> {
     fs::create_dir_all(&dir)
         .map_err(|e| format!("failed to create temp dir {}: {e}", dir.display()))?;
     Ok(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aggregate_exit_code_should_allow_empty_shards_when_others_pass() {
+        assert_eq!(aggregate_exit_code(&[0, 5, 5, 0]), 0);
+        assert_eq!(aggregate_exit_code(&[5, 0]), 0);
+    }
+
+    #[test]
+    fn aggregate_exit_code_should_return_5_when_all_shards_collect_nothing() {
+        assert_eq!(aggregate_exit_code(&[5, 5, 5]), 5);
+    }
+
+    #[test]
+    fn aggregate_exit_code_should_fail_if_any_shard_fails() {
+        assert_eq!(aggregate_exit_code(&[0, 1, 5]), 1);
+        assert_eq!(aggregate_exit_code(&[5, 2]), 1);
+    }
 }

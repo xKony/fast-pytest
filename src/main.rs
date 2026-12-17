@@ -116,14 +116,18 @@ fn run() -> Result<ExitCode, String> {
     let summary = run_plan(&plan, &config)?;
 
     for sr in &summary.shard_results {
-        let status = if sr.exit_code == 0 { "PASS" } else { "FAIL" };
+        let status = match sr.exit_code {
+            0 => "PASS",
+            5 => "SKIP",
+            _ => "FAIL",
+        };
         println!(
             "[{}] {} ({:.2}s)",
             status,
             sr.label,
             sr.elapsed.as_secs_f64()
         );
-        if sr.exit_code != 0 || opts.verbose {
+        if (sr.exit_code != 0 && sr.exit_code != 5) || opts.verbose {
             if !sr.stdout.trim().is_empty() {
                 println!("{}", sr.stdout.trim_end());
             }
@@ -144,21 +148,18 @@ fn run() -> Result<ExitCode, String> {
         }
     }
 
+    let verdict = match summary.exit_code {
+        0 => "PASSED",
+        5 => "NO TESTS COLLECTED",
+        _ => "FAILED",
+    };
     println!(
         "fast-pytest: {} in {:.2}s wall time",
-        if summary.all_passed {
-            "PASSED"
-        } else {
-            "FAILED"
-        },
+        verdict,
         summary.wall_elapsed.as_secs_f64()
     );
 
-    if summary.all_passed {
-        Ok(ExitCode::SUCCESS)
-    } else {
-        Ok(ExitCode::from(1))
-    }
+    Ok(ExitCode::from(summary.exit_code))
 }
 
 fn default_jobs() -> usize {
@@ -173,16 +174,55 @@ fn default_jobs() -> usize {
     }
 }
 
+fn find_venv_pytest(venv_dir: &Path) -> Option<PathBuf> {
+    let candidates = if cfg!(windows) {
+        [
+            venv_dir.join("Scripts").join("pytest.exe"),
+            venv_dir.join("Scripts").join("pytest"),
+        ]
+    } else {
+        [
+            venv_dir.join("bin").join("pytest"),
+            venv_dir.join("bin").join("pytest.exe"),
+        ]
+    };
+    candidates.into_iter().find(|p| p.is_file())
+}
+
 fn detect_pytest_cmd(root: &Path) -> Vec<String> {
-    if root.join("pyproject.toml").is_file()
+    // 1. Prefer an existing project-local virtual environment to avoid uv re-sync races
+    //    and spawn overhead across parallel workers.
+    for venv_name in [".venv", "venv"] {
+        if let Some(bin) = find_venv_pytest(&root.join(venv_name)) {
+            return vec![bin.to_string_lossy().into_owned()];
+        }
+    }
+
+    // 2. Respect an already-activated VIRTUAL_ENV if it provides pytest.
+    if let Ok(active_venv) = env::var("VIRTUAL_ENV") {
+        if !active_venv.trim().is_empty() {
+            if let Some(bin) = find_venv_pytest(Path::new(&active_venv)) {
+                return vec![bin.to_string_lossy().into_owned()];
+            }
+        }
+    }
+
+    // 3. Only use `uv run --no-sync pytest` for actual uv-managed projects (uv.lock present).
+    if root.join("uv.lock").is_file()
         && Command::new("uv")
             .arg("--version")
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false)
     {
-        return vec!["uv".to_string(), "run".to_string(), "pytest".to_string()];
+        return vec![
+            "uv".to_string(),
+            "run".to_string(),
+            "--no-sync".to_string(),
+            "pytest".to_string(),
+        ];
     }
+
     vec!["pytest".to_string()]
 }
 
