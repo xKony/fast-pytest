@@ -175,16 +175,12 @@ fn least_loaded_bucket(buckets: &[Bucket]) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use super::*;
 
     fn make_test(key: &str, imports: &[&str], conftest: &str, serial: bool) -> TestFile {
-        let imp_set: BTreeSet<String> = imports.iter().map(|s| (*s).to_string()).collect();
         TestFile {
             key: key.to_string(),
-            affinity_imports: imp_set.clone(),
-            all_imports: imp_set,
+            affinity_imports: imports.iter().map(|s| (*s).to_string()).collect(),
             conftest_dir: conftest.to_string(),
             is_serial: serial,
         }

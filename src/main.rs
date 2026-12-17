@@ -1,18 +1,22 @@
 mod cache;
+mod changed;
 mod discovery;
+mod imports;
 mod planner;
+mod pytest_config;
 mod runner;
 
 use std::env;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::thread;
 use std::time::Instant;
 
 use cache::{load_cache, save_cache};
-use discovery::{discover_test_files, filter_changed_tests};
+use changed::filter_changed_tests;
+use discovery::discover_test_files;
 use planner::build_plan;
-use runner::{run_plan, RunConfig};
+use runner::{run_plan, PytestCmd, RunConfig};
 
 struct CliOptions {
     root: PathBuf,
@@ -21,7 +25,7 @@ struct CliOptions {
     changed: bool,
     base_ref: Option<String>,
     serial_patterns: Vec<String>,
-    pytest_cmd: Option<Vec<String>>,
+    pytest_cmd: Option<PytestCmd>,
     cache_file: PathBuf,
     use_cache: bool,
     dry_run: bool,
@@ -48,7 +52,12 @@ fn run() -> Result<ExitCode, String> {
     let mut tests = discover_test_files(&opts.root, &opts.search_paths, &opts.serial_patterns)?;
 
     if opts.changed {
-        tests = filter_changed_tests(&opts.root, tests, opts.base_ref.as_deref())?;
+        tests = filter_changed_tests(
+            &opts.root,
+            tests,
+            opts.base_ref.as_deref(),
+            &opts.cache_file,
+        )?;
     }
 
     if tests.is_empty() {
@@ -101,10 +110,9 @@ fn run() -> Result<ExitCode, String> {
         }
     }
 
-    let pytest_cmd = match opts.pytest_cmd {
-        Some(cmd) => cmd,
-        None => detect_pytest_cmd(&opts.root),
-    };
+    let pytest_cmd = opts
+        .pytest_cmd
+        .unwrap_or_else(|| detect_pytest_cmd(&opts.root));
 
     let config = RunConfig {
         root: opts.root.clone(),
@@ -116,18 +124,13 @@ fn run() -> Result<ExitCode, String> {
     let summary = run_plan(&plan, &config)?;
 
     for sr in &summary.shard_results {
-        let status = match sr.exit_code {
-            0 => "PASS",
-            5 => "SKIP",
-            _ => "FAIL",
-        };
         println!(
             "[{}] {} ({:.2}s)",
-            status,
+            sr.outcome.shard_label(),
             sr.label,
             sr.elapsed.as_secs_f64()
         );
-        if (sr.exit_code != 0 && sr.exit_code != 5) || opts.verbose {
+        if sr.outcome.is_failure() || opts.verbose {
             if !sr.stdout.trim().is_empty() {
                 println!("{}", sr.stdout.trim_end());
             }
@@ -148,18 +151,13 @@ fn run() -> Result<ExitCode, String> {
         }
     }
 
-    let verdict = match summary.exit_code {
-        0 => "PASSED",
-        5 => "NO TESTS COLLECTED",
-        _ => "FAILED",
-    };
     println!(
         "fast-pytest: {} in {:.2}s wall time",
-        verdict,
+        summary.outcome.verdict(),
         summary.wall_elapsed.as_secs_f64()
     );
 
-    Ok(ExitCode::from(summary.exit_code))
+    Ok(ExitCode::from(summary.outcome.exit_code()))
 }
 
 fn default_jobs() -> usize {
@@ -189,12 +187,12 @@ fn find_venv_pytest(venv_dir: &Path) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-fn detect_pytest_cmd(root: &Path) -> Vec<String> {
+fn detect_pytest_cmd(root: &Path) -> PytestCmd {
     // 1. Prefer an existing project-local virtual environment to avoid uv re-sync races
     //    and spawn overhead across parallel workers.
     for venv_name in [".venv", "venv"] {
         if let Some(bin) = find_venv_pytest(&root.join(venv_name)) {
-            return vec![bin.to_string_lossy().into_owned()];
+            return PytestCmd::new(bin, Vec::new());
         }
     }
 
@@ -202,7 +200,7 @@ fn detect_pytest_cmd(root: &Path) -> Vec<String> {
     if let Ok(active_venv) = env::var("VIRTUAL_ENV") {
         if !active_venv.trim().is_empty() {
             if let Some(bin) = find_venv_pytest(Path::new(&active_venv)) {
-                return vec![bin.to_string_lossy().into_owned()];
+                return PytestCmd::new(bin, Vec::new());
             }
         }
     }
@@ -215,20 +213,65 @@ fn detect_pytest_cmd(root: &Path) -> Vec<String> {
             .map(|o| o.status.success())
             .unwrap_or(false)
     {
-        return vec![
-            "uv".to_string(),
-            "run".to_string(),
-            "--no-sync".to_string(),
-            "pytest".to_string(),
-        ];
+        return PytestCmd::new(
+            "uv",
+            vec![
+                "run".to_string(),
+                "--no-sync".to_string(),
+                "pytest".to_string(),
+            ],
+        );
     }
 
-    vec!["pytest".to_string()]
+    PytestCmd::new("pytest", Vec::new())
+}
+
+fn resolve_path(path: &Path, base: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(
+                    normalized.components().next_back(),
+                    Some(Component::Normal(_))
+                ) {
+                    normalized.pop();
+                }
+            }
+            other => normalized.push(other),
+        }
+    }
+    normalized
+}
+
+fn resolve_root(raw: &Path, cwd: &Path) -> Result<PathBuf, String> {
+    let resolved = resolve_path(raw, cwd);
+    if !resolved.is_dir() {
+        return Err(format!(
+            "root path does not exist or is not a directory: {}",
+            resolved.display()
+        ));
+    }
+    Ok(resolved)
 }
 
 fn parse_args() -> Result<Option<CliOptions>, String> {
-    let mut args = env::args().skip(1);
-    let mut root = env::current_dir().map_err(|e| format!("failed to get cwd: {e}"))?;
+    let cwd = env::current_dir().map_err(|e| format!("failed to get cwd: {e}"))?;
+    parse_args_from(env::args().skip(1), &cwd)
+}
+
+fn parse_args_from<I>(args: I, cwd: &Path) -> Result<Option<CliOptions>, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut args = args.into_iter();
+    let mut raw_root = cwd.to_path_buf();
     let mut search_paths = Vec::new();
     let mut jobs = default_jobs();
     let mut changed = false;
@@ -266,7 +309,7 @@ fn parse_args() -> Result<Option<CliOptions>, String> {
                 let val = args
                     .next()
                     .ok_or_else(|| "missing value for --root".to_string())?;
-                root = PathBuf::from(val);
+                raw_root = PathBuf::from(val);
             }
             "--changed" => {
                 changed = true;
@@ -288,11 +331,11 @@ fn parse_args() -> Result<Option<CliOptions>, String> {
                 let val = args
                     .next()
                     .ok_or_else(|| "missing value for --pytest".to_string())?;
-                let parts: Vec<String> = val.split_whitespace().map(String::from).collect();
-                if parts.is_empty() {
+                let mut parts = val.split_whitespace();
+                let Some(program) = parts.next() else {
                     return Err("--pytest command cannot be empty".to_string());
-                }
-                pytest_cmd = Some(parts);
+                };
+                pytest_cmd = Some(PytestCmd::new(program, parts.map(String::from).collect()));
             }
             "--cache-file" => {
                 let val = args
@@ -320,7 +363,11 @@ fn parse_args() -> Result<Option<CliOptions>, String> {
         }
     }
 
-    let cache_file = cache_file_override.unwrap_or_else(|| root.join(".fast-pytest-cache.json"));
+    let root = resolve_root(&raw_root, cwd)?;
+    let cache_file = match cache_file_override {
+        Some(path) => resolve_path(&path, cwd),
+        None => root.join(".fast-pytest-cache.json"),
+    };
 
     Ok(Some(CliOptions {
         root,
@@ -364,4 +411,114 @@ NOTES:
     serial lane after parallel shards, preventing file-lock collisions (e.g. shared Excel files).
   - Each worker receives PYTEST_SHARD_ID and PYTEST_SHARD_COUNT environment variables."
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(tag: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!(
+                "fast-pytest-main-{tag}-{}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).expect("create test temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn resolve_path_should_absolutize_and_normalize_dot_segments() {
+        let base = if cfg!(windows) {
+            PathBuf::from(r"D:\workspace\repo\sub")
+        } else {
+            PathBuf::from("/workspace/repo/sub")
+        };
+
+        let resolved = resolve_path(Path::new("../backend/./tests/.."), &base);
+        let expected = if cfg!(windows) {
+            PathBuf::from(r"D:\workspace\repo\backend")
+        } else {
+            PathBuf::from("/workspace/repo/backend")
+        };
+        assert_eq!(resolved, expected);
+        assert!(resolved.is_absolute());
+        assert!(!resolved.to_string_lossy().starts_with(r"\\?\"));
+    }
+
+    #[test]
+    fn parse_args_from_should_normalize_relative_root_and_cache_file() {
+        let tmp = TestDir::new("rel-root");
+        let backend = tmp.0.join("backend");
+        fs::create_dir_all(&backend).unwrap();
+
+        let opts = parse_args_from(
+            [
+                "--root".to_string(),
+                "./backend".to_string(),
+                "--cache-file".to_string(),
+                "backend/.custom-cache.json".to_string(),
+            ],
+            &tmp.0,
+        )
+        .unwrap()
+        .expect("expected CliOptions");
+
+        assert!(opts.root.is_absolute());
+        assert_eq!(opts.root, resolve_path(Path::new("backend"), &tmp.0));
+        assert!(opts.cache_file.is_absolute());
+        assert_eq!(
+            opts.cache_file.strip_prefix(&opts.root).unwrap(),
+            Path::new(".custom-cache.json")
+        );
+    }
+
+    #[test]
+    fn parse_args_from_should_reject_missing_root_directory() {
+        let tmp = TestDir::new("missing-root");
+        let err = parse_args_from(["--root".to_string(), "does-not-exist".to_string()], &tmp.0)
+            .err()
+            .expect("expected error for missing --root");
+
+        assert!(
+            err.contains("root path does not exist or is not a directory"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn detect_pytest_cmd_should_return_absolute_venv_path_for_normalized_root() {
+        let tmp = TestDir::new("venv-abs");
+        let backend = tmp.0.join("backend");
+        let venv_pytest = if cfg!(windows) {
+            backend.join(".venv").join("Scripts").join("pytest.exe")
+        } else {
+            backend.join(".venv").join("bin").join("pytest")
+        };
+        fs::create_dir_all(venv_pytest.parent().unwrap()).unwrap();
+        fs::write(&venv_pytest, "").unwrap();
+
+        let opts = parse_args_from(["--root".to_string(), "backend".to_string()], &tmp.0)
+            .unwrap()
+            .expect("expected CliOptions");
+        let cmd = detect_pytest_cmd(&opts.root);
+
+        assert!(cmd.program.is_absolute());
+        assert_eq!(cmd.program, resolve_path(&venv_pytest, &tmp.0));
+    }
 }

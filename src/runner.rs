@@ -8,11 +8,103 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::cache::{parse_junit_durations, TimingCache};
 use crate::planner::{Bucket, ExecutionPlan};
 
+/// Non-empty command specification for invoking pytest.
+#[derive(Debug, Clone)]
+pub struct PytestCmd {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+}
+
+impl PytestCmd {
+    pub fn new(program: impl Into<PathBuf>, args: Vec<String>) -> Self {
+        Self {
+            program: program.into(),
+            args,
+        }
+    }
+}
+
+/// Typed outcome of a single pytest shard or an aggregated run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunOutcome {
+    /// Tests ran and passed (pytest exit code 0).
+    Passed,
+    /// No tests were collected (pytest exit code 5, e.g. deselected by `-k` / `-m`).
+    NoTests,
+    /// At least one test failed or pytest errored.
+    Failed,
+}
+
+impl RunOutcome {
+    pub fn from_pytest_exit(code: i32) -> Self {
+        match code {
+            0 => Self::Passed,
+            5 => Self::NoTests,
+            _ => Self::Failed,
+        }
+    }
+
+    /// Aggregate shard outcomes following pytest's conventions:
+    ///
+    /// - If any shard failed, the overall run fails.
+    /// - If at least one shard passed and the rest passed or collected nothing, the run passes.
+    /// - If every shard collected nothing, the overall run returns `NoTests` (exit code 5).
+    pub fn aggregate(outcomes: &[Self]) -> Self {
+        if outcomes.is_empty() {
+            return Self::Passed;
+        }
+        let mut saw_pass = false;
+        let mut saw_no_tests = false;
+        for &outcome in outcomes {
+            match outcome {
+                Self::Passed => saw_pass = true,
+                Self::NoTests => saw_no_tests = true,
+                Self::Failed => return Self::Failed,
+            }
+        }
+        if saw_pass {
+            Self::Passed
+        } else if saw_no_tests {
+            Self::NoTests
+        } else {
+            Self::Passed
+        }
+    }
+
+    pub fn exit_code(self) -> u8 {
+        match self {
+            Self::Passed => 0,
+            Self::NoTests => 5,
+            Self::Failed => 1,
+        }
+    }
+
+    pub fn is_failure(self) -> bool {
+        matches!(self, Self::Failed)
+    }
+
+    pub fn shard_label(self) -> &'static str {
+        match self {
+            Self::Passed => "PASS",
+            Self::NoTests => "SKIP",
+            Self::Failed => "FAIL",
+        }
+    }
+
+    pub fn verdict(self) -> &'static str {
+        match self {
+            Self::Passed => "PASSED",
+            Self::NoTests => "NO TESTS COLLECTED",
+            Self::Failed => "FAILED",
+        }
+    }
+}
+
 /// Runtime configuration for invoking pytest worker processes.
 #[derive(Debug, Clone)]
 pub struct RunConfig {
     pub root: PathBuf,
-    pub pytest_cmd: Vec<String>,
+    pub pytest_cmd: PytestCmd,
     pub extra_args: Vec<String>,
     pub record_timings: bool,
 }
@@ -21,7 +113,7 @@ pub struct RunConfig {
 #[derive(Debug)]
 pub struct ShardResult {
     pub label: String,
-    pub exit_code: i32,
+    pub outcome: RunOutcome,
     pub elapsed: Duration,
     pub stdout: String,
     pub stderr: String,
@@ -33,42 +125,40 @@ pub struct ShardResult {
 pub struct RunSummary {
     pub shard_results: Vec<ShardResult>,
     pub wall_elapsed: Duration,
-    pub exit_code: u8,
+    pub outcome: RunOutcome,
     pub updated_timings: TimingCache,
 }
 
-/// Aggregate shard exit codes following pytest's conventions:
-/// - Exit code 0: tests ran and passed.
-/// - Exit code 5: no tests were collected (e.g. deselected by `-k` / `-m`).
-/// If at least one shard exited 0 and all others exited 0 or 5, the overall run passes (0).
-/// If every shard exited 5, the overall run returns 5.
-/// Otherwise, any non-zero/non-5 exit code fails the run (1).
-pub fn aggregate_exit_code(codes: &[i32]) -> u8 {
-    if codes.is_empty() {
-        return 0;
+/// RAII temporary directory that cleans itself up on drop (including early error returns).
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn create() -> Result<Self, String> {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("fast-pytest-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("failed to create temp dir {}: {e}", dir.display()))?;
+        Ok(Self(dir))
     }
-    let mut saw_pass = false;
-    let mut saw_no_tests = false;
-    for &code in codes {
-        match code {
-            0 => saw_pass = true,
-            5 => saw_no_tests = true,
-            _ => return 1,
-        }
+
+    fn path(&self) -> &Path {
+        &self.0
     }
-    if saw_pass {
-        0
-    } else if saw_no_tests {
-        5
-    } else {
-        0
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
 /// Execute the planned parallel buckets concurrently, followed by any serial lane.
 pub fn run_plan(plan: &ExecutionPlan, config: &RunConfig) -> Result<RunSummary, String> {
     let run_start = Instant::now();
-    let temp_dir = make_temp_run_dir()?;
+    let temp_dir = TempDir::create()?;
 
     let parallel_count = plan.parallel_buckets.len();
     let mut shard_results =
@@ -80,8 +170,8 @@ pub fn run_plan(plan: &ExecutionPlan, config: &RunConfig) -> Result<RunSummary, 
                 .parallel_buckets
                 .iter()
                 .map(|bucket| {
-                    let temp_ref = &temp_dir;
-                    s.spawn(move || run_bucket(bucket, parallel_count, config, temp_ref))
+                    let temp_path = temp_dir.path();
+                    s.spawn(move || run_bucket(bucket, parallel_count, config, temp_path))
                 })
                 .collect();
 
@@ -100,29 +190,20 @@ pub fn run_plan(plan: &ExecutionPlan, config: &RunConfig) -> Result<RunSummary, 
     }
 
     if !plan.serial_files.is_empty() {
-        let serial_bucket = Bucket {
-            id: 0,
-            files: plan.serial_files.clone(),
-            estimated_secs: 0.0,
-            affinity_groups: vec!["serial".to_string()],
-        };
         let res = run_shard_process(
             "serial".to_string(),
             "serial",
             1,
-            &serial_bucket.files,
+            &plan.serial_files,
             config,
-            &temp_dir.join("junit-serial.xml"),
+            &temp_dir.path().join("junit-serial.xml"),
         )?;
         shard_results.push(res);
     }
 
-    // Best-effort cleanup of temporary JUnit XML files.
-    let _ = fs::remove_dir_all(&temp_dir);
-
     let mut updated_timings = BTreeMap::new();
-    let codes: Vec<i32> = shard_results.iter().map(|sr| sr.exit_code).collect();
-    let exit_code = aggregate_exit_code(&codes);
+    let outcomes: Vec<RunOutcome> = shard_results.iter().map(|sr| sr.outcome).collect();
+    let outcome = RunOutcome::aggregate(&outcomes);
     for sr in &shard_results {
         for (k, v) in &sr.file_durations {
             updated_timings.insert(k.clone(), *v);
@@ -132,7 +213,7 @@ pub fn run_plan(plan: &ExecutionPlan, config: &RunConfig) -> Result<RunSummary, 
     Ok(RunSummary {
         shard_results,
         wall_elapsed: run_start.elapsed(),
-        exit_code,
+        outcome,
         updated_timings,
     })
 }
@@ -164,12 +245,8 @@ fn run_shard_process(
     config: &RunConfig,
     junit_path: &Path,
 ) -> Result<ShardResult, String> {
-    let Some((program, prefix_args)) = config.pytest_cmd.split_first() else {
-        return Err("pytest command cannot be empty".to_string());
-    };
-
-    let mut cmd = Command::new(program);
-    cmd.args(prefix_args);
+    let mut cmd = Command::new(&config.pytest_cmd.program);
+    cmd.args(&config.pytest_cmd.args);
     cmd.current_dir(&config.root);
     cmd.env("PYTEST_SHARD_ID", shard_id);
     cmd.env("PYTEST_SHARD_COUNT", shard_count.to_string());
@@ -185,12 +262,15 @@ fn run_shard_process(
     cmd.args(files);
 
     let start = Instant::now();
-    let output = cmd
-        .output()
-        .map_err(|e| format!("failed to spawn `{program}` for {label}: {e}"))?;
+    let output = cmd.output().map_err(|e| {
+        format!(
+            "failed to spawn `{}` for {label}: {e}",
+            config.pytest_cmd.program.display()
+        )
+    })?;
     let elapsed = start.elapsed();
 
-    let exit_code = output.status.code().unwrap_or(1);
+    let outcome = RunOutcome::from_pytest_exit(output.status.code().unwrap_or(1));
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
@@ -204,7 +284,7 @@ fn run_shard_process(
 
     Ok(ShardResult {
         label,
-        exit_code,
+        outcome,
         elapsed,
         stdout,
         stderr,
@@ -212,35 +292,49 @@ fn run_shard_process(
     })
 }
 
-fn make_temp_run_dir() -> Result<PathBuf, String> {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("fast-pytest-{}-{nanos}", std::process::id()));
-    fs::create_dir_all(&dir)
-        .map_err(|e| format!("failed to create temp dir {}: {e}", dir.display()))?;
-    Ok(dir)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn aggregate_exit_code_should_allow_empty_shards_when_others_pass() {
-        assert_eq!(aggregate_exit_code(&[0, 5, 5, 0]), 0);
-        assert_eq!(aggregate_exit_code(&[5, 0]), 0);
+    fn aggregate_should_allow_empty_shards_when_others_pass() {
+        assert_eq!(
+            RunOutcome::aggregate(&[
+                RunOutcome::Passed,
+                RunOutcome::NoTests,
+                RunOutcome::NoTests,
+                RunOutcome::Passed,
+            ]),
+            RunOutcome::Passed
+        );
+        assert_eq!(
+            RunOutcome::aggregate(&[RunOutcome::NoTests, RunOutcome::Passed]),
+            RunOutcome::Passed
+        );
     }
 
     #[test]
-    fn aggregate_exit_code_should_return_5_when_all_shards_collect_nothing() {
-        assert_eq!(aggregate_exit_code(&[5, 5, 5]), 5);
+    fn aggregate_should_return_no_tests_when_all_shards_collect_nothing() {
+        assert_eq!(
+            RunOutcome::aggregate(&[
+                RunOutcome::NoTests,
+                RunOutcome::NoTests,
+                RunOutcome::NoTests,
+            ]),
+            RunOutcome::NoTests
+        );
+        assert_eq!(RunOutcome::NoTests.exit_code(), 5);
     }
 
     #[test]
-    fn aggregate_exit_code_should_fail_if_any_shard_fails() {
-        assert_eq!(aggregate_exit_code(&[0, 1, 5]), 1);
-        assert_eq!(aggregate_exit_code(&[5, 2]), 1);
+    fn aggregate_should_fail_if_any_shard_fails() {
+        assert_eq!(
+            RunOutcome::aggregate(&[RunOutcome::Passed, RunOutcome::Failed, RunOutcome::NoTests]),
+            RunOutcome::Failed
+        );
+        assert_eq!(
+            RunOutcome::aggregate(&[RunOutcome::NoTests, RunOutcome::Failed]),
+            RunOutcome::Failed
+        );
     }
 }
