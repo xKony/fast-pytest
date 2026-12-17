@@ -1,9 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use crate::discovery::{normalize_rel_path, walk_files, TestFile};
+use crate::discovery::{normalize_rel_path, read_python_source, walk_files, TestFile};
 use crate::imports::{extract_import_targets, ModulePath};
 use crate::pytest_config::load_pytest_config;
 
@@ -44,7 +43,7 @@ pub fn filter_changed_tests(
     let pytest_cfg = load_pytest_config(root);
     let mut target_to_importers: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
-    walk_files(root, true, &pytest_cfg.norecursedirs, &mut |path, name| {
+    walk_files(root, &pytest_cfg.norecursedirs, &mut |path, name| {
         if !name.ends_with(".py") {
             return;
         }
@@ -52,7 +51,7 @@ pub fn filter_changed_tests(
             return;
         };
         let key = normalize_rel_path(rel);
-        if let Ok(src) = fs::read_to_string(path) {
+        if let Ok(src) = read_python_source(path) {
             for target in extract_import_targets(&src, &key) {
                 target_to_importers
                     .entry(target)
@@ -289,6 +288,7 @@ fn is_ignored_changed_file(path: &str, ignored_cache_key: Option<&str>) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn test_file(key: &str) -> TestFile {
         TestFile {
@@ -478,5 +478,90 @@ mod tests {
                 "tests/new feature/test_added.py".to_string(),
             ])
         );
+    }
+
+    #[test]
+    fn filter_changed_tests_should_handle_non_utf8_python_files() {
+        use std::path::PathBuf;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        struct TempRepo(PathBuf);
+        impl Drop for TempRepo {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let repo_root = std::env::temp_dir().join(format!(
+            "fast-pytest-changed-latin1-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(repo_root.join("src/pkg")).unwrap();
+        fs::create_dir_all(repo_root.join("tests")).unwrap();
+        let _guard = TempRepo(repo_root.clone());
+
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&repo_root)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+
+        fs::write(
+            repo_root.join("src/pkg/helper.py"),
+            b"# -*- coding: latin-1 -*-\n# caf\xe9\nVALUE = 1\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_root.join("tests/test_latin1.py"),
+            b"# -*- coding: latin-1 -*-\nfrom pkg import helper\n# r\xe9sum\xe9\ndef test_ok(): pass\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_root.join("tests/test_unrelated.py"),
+            b"def test_other(): pass\n",
+        )
+        .unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "initial"]);
+
+        // Modify the latin-1 helper module.
+        fs::write(
+            repo_root.join("src/pkg/helper.py"),
+            b"# -*- coding: latin-1 -*-\n# caf\xe9\nVALUE = 2\n",
+        )
+        .unwrap();
+
+        let all_tests = vec![
+            test_file("tests/test_latin1.py"),
+            test_file("tests/test_unrelated.py"),
+        ];
+        let selected: Vec<String> = filter_changed_tests(
+            &repo_root,
+            all_tests,
+            None,
+            &repo_root.join(".fast-pytest-cache.json"),
+        )
+        .expect("filter changed tests with latin-1 files")
+        .into_iter()
+        .map(|t| t.key)
+        .collect();
+
+        assert_eq!(selected, vec!["tests/test_latin1.py".to_string()]);
     }
 }
