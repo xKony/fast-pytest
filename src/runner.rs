@@ -237,6 +237,15 @@ fn run_bucket(
     )
 }
 
+/// Returns true if user-supplied pytest arguments already configure `--junitxml`.
+pub fn has_junitxml_arg(extra_args: &[String]) -> bool {
+    extra_args.iter().any(|arg| {
+        matches!(arg.as_str(), "--junitxml" | "--junit-xml")
+            || arg.starts_with("--junitxml=")
+            || arg.starts_with("--junit-xml=")
+    })
+}
+
 fn run_shard_process(
     label: String,
     shard_id: &str,
@@ -252,9 +261,8 @@ fn run_shard_process(
     cmd.env("PYTEST_SHARD_COUNT", shard_count.to_string());
     cmd.env("PYTHONUTF8", "1");
 
-    if config.record_timings {
-        cmd.arg("-o");
-        cmd.arg("junit_family=legacy");
+    let collect_junit = config.record_timings && !has_junitxml_arg(&config.extra_args);
+    if collect_junit {
         cmd.arg(format!("--junitxml={}", junit_path.display()));
     }
 
@@ -274,7 +282,7 @@ fn run_shard_process(
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
-    let file_durations = if config.record_timings && outcome == RunOutcome::Passed {
+    let file_durations = if collect_junit && outcome == RunOutcome::Passed {
         fs::read_to_string(junit_path)
             .map(|xml| parse_junit_durations(&xml, files))
             .unwrap_or_default()
@@ -336,5 +344,14 @@ mod tests {
             RunOutcome::aggregate(&[RunOutcome::NoTests, RunOutcome::Failed]),
             RunOutcome::Failed
         );
+    }
+
+    #[test]
+    fn has_junitxml_arg_should_detect_user_junit_flags() {
+        let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert!(has_junitxml_arg(&to_vec(&["--junitxml=report.xml"])));
+        assert!(has_junitxml_arg(&to_vec(&["--junitxml", "report.xml"])));
+        assert!(has_junitxml_arg(&to_vec(&["--junit-xml=report.xml"])));
+        assert!(!has_junitxml_arg(&to_vec(&["-q", "--tb=short"])));
     }
 }

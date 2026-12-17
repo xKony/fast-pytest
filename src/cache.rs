@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -114,19 +115,30 @@ fn parse_flat_json_map(content: &str) -> TimingCache {
 
 /// Parse per-file durations from pytest's JUnit XML output.
 ///
-/// Maps each `<testcase ... classname="..." time="...">` back to the matching file key
-/// from `shard_files`.
+/// Maps each `<testcase ... classname="..." time="...">` (or `file="..."`) back to the
+/// matching file key from `shard_files` using pre-indexed lookups.
 pub fn parse_junit_durations(xml: &str, shard_files: &[String]) -> BTreeMap<String, f64> {
     let mut totals: BTreeMap<String, f64> = BTreeMap::new();
 
-    // Build lookup from Python dotted module path (e.g. "tests.unit.test_math") to file key.
-    let module_map: Vec<(String, &String)> = shard_files
-        .iter()
-        .map(|key| {
-            let dotted = key.trim_end_matches(".py").replace('/', ".");
-            (dotted, key)
-        })
-        .collect();
+    // Index normalized file keys for O(depth) exact/suffix-at-'/' lookup.
+    let mut file_index: HashMap<&str, &str> = HashMap::with_capacity(shard_files.len());
+    // Index exact dotted module paths (e.g. "tests.unit.test_math") -> file key.
+    let mut module_index: HashMap<String, &str> = HashMap::with_capacity(shard_files.len());
+    // Index dot-separated module suffixes (e.g. "unit.test_math", "test_math") -> file key.
+    let mut suffix_index: HashMap<String, &str> = HashMap::new();
+
+    for key in shard_files {
+        file_index.insert(key.as_str(), key.as_str());
+        let dotted = key.strip_suffix(".py").unwrap_or(key).replace('/', ".");
+        let mut rest = dotted.as_str();
+        while let Some(dot) = rest.find('.') {
+            rest = &rest[dot + 1..];
+            if !rest.is_empty() {
+                suffix_index.entry(rest.to_string()).or_insert(key.as_str());
+            }
+        }
+        module_index.insert(dotted, key.as_str());
+    }
 
     let mut cursor = xml;
     while let Some(start) = cursor.find("<testcase ") {
@@ -148,38 +160,89 @@ pub fn parse_junit_durations(xml: &str, shard_files: &[String]) -> BTreeMap<Stri
         }
 
         let matched_key = extract_xml_attr(tag, "file")
-            .map(|f| f.replace('\\', "/"))
-            .and_then(|norm| {
-                shard_files
-                    .iter()
-                    .find(|k| *k == &norm || norm.ends_with(k.as_str()))
-            })
+            .and_then(|raw| match_file_attr(raw, &file_index))
             .or_else(|| {
                 let classname = extract_xml_attr(tag, "classname")?;
-                module_map
-                    .iter()
-                    .find(|(dotted, _)| {
-                        classname == *dotted
-                            || classname.starts_with(&format!("{dotted}."))
-                            || dotted.ends_with(&format!(".{classname}"))
-                    })
-                    .map(|(_, key)| *key)
+                match_classname_attr(classname, &module_index, &suffix_index)
             });
 
         if let Some(key) = matched_key {
-            *totals.entry(key.clone()).or_insert(0.0) += secs;
+            *totals.entry(key.to_string()).or_insert(0.0) += secs;
         }
     }
 
     totals
 }
 
+fn match_file_attr<'a>(raw: &str, file_index: &HashMap<&str, &'a str>) -> Option<&'a str> {
+    let norm: Cow<'_, str> = if raw.contains('\\') {
+        Cow::Owned(raw.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(raw)
+    };
+    if let Some(&key) = file_index.get(norm.as_ref()) {
+        return Some(key);
+    }
+    let mut rest = norm.as_ref();
+    while let Some(slash) = rest.find('/') {
+        rest = &rest[slash + 1..];
+        if let Some(&key) = file_index.get(rest) {
+            return Some(key);
+        }
+    }
+    None
+}
+
+fn match_classname_attr<'a>(
+    classname: &str,
+    module_index: &HashMap<String, &'a str>,
+    suffix_index: &HashMap<String, &'a str>,
+) -> Option<&'a str> {
+    // 1. Exact dotted module match or dotted prefix (e.g. "tests.unit.test_math.TestOps").
+    let mut prefix = classname;
+    loop {
+        if let Some(&key) = module_index.get(prefix) {
+            return Some(key);
+        }
+        match prefix.rfind('.') {
+            Some(dot) => prefix = &prefix[..dot],
+            None => break,
+        }
+    }
+
+    // 2. Suffix match when pytest omits a leading package/testpath segment.
+    let mut prefix = classname;
+    loop {
+        if let Some(&key) = suffix_index.get(prefix) {
+            return Some(key);
+        }
+        match prefix.rfind('.') {
+            Some(dot) => prefix = &prefix[..dot],
+            None => break,
+        }
+    }
+
+    None
+}
+
 fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
-    let needle = format!("{attr}=\"");
-    let start = tag.find(&needle)? + needle.len();
-    let rest = &tag[start..];
-    let end = rest.find('"')?;
-    Some(&rest[..end])
+    let bytes = tag.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = tag[offset..].find(attr) {
+        let idx = offset + rel;
+        let after = idx + attr.len();
+        if idx > 0
+            && bytes[idx - 1].is_ascii_whitespace()
+            && tag[after..].starts_with("=\"")
+        {
+            let val_start = after + 2;
+            let rest = &tag[val_start..];
+            let end = rest.find('"')?;
+            return Some(&rest[..end]);
+        }
+        offset = idx + 1;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -213,6 +276,28 @@ mod tests {
         let durations = parse_junit_durations(xml, &files);
         assert!((durations["tests/unit/test_math.py"] - 1.0).abs() < 1e-6);
         assert!((durations["tests/api/test_users.py"] - 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parse_junit_durations_should_avoid_attr_and_path_suffix_collisions() {
+        let xml = r#"
+<testsuites>
+  <testsuite name="pytest" tests="3">
+    <testcase profile="wrong.py" file="sub/my_test_a.py" runtime="99.0" time="0.250" />
+    <testcase file="/abs/repo/tests/test_a.py" time="1.250" />
+    <testcase classname="unit.test_b.TestSuite" time="0.500" />
+  </testsuite>
+</testsuites>
+"#;
+        let files = vec![
+            "test_a.py".to_string(),
+            "tests/test_a.py".to_string(),
+            "tests/unit/test_b.py".to_string(),
+        ];
+        let durations = parse_junit_durations(xml, &files);
+        assert!(!durations.contains_key("test_a.py"));
+        assert!((durations["tests/test_a.py"] - 1.25).abs() < 1e-6);
+        assert!((durations["tests/unit/test_b.py"] - 0.5).abs() < 1e-6);
     }
 
     #[test]
