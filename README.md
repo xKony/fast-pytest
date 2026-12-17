@@ -6,44 +6,7 @@ On Windows, `pytest-xdist` often feels slower than expected because it spawns N 
 
 ## How it works
 
-### `pytest-xdist` vs `fast-pytest`
-
-```mermaid
-flowchart TB
-    subgraph xdist["pytest-xdist (-n 4)"]
-        direction TB
-        XC["pytest -n 4 controller"] --> XW0["Worker 0: collects ALL 72 files, imports pandas + polars + openpyxl"]
-        XC --> XW1["Worker 1: collects ALL 72 files, imports pandas + polars + openpyxl"]
-        XC --> XW2["Worker 2: collects ALL 72 files, imports pandas + polars + openpyxl"]
-        XC --> XW3["Worker 3: collects ALL 72 files, imports pandas + polars + openpyxl"]
-        XW0 & XW1 & XW2 & XW3 --> XEND["Heavy imports paid N times; shared files/ports can race"]
-    end
-
-    subgraph fast["fast-pytest (-j 4)"]
-        direction TB
-        FC["Rust static scan (~15 ms, zero Python startup)"] --> FP["Import-affinity + conftest.py + LPT timing cache"]
-        FP --> FW0["Shard 0: pandas files only"]
-        FP --> FW1["Shard 1: polars files only"]
-        FP --> FW2["Shard 2: pure unit files (no heavy imports)"]
-        FP --> FS["Serial lane: @pytest.mark.serial (runs after shards)"]
-        FW0 & FW1 & FW2 --> FS
-        FS --> FCACHE["Update .fast-pytest-cache.json from JUnit XML"]
-    end
-```
-
-### How `--changed` targets only affected tests
-
-```mermaid
-flowchart LR
-    GIT["git status + git diff"] --> PY[".py edits"]
-    GIT --> DATA[".xlsx / .csv / .json fixture edits"]
-    GIT --> CFG["pyproject.toml / pytest.ini / root conftest.py"]
-
-    PY --> GRAPH["Reverse import graph (dotted, relative, __init__.py, conftest.py)"]
-    DATA --> MATCH["Filename, f-string template, or dir-glob match"] --> GRAPH
-    GRAPH --> RUN["Run only affected test files"]
-    CFG --> FULL["Conservative full-suite run"]
-```
+![pytest-xdist vs fast-pytest](assets/how-it-works.gif)
 
 | Capability | `pytest` | `pytest-xdist` | `fast-pytest` |
 | --- | --- | --- | --- |
