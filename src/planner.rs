@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::cache::TimingCache;
 use crate::discovery::TestFile;
@@ -19,23 +20,24 @@ pub struct ExecutionPlan {
     pub serial_files: Vec<String>,
 }
 
-/// Build a balanced, import-affinity-aware execution plan.
+/// Build a balanced, overlap-aware import-affinity execution plan.
 ///
 /// Strategy:
 /// 1. Pull out `is_serial` files into `serial_files` so shared-file/state tests never collide.
-/// 2. Cluster parallel test files by `(conftest_dir, non-stdlib imports)` affinity.
-/// 3. Use Longest-Processing-Time (LPT) bin packing:
-///    - Keep small/medium affinity clusters together in one worker so heavy imports stay localized.
-///    - Split oversized clusters across workers so one large group cannot starve parallelism.
+/// 2. Sort parallel test files by estimated duration descending (LPT), seeding buckets with
+///    heavier-import files first on ties.
+/// 3. Greedily place each file into the bucket minimizing `load - affinity_credit`, rewarding
+///    import and `conftest.py` overlap while keeping buckets within the LPT balance budget.
 pub fn build_plan(tests: &[TestFile], cache: &TimingCache, max_jobs: usize) -> ExecutionPlan {
     let mut serial_files = Vec::new();
-    let mut parallel_tests = Vec::new();
+    let mut parallel_tests: Vec<(&TestFile, f64)> = Vec::new();
 
     for test in tests {
         if test.is_serial {
             serial_files.push(test.key.clone());
         } else {
-            parallel_tests.push(test);
+            let est = estimate_file_duration(test, cache);
+            parallel_tests.push((test, est));
         }
     }
 
@@ -47,84 +49,95 @@ pub fn build_plan(tests: &[TestFile], cache: &TimingCache, max_jobs: usize) -> E
     }
 
     let worker_count = max_jobs.max(1).min(parallel_tests.len());
-
-    // Group parallel tests by affinity signature.
-    let mut groups: BTreeMap<String, Vec<(&TestFile, f64)>> = BTreeMap::new();
-    let mut total_est = 0.0_f64;
-
-    for test in parallel_tests {
-        let est = estimate_file_duration(test, cache);
-        total_est += est;
-        let sig = affinity_signature(test);
-        groups.entry(sig).or_default().push((test, est));
-    }
-
+    let total_est: f64 = parallel_tests.iter().map(|(_, est)| *est).sum();
     let target_bucket_secs = (total_est / worker_count as f64).max(0.1);
+    let balance_budget = target_bucket_secs * 1.15;
 
-    type AffinityGroup<'a> = (String, Vec<(&'a TestFile, f64)>, f64);
-
-    // Sort groups by total estimated duration descending (LPT).
-    let mut sorted_groups: Vec<AffinityGroup<'_>> = groups
-        .into_iter()
-        .map(|(sig, mut items)| {
-            items.sort_by(|a, b| {
-                b.1.partial_cmp(&a.1)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| a.0.key.cmp(&b.0.key))
-            });
-            let sum: f64 = items.iter().map(|(_, d)| *d).sum();
-            (sig, items, sum)
-        })
-        .collect();
-
-    sorted_groups.sort_by(|a, b| {
-        b.2.partial_cmp(&a.2)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.0.cmp(&b.0))
+    // LPT order: longest estimated duration first; on ties, place files with more imports
+    // first so they seed buckets before pure-unit files.
+    parallel_tests.sort_by(|(a, est_a), (b, est_b)| {
+        est_b
+            .partial_cmp(est_a)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| b.affinity_imports.len().cmp(&a.affinity_imports.len()))
+            .then_with(|| a.key.cmp(&b.key))
     });
 
-    let mut buckets: Vec<Bucket> = (0..worker_count)
-        .map(|id| Bucket {
-            id,
+    struct BucketState<'a> {
+        files: Vec<String>,
+        estimated_secs: f64,
+        imports: HashSet<&'a str>,
+        import_counts: BTreeMap<&'a str, usize>,
+        conftest_dirs: HashSet<&'a str>,
+    }
+
+    let mut states: Vec<BucketState<'_>> = (0..worker_count)
+        .map(|_| BucketState {
             files: Vec::new(),
             estimated_secs: 0.0,
-            affinity_groups: Vec::new(),
+            imports: HashSet::new(),
+            import_counts: BTreeMap::new(),
+            conftest_dirs: HashSet::new(),
         })
         .collect();
 
-    for (sig, items, group_est) in sorted_groups {
-        // Keep the group intact if it fits reasonably within one bucket's share;
-        // otherwise split individual files across least-loaded buckets for parallelism.
-        if items.len() == 1 || group_est <= target_bucket_secs * 1.15 {
-            let idx = least_loaded_bucket(&buckets);
-            let bucket = &mut buckets[idx];
-            for (tf, est) in items {
-                bucket.files.push(tf.key.clone());
-                bucket.estimated_secs += est;
-            }
-            if !bucket.affinity_groups.contains(&sig) {
-                bucket.affinity_groups.push(sig);
-            }
-        } else {
-            for (tf, est) in items {
-                let idx = least_loaded_bucket(&buckets);
-                let bucket = &mut buckets[idx];
-                bucket.files.push(tf.key.clone());
-                bucket.estimated_secs += est;
-                if !bucket.affinity_groups.contains(&sig) {
-                    bucket.affinity_groups.push(sig.clone());
-                }
-            }
+    for (test, est) in parallel_tests {
+        let best_idx = states
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let score_a = bucket_score(
+                    a.estimated_secs,
+                    &a.imports,
+                    &a.conftest_dirs,
+                    test,
+                    est,
+                    target_bucket_secs,
+                    balance_budget,
+                );
+                let score_b = bucket_score(
+                    b.estimated_secs,
+                    &b.imports,
+                    &b.conftest_dirs,
+                    test,
+                    est,
+                    target_bucket_secs,
+                    balance_budget,
+                );
+                score_a
+                    .partial_cmp(&score_b)
+                    .unwrap_or(Ordering::Equal)
+                    .then_with(|| {
+                        a.estimated_secs
+                            .partial_cmp(&b.estimated_secs)
+                            .unwrap_or(Ordering::Equal)
+                    })
+                    .then_with(|| a.files.len().cmp(&b.files.len()))
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+
+        let state = &mut states[best_idx];
+        state.files.push(test.key.clone());
+        state.estimated_secs += est;
+        for imp in &test.affinity_imports {
+            state.imports.insert(imp.as_str());
+            *state.import_counts.entry(imp.as_str()).or_insert(0) += 1;
+        }
+        if !test.conftest_dir.is_empty() {
+            state.conftest_dirs.insert(test.conftest_dir.as_str());
         }
     }
 
-    let parallel_buckets: Vec<Bucket> = buckets
+    let parallel_buckets: Vec<Bucket> = states
         .into_iter()
-        .filter(|b| !b.files.is_empty())
+        .filter(|s| !s.files.is_empty())
         .enumerate()
-        .map(|(new_id, mut b)| {
-            b.id = new_id;
-            b
+        .map(|(id, s)| Bucket {
+            id,
+            files: s.files,
+            estimated_secs: s.estimated_secs,
+            affinity_groups: summarize_affinity(&s.import_counts, &s.conftest_dirs),
         })
         .collect();
 
@@ -134,43 +147,80 @@ pub fn build_plan(tests: &[TestFile], cache: &TimingCache, max_jobs: usize) -> E
     }
 }
 
+fn bucket_score(
+    current_load: f64,
+    bucket_imports: &HashSet<&str>,
+    bucket_conftests: &HashSet<&str>,
+    test: &TestFile,
+    est: f64,
+    target_bucket_secs: f64,
+    balance_budget: f64,
+) -> f64 {
+    let mut overlap = 0.0_f64;
+    if !test.affinity_imports.is_empty() {
+        let shared = test
+            .affinity_imports
+            .iter()
+            .filter(|imp| bucket_imports.contains(imp.as_str()))
+            .count();
+        overlap += shared as f64 / test.affinity_imports.len() as f64;
+    }
+    if !test.conftest_dir.is_empty() && bucket_conftests.contains(test.conftest_dir.as_str()) {
+        overlap += 0.25;
+    }
+
+    let credit = if overlap > 0.0 {
+        if current_load + est <= balance_budget {
+            overlap * target_bucket_secs
+        } else {
+            overlap * (target_bucket_secs * 0.10)
+        }
+    } else {
+        0.0
+    };
+
+    current_load - credit
+}
+
+fn summarize_affinity(
+    import_counts: &BTreeMap<&str, usize>,
+    conftest_dirs: &HashSet<&str>,
+) -> Vec<String> {
+    const MAX_DISPLAY_IMPORTS: usize = 5;
+
+    if !import_counts.is_empty() {
+        let mut ranked: Vec<(&str, usize)> = import_counts
+            .iter()
+            .map(|(&name, &count)| (name, count))
+            .collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+
+        let mut summary: Vec<String> = ranked
+            .iter()
+            .take(MAX_DISPLAY_IMPORTS)
+            .map(|(name, _)| (*name).to_string())
+            .collect();
+        if ranked.len() > MAX_DISPLAY_IMPORTS {
+            summary.push(format!("+{} more", ranked.len() - MAX_DISPLAY_IMPORTS));
+        }
+        return summary;
+    }
+
+    if !conftest_dirs.is_empty() {
+        let mut dirs: Vec<&str> = conftest_dirs.iter().copied().collect();
+        dirs.sort_unstable();
+        return dirs.into_iter().map(|d| format!("conftest:{d}")).collect();
+    }
+
+    vec!["pure-unit".to_string()]
+}
+
 fn estimate_file_duration(test: &TestFile, cache: &TimingCache) -> f64 {
     if let Some(&secs) = cache.get(&test.key) {
         return secs.max(0.05);
     }
     // Cold-start heuristic: files with more third-party imports tend to have higher startup/test cost.
     1.0 + (test.affinity_imports.len() as f64) * 0.25
-}
-
-fn affinity_signature(test: &TestFile) -> String {
-    let imports: Vec<&str> = test.affinity_imports.iter().map(String::as_str).collect();
-    if test.conftest_dir.is_empty() && imports.is_empty() {
-        "pure-unit".to_string()
-    } else if test.conftest_dir.is_empty() {
-        format!("imports:{}", imports.join("+"))
-    } else if imports.is_empty() {
-        format!("conftest:{}", test.conftest_dir)
-    } else {
-        format!(
-            "conftest:{}|imports:{}",
-            test.conftest_dir,
-            imports.join("+")
-        )
-    }
-}
-
-fn least_loaded_bucket(buckets: &[Bucket]) -> usize {
-    buckets
-        .iter()
-        .enumerate()
-        .min_by(|(_, a), (_, b)| {
-            a.estimated_secs
-                .partial_cmp(&b.estimated_secs)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.files.len().cmp(&b.files.len()))
-        })
-        .map(|(i, _)| i)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -252,5 +302,52 @@ mod tests {
             max_bucket <= 14.01,
             "expected balanced buckets (14s & 11s), got max {max_bucket}s"
         );
+    }
+
+    #[test]
+    fn build_plan_should_cluster_partially_overlapping_heavy_imports_together() {
+        let tests = vec![
+            make_test("tests/test_a.py", &["numpy", "pandas"], "tests", false),
+            make_test(
+                "tests/test_b.py",
+                &["numpy", "pandas", "httpx"],
+                "tests",
+                false,
+            ),
+            make_test("tests/test_c.py", &["django"], "tests", false),
+            make_test("tests/test_d.py", &["django", "celery"], "tests", false),
+        ];
+        let mut cache = BTreeMap::new();
+        for t in &tests {
+            cache.insert(t.key.clone(), 1.0);
+        }
+
+        let plan = build_plan(&tests, &cache, 2);
+        assert_eq!(plan.parallel_buckets.len(), 2);
+
+        let b0 = &plan.parallel_buckets[0].files;
+        let b1 = &plan.parallel_buckets[1].files;
+        let data_together = (b0.contains(&"tests/test_a.py".to_string())
+            && b0.contains(&"tests/test_b.py".to_string()))
+            || (b1.contains(&"tests/test_a.py".to_string())
+                && b1.contains(&"tests/test_b.py".to_string()));
+        assert!(
+            data_together,
+            "expected partially overlapping numpy/pandas tests to cluster: {plan:?}"
+        );
+    }
+
+    #[test]
+    fn build_plan_should_summarize_affinity_concisely() {
+        let tests = vec![make_test(
+            "tests/test_many.py",
+            &["a", "b", "c", "d", "e", "f", "g"],
+            "tests",
+            false,
+        )];
+        let plan = build_plan(&tests, &BTreeMap::new(), 1);
+        let summary = &plan.parallel_buckets[0].affinity_groups;
+        assert_eq!(summary.len(), 6);
+        assert_eq!(summary.last().map(String::as_str), Some("+2 more"));
     }
 }
