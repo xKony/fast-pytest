@@ -1,6 +1,7 @@
 /target
 /.fast-pytest-cache.json
 /bench/.generated-suite
+/bench/.excel-suite
 /bench/.repos
 __pycache__/
 .pytest_cache/

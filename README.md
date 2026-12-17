@@ -11,7 +11,7 @@ On Windows, `pytest-xdist` often feels slower than expected because it spawns N 
 - Saves per-file durations from JUnit XML to `.fast-pytest-cache.json` and packs future runs with Longest Processing Time (LPT) scheduling.
 - Runs tests marked `@pytest.mark.serial` or matched by `--serial-pattern` sequentially after the parallel shards finish, avoiding file-lock collisions (`WinError 32`) or fixed-port conflicts.
 - Passes `PYTEST_SHARD_ID` and `PYTEST_SHARD_COUNT` to every worker.
-- Supports `--changed` and `--base <REF>`, tracing `git status` / `git diff` through a static dotted + relative Python import graph to run only affected test files.
+- Supports `--changed` and `--base <REF>`, tracing `git status` / `git diff` through a static dotted + relative Python import graph (plus non-Python fixture/reference files like `.xlsx`, `.csv`, `.json` via exact filenames, f-string/template patterns, helper imports, and directory-glob fallback) to run only affected test files.
 - Auto-detects the project's `.venv`/`venv` `pytest` binary first (falling back to `uv run --no-sync pytest` when `uv.lock` is present, or `pytest` on `PATH`), so existing `pytest` plugins and config work as-is.
 - Handles `pytest` exit code `5` (no tests collected) cleanly when `-k` or `-m` deselects everything in a subset of shards.
 
@@ -70,6 +70,36 @@ Measured on Windows (16-thread CPU, Python 3.13 `.venv`, `-j 4`, wall-clock time
 All four runs matched sequential `pytest` test counts identically. On `starlette`, editing `starlette/schemas.py` with `--changed` selected 1 of 31 test files; on `rich`, editing `rich/bar.py` selected 1 of 63 (`tests/test_block_bar.py`).
 
 Because sharding is file-level, a single slow file sets a floor on full-suite speedup (for example, `rich/tests/test_live.py` takes ~2.3s by itself). Suites with hardcoded shared ports (such as `encode/httpx`, whose `conftest.py` binds port `8000`) need `--serial-pattern` for the files that use that fixture so parallel workers do not collide on the port.
+
+### Business Excel suite (1,000 tests: Polars, Pandas, openpyxl, golden `.xlsx` references)
+
+To benchmark a realistic enterprise Python test suite (heavy data-stack imports, real multi-sheet `.xlsx` input workbooks, golden reference `.xlsx` comparisons, skewed file durations, and shared-file serial tests), run:
+
+```powershell
+pwsh -ExecutionPolicy Bypass -File .\bench\run_excel_bench.ps1 -Jobs 4 -HighJobs 8
+```
+
+The generator (`bench/generate_excel_suite.py`) creates 22 real `.xlsx` workbooks (sales, inventory, general ledger inputs + golden references) and 72 test files totaling **1,000 tests**:
+- 24 pure business-logic unit files (384 tests, zero heavy imports)
+- 18 Polars + `fastexcel` + `xlsxwriter` ETL & reference-check files (252 tests)
+- 16 Pandas + `openpyxl` reporting files (224 tests, with 4 heavier multi-workbook files)
+- 12 `openpyxl` golden-reference verification files (132 tests)
+- 2 `@pytest.mark.serial` shared-workbook export files (8 tests)
+
+Measured on Windows (Python 3.13 `.venv`, all 1,000 tests passing):
+
+| Runner | Wall Time | Speedup vs Sequential |
+| --- | ---: | ---: |
+| `pytest` (sequential, 1,000 tests) | 19.44s | 1.00x |
+| `pytest-xdist -n 4` (`-m "not serial"` + `-m serial`) | 12.31s | 1.58x |
+| `pytest-xdist -n 8` (`-m "not serial"` + `-m serial`) | 13.61s | 1.43x |
+| `fast-pytest -j 4` (cold, no cache) | 15.46s | 1.26x |
+| `fast-pytest -j 4` (warm cache) | 10.29s | 1.89x |
+| `fast-pytest -j 8` (warm cache) | 9.32s | 2.09x |
+| `fast-pytest --changed` (`bizapp/polars_pipeline.py` edited) | 5.59s | 3.48x |
+| `fast-pytest --changed` (`bizapp/rules.py` edited) | 1.63s | 11.93x |
+
+Notice how `pytest-xdist` actually gets *slower* going from `-n 4` (12.31s) to `-n 8` (13.61s) because every worker collects the full suite and imports `pandas`, `polars`, and `openpyxl`, whereas warm-cached `fast-pytest` balances shards to within ~50ms of each other and drops to 9.32s at `-j 8` (and handles `@pytest.mark.serial` automatically without a separate pass).
 
 ### Included synthetic suite
 
