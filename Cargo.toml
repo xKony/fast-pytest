@@ -1,0 +1,10 @@
+[package]
+name = "fast-pytest"
+version = "0.1.0"
+edition = "2021"
+description = "Smart parallel pytest runner with import-affinity bucketing, duration balancing, and changed-test selection"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
