@@ -125,20 +125,20 @@ The generator (`bench/generate_excel_suite.py`) creates 22 real `.xlsx` workbook
 - 12 `openpyxl` golden-reference verification files (132 tests)
 - 2 `@pytest.mark.serial` shared-workbook export files (8 tests)
 
-Measured on Windows (Python 3.13 `.venv`, all 1,000 tests passing, `--scheduler auto`):
+Measured on Windows (Python 3.13 `.venv`, `fast-pytest` v0.2.0, all 1,000 tests passing, `--scheduler auto`):
 
 | Runner | Wall Time | Speedup vs Sequential |
 | --- | ---: | ---: |
-| `pytest` (sequential, 1,000 tests) | 48.06s | 1.00x |
-| `pytest-xdist -n 4` (`-m "not serial"` + `-m serial`) | 29.78s | 1.61x |
-| `pytest-xdist -n 8` (`-m "not serial"` + `-m serial`) | 27.41s | 1.75x |
-| `fast-pytest -j 4` (cold, auto → dynamic micro-batched) | 27.40s | 1.75x |
-| `fast-pytest -j 4` (warm cache, auto → static) | 25.59s | 1.88x |
-| `fast-pytest -j 8` (warm cache, auto → static) | 19.16s | 2.51x |
-| `fast-pytest --changed` (`bizapp/polars_pipeline.py` edited) | 13.13s | 3.66x |
-| `fast-pytest --changed` (`bizapp/rules.py` edited) | 3.83s | 12.55x |
+| `pytest` (sequential, 1,000 tests) | 42.77s | 1.00x |
+| `pytest-xdist -n 4` (`-m "not serial"` + `-m serial`) | 27.03s | 1.58x |
+| `pytest-xdist -n 8` (`-m "not serial"` + `-m serial`) | 23.69s | 1.81x |
+| `fast-pytest -j 4` (cold, auto → dynamic micro-batched) | 22.21s | 1.93x |
+| `fast-pytest -j 4` (warm cache, auto → static) | 19.73s | 2.17x |
+| `fast-pytest -j 8` (warm cache, auto → static) | 16.21s | 2.64x |
+| `fast-pytest --changed` (`bizapp/polars_pipeline.py` edited) | 11.15s | 3.84x |
+| `fast-pytest --changed` (`bizapp/rules.py` edited) | 3.19s | 13.41x |
 
-Notice how `fast-pytest -j 4` beats `pytest-xdist -n 4` (27.40s vs 29.78s) even on a cold cache via affinity-matched micro-batched dynamic workers, and on a warm cache switches automatically to static LPT shards — cutting `-j 8` down to 19.16s (2.51x, vs 27.41s for `pytest-xdist -n 8`) while handling `@pytest.mark.serial` automatically without a separate pass. On the same machine state, explicit `--scheduler dynamic` also improved from 33.19s → 27.62s at `-j 4` and 28.90s → 22.68s at `-j 8` (cold `-j 4` improved from 42.13s → 26.84s).
+Notice how `fast-pytest -j 4` beats both `pytest-xdist -n 4` (22.21s vs 27.03s) and even `pytest-xdist -n 8` (23.69s) on a **cold** cache via affinity-matched micro-batched dynamic workers. On a warm cache it switches automatically to balanced static LPT shards — cutting `-j 4` to 19.73s (2.17x) and `-j 8` down to 16.21s (2.64x, vs 23.69s for `pytest-xdist -n 8`) while handling `@pytest.mark.serial` automatically without a separate pass.
 
 ### Included synthetic suite
 

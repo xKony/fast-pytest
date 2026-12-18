@@ -1,10 +1,11 @@
 """Generate an animated GIF comparing pytest-xdist vs fast-pytest for README.md.
 
-Uses real measured timings from the 1,000-test Windows Excel benchmark suite:
-- pytest (sequential): 19.44s
-- pytest-xdist -n 4 (+ serial): 12.31s
-- fast-pytest -j 4 (warm cache): 10.29s (9.32s at -j 8)
-- fast-pytest --changed (bizapp/rules.py): 1.63s
+Uses real measured timings from the 1,000-test Windows Excel benchmark suite (v0.2.0):
+- pytest (sequential): 42.77s (1.00x)
+- pytest-xdist -n 4 (+ serial): 27.03s (1.58x) | -n 8: 23.69s (1.81x)
+- fast-pytest -j 4 (cold, auto -> dynamic): 22.21s (1.93x)
+- fast-pytest -j 4 (warm, auto -> static): 19.73s (2.17x) | -j 8: 16.21s (2.64x)
+- fast-pytest --changed (bizapp/rules.py): 3.19s (13.41x)
 """
 
 from __future__ import annotations
@@ -109,7 +110,7 @@ def draw_segmented_bar(
 
 
 def render_frame(t: float, fonts: dict[str, ImageFont.FreeTypeFont]) -> Image.Image:
-    """Render one frame at simulated wall-clock time `t` (0.0 .. 12.6s)."""
+    """Render one frame at simulated wall-clock time `t` (0.0 .. 27.5s)."""
     img = Image.new("RGB", (W * S, H * S), BG)
     draw = ImageDraw.Draw(img)
 
@@ -118,7 +119,7 @@ def render_frame(t: float, fonts: dict[str, ImageFont.FreeTypeFont]) -> Image.Im
     text(
         draw,
         (24, 48),
-        "1,000-test Excel suite (Polars, Pandas, openpyxl, unit) · Windows · 72 files",
+        "1,000-test Excel suite (Polars, Pandas, openpyxl, unit) · Windows · v0.2.0 · 72 files",
         fonts["subtitle"],
         MUTED,
     )
@@ -126,13 +127,15 @@ def render_frame(t: float, fonts: dict[str, ImageFont.FreeTypeFont]) -> Image.Im
     # Live timer pill (top right)
     timer_x, timer_y, timer_w, timer_h = W - 156, 20, 132, 36
     rrect(draw, (timer_x, timer_y, timer_x + timer_w, timer_y + timer_h), 8, fill=CARD, outline=BORDER)
-    shown_t = min(t, 12.31)
+    xdist_end = 27.03
+    fast_end = 19.73
+    shown_t = min(t, xdist_end)
     text(
         draw,
         (timer_x + timer_w / 2, timer_y + timer_h / 2),
         f"t = {shown_t:5.2f}s",
         fonts["timer"],
-        CYAN if t < 12.31 else TEXT,
+        CYAN if t < xdist_end else TEXT,
         anchor="mm",
     )
 
@@ -142,10 +145,10 @@ def render_frame(t: float, fonts: dict[str, ImageFont.FreeTypeFont]) -> Image.Im
     pw = 456
     lx = 24
     rx = lx + pw + 20
-    max_t = 12.5
+    max_t = 27.5
 
     # ==================== LEFT PANEL: pytest-xdist ====================
-    xdist_done = t >= 12.31
+    xdist_done = t >= xdist_end
     rrect(draw, (lx, py, lx + pw, py + ph), 12, fill=CARD, outline=BORDER)
     text(draw, (lx + 16, py + 16), "pytest-xdist -n 4", fonts["panel_title"], RED)
     text(
@@ -164,10 +167,10 @@ def render_frame(t: float, fonts: dict[str, ImageFont.FreeTypeFont]) -> Image.Im
     text(draw, (lx + 302, py + 69), "Mixed tests", fonts["small"], MUTED)
 
     xdist_workers = [
-        ("Worker 0", 0.0, 4.1, 10.4),
-        ("Worker 1", 0.0, 4.3, 10.6),
-        ("Worker 2", 0.0, 4.2, 10.2),
-        ("Worker 3", 0.0, 4.4, 10.5),
+        ("Worker 0", 0.0, 6.2, 20.4),
+        ("Worker 1", 0.0, 6.5, 20.9),
+        ("Worker 2", 0.0, 6.3, 20.1),
+        ("Worker 3", 0.0, 6.6, 20.8),
     ]
     row_y = py + 104
     bar_x = lx + 16
@@ -197,8 +200,8 @@ def render_frame(t: float, fonts: dict[str, ImageFont.FreeTypeFont]) -> Image.Im
         row_y += 50
 
     # Manual serial pass row
-    serial_s, serial_e = 10.6, 12.31
-    s_status = "waiting..." if t < serial_s else ("running -m serial" if t < serial_e else "done 12.3s")
+    serial_s, serial_e = 20.89, xdist_end
+    s_status = "waiting..." if t < serial_s else ("running -m serial" if t < serial_e else f"done {xdist_end:.2f}s")
     text(draw, (bar_x, row_y + 4), "2nd pass (-m serial)", fonts["label"], MUTED)
     text(draw, (bar_x + bar_w, row_y + 4), s_status, fonts["tag"], AMBER if t >= serial_s else DIM, anchor="ra")
     draw_segmented_bar(
@@ -221,7 +224,7 @@ def render_frame(t: float, fonts: dict[str, ImageFont.FreeTypeFont]) -> Image.Im
         fill=RED_DIM if xdist_done else CARD_ALT,
         outline=RED if xdist_done else BORDER,
     )
-    left_msg = "12.31s (1.58x) · degrades to 13.61s at -n 8" if xdist_done else f"Running... {shown_t:.1f}s (4x heavy import tax)"
+    left_msg = "27.03s (1.58x) · 23.69s at -n 8 (1.81x)" if xdist_done else f"Running... {shown_t:.1f}s (4x heavy import tax)"
     text(
         draw,
         (lx + pw / 2, fy + 17),
@@ -232,7 +235,7 @@ def render_frame(t: float, fonts: dict[str, ImageFont.FreeTypeFont]) -> Image.Im
     )
 
     # ==================== RIGHT PANEL: fast-pytest ====================
-    fast_done = t >= 10.29
+    fast_done = t >= fast_end
     rrect(
         draw,
         (rx, py, rx + pw, py + ph),
@@ -245,7 +248,7 @@ def render_frame(t: float, fonts: dict[str, ImageFont.FreeTypeFont]) -> Image.Im
     text(
         draw,
         (rx + 16, py + 39),
-        "Rust static scan -> import-affinity shards + LPT cache",
+        "Auto scheduler: dynamic (cold) -> LPT static (warm)",
         fonts["panel_sub"],
         MUTED,
     )
@@ -259,14 +262,14 @@ def render_frame(t: float, fonts: dict[str, ImageFont.FreeTypeFont]) -> Image.Im
         fill=GREEN_DIM if scan_done else CARD_ALT,
         outline=GREEN if scan_done else BORDER,
     )
-    scan_txt = "Rust scan: 14ms (0 Python) -> 4 shards + 2 serial files"
+    scan_txt = "Rust scan: 31ms (0 Python) -> 4 static shards + serial"
     text(draw, (rx + 24, py + 69), scan_txt, fonts["tag"], TEXT if scan_done else MUTED)
 
     fast_shards = [
-        ("Shard 0  pandas", 0.1, 1.3, 7.6, BLUE, BLUE_DIM, "only pandas"),
-        ("Shard 1  pandas", 0.1, 1.3, 7.9, BLUE, BLUE_DIM, "only pandas"),
-        ("Shard 2  polars", 0.1, 0.8, 7.4, PURPLE, PURPLE_DIM, "only polars"),
-        ("Shard 3  unit", 0.1, 0.15, 1.4, GREEN, GREEN_DIM, "0 heavy imports!"),
+        ("Shard 0  pandas + unit", 0.05, 2.1, 14.9, BLUE, BLUE_DIM, "only pandas"),
+        ("Shard 1  pandas + unit", 0.05, 2.1, 14.8, BLUE, BLUE_DIM, "only pandas"),
+        ("Shard 2  pandas + unit", 0.05, 2.1, 15.3, BLUE, BLUE_DIM, "only pandas"),
+        ("Shard 3  polars ETL", 0.05, 2.1, 13.0, PURPLE, PURPLE_DIM, "only polars"),
     ]
     row_y = py + 104
     rbar_x = rx + 16
@@ -295,8 +298,8 @@ def render_frame(t: float, fonts: dict[str, ImageFont.FreeTypeFont]) -> Image.Im
         row_y += 50
 
     # Built-in serial lane row
-    fs_s, fs_e = 7.9, 10.29
-    fs_st = "queued after shards" if t < fs_s else ("running safely..." if t < fs_e else "done 10.3s (zero races)")
+    fs_s, fs_e = 15.3, fast_end
+    fs_st = "queued after shards" if t < fs_s else ("running safely..." if t < fs_e else f"done {fast_end:.2f}s (zero races)")
     text(draw, (rbar_x, row_y + 4), "Serial lane (auto)", fonts["label"], TEXT)
     text(
         draw,
@@ -326,7 +329,7 @@ def render_frame(t: float, fonts: dict[str, ImageFont.FreeTypeFont]) -> Image.Im
         outline=GREEN if fast_done else BORDER,
     )
     right_msg = (
-        "DONE 10.29s (1.89x) · scales to 9.32s at -j 8"
+        "DONE 19.73s (2.17x) · 16.21s at -j 8 (2.64x)"
         if fast_done
         else f"Running shards... {shown_t:.1f}s"
     )
@@ -342,7 +345,7 @@ def render_frame(t: float, fonts: dict[str, ImageFont.FreeTypeFont]) -> Image.Im
     # ==================== BOTTOM --changed CALLOUT ====================
     by = py + ph + 16
     bh = 40
-    highlight = t >= 10.29
+    highlight = t >= fast_end
     rrect(
         draw,
         (24, by, W - 24, by + bh),
@@ -353,7 +356,7 @@ def render_frame(t: float, fonts: dict[str, ImageFont.FreeTypeFont]) -> Image.Im
     text(
         draw,
         (W / 2, by + bh / 2),
-        "fast-pytest --changed   traces .py imports + .xlsx fixtures  ->  1.63s on unit edits (11.9x faster than pytest)",
+        "cold -j 4: 22.21s (beats xdist -n 8)   ·   --changed unit edit: 3.19s (13.4x faster than 42.77s pytest)",
         fonts["footer"],
         CYAN if highlight else MUTED,
         anchor="mm",
@@ -370,15 +373,15 @@ def main() -> None:
     frames: list[Image.Image] = []
     durations: list[int] = []
 
-    # Animate t = 0.0 -> 12.5s at 2x speed (125 frames? No, 80 frames @ 75ms = 6.0s playback)
+    # Animate t = 0.0 -> 27.5s across 80 frames (~5.6s playback + 2.8s hold)
     steps = 80
     for i in range(steps + 1):
-        t = (i / steps) * 12.5
+        t = (i / steps) * 27.5
         frames.append(render_frame(t, fonts))
         durations.append(70)
 
-    # Hold final frame for 2.6 seconds so viewers can read the summary numbers
-    durations[-1] = 2600
+    # Hold final frame for 2.8 seconds so viewers can read the summary numbers
+    durations[-1] = 2800
 
     # Quantize with a shared palette derived from the final frame (which has all colors)
     palette_src = frames[-1].quantize(colors=128, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
