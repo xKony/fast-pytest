@@ -639,7 +639,7 @@ fn run_persistent_worker(
         file_durations.clear();
         test_durations.clear();
     }
-    let startup_overheads = if outcome == RunOutcome::Passed && !aborted {
+    let worker_startups = if outcome == RunOutcome::Passed && !aborted {
         vec![startup_secs]
     } else {
         Vec::new()
@@ -669,7 +669,8 @@ fn run_persistent_worker(
             aborted,
             file_durations,
             test_durations,
-            startup_overheads,
+            worker_startups,
+            startup_overheads: Vec::new(),
             junit_xmls,
             coverage_files,
         }),

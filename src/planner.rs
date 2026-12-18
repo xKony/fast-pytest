@@ -1,7 +1,9 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 
-use crate::cache::{cached_startup_overhead, cached_test_durations_for_file, TimingCache};
+use crate::cache::{
+    cached_startup_overhead, cached_test_durations_for_file, cached_worker_startup, TimingCache,
+};
 use crate::discovery::TestFile;
 
 /// Default multiplier over target bucket duration above which a slow file is split
@@ -47,6 +49,7 @@ pub struct WorkerSelection {
     pub source: JobsSource,
     pub total_est_secs: Option<f64>,
     pub startup_overhead_secs: Option<f64>,
+    pub collection_overhead_secs: Option<f64>,
     pub predicted_secs: Option<f64>,
 }
 
@@ -64,18 +67,26 @@ impl WorkerSelection {
             JobsSource::AutoTuned => {
                 let total = self.total_est_secs.unwrap_or(0.0);
                 let startup = self.startup_overhead_secs.unwrap_or(0.0);
+                let collection = self.collection_overhead_secs.unwrap_or(0.0);
                 let pred = self.predicted_secs.unwrap_or(0.0);
-                format!(
-                    "{} (auto: tuned from {:.2}s cached test time, {:.2}s startup overhead; est {:.2}s wall)",
-                    self.jobs, total, startup, pred
-                )
+                if collection > 0.01 {
+                    format!(
+                        "{} (auto: tuned from {:.2}s cached test time, {:.2}s worker startup, {:.2}s import/collection; est {:.2}s wall)",
+                        self.jobs, total, startup, collection, pred
+                    )
+                } else {
+                    format!(
+                        "{} (auto: tuned from {:.2}s cached test time, {:.2}s worker startup; est {:.2}s wall)",
+                        self.jobs, total, startup, pred
+                    )
+                }
             }
         }
     }
 }
 
-/// Fallback per-worker startup overhead (seconds) when file timings exist in the cache
-/// from an older version that did not yet record `__meta__/startup_overhead_secs`.
+/// Fallback per-worker startup overhead (seconds) when the cache does not yet record
+/// `__meta__/worker_startup_secs` (or when only static shard overhead is available).
 const DEFAULT_WINDOWS_STARTUP_SECS: f64 = 0.60;
 const DEFAULT_UNIX_STARTUP_SECS: f64 = 0.35;
 
@@ -135,6 +146,7 @@ pub fn choose_worker_count_with_split(
             source,
             total_est_secs: None,
             startup_overhead_secs: None,
+            collection_overhead_secs: None,
             predicted_secs: None,
         };
     }
@@ -146,6 +158,7 @@ pub fn choose_worker_count_with_split(
             source: JobsSource::ColdDefault,
             total_est_secs: None,
             startup_overhead_secs: None,
+            collection_overhead_secs: None,
             predicted_secs: None,
         };
     }
@@ -162,6 +175,7 @@ pub fn choose_worker_count_with_split(
             source: JobsSource::ColdDefault,
             total_est_secs: None,
             startup_overhead_secs: None,
+            collection_overhead_secs: None,
             predicted_secs: None,
         };
     }
@@ -187,11 +201,7 @@ pub fn choose_worker_count_with_split(
         max_work_units += 1;
     }
 
-    let startup = cached_startup_overhead(cache).unwrap_or(if is_windows {
-        DEFAULT_WINDOWS_STARTUP_SECS
-    } else {
-        DEFAULT_UNIX_STARTUP_SECS
-    });
+    let (worker_startup, collection_overhead) = resolve_overhead_model(cache, is_windows);
     let contention = if is_windows {
         WINDOWS_CONTENTION_FACTOR
     } else {
@@ -200,10 +210,24 @@ pub fn choose_worker_count_with_split(
 
     let max_workers = available_cores.max(1).min(max_work_units.max(1));
     let mut best_p = 1usize;
-    let mut best_time = predicted_wall_time(1, total_est, t_max, startup, contention);
+    let mut best_time = predicted_wall_time(
+        1,
+        total_est,
+        t_max,
+        worker_startup,
+        collection_overhead,
+        contention,
+    );
 
     for p in 2..=max_workers {
-        let pred = predicted_wall_time(p, total_est, t_max, startup, contention);
+        let pred = predicted_wall_time(
+            p,
+            total_est,
+            t_max,
+            worker_startup,
+            collection_overhead,
+            contention,
+        );
         let gain = best_time - pred;
         if gain >= MIN_MARGINAL_GAIN_SECS
             && best_time > 0.0
@@ -218,8 +242,36 @@ pub fn choose_worker_count_with_split(
         jobs: best_p,
         source: JobsSource::AutoTuned,
         total_est_secs: Some(total_est),
-        startup_overhead_secs: Some(startup),
+        startup_overhead_secs: Some(worker_startup),
+        collection_overhead_secs: Some(collection_overhead),
         predicted_secs: Some(best_time),
+    }
+}
+
+/// Split cached overhead metadata into `(worker_startup, collection_overhead)` so that
+/// worker contention only multiplies raw Python + pytest spawn time, never heavy module
+/// imports or collection bundled into static shard measurements.
+fn resolve_overhead_model(cache: &TimingCache, is_windows: bool) -> (f64, f64) {
+    let default_startup = if is_windows {
+        DEFAULT_WINDOWS_STARTUP_SECS
+    } else {
+        DEFAULT_UNIX_STARTUP_SECS
+    };
+
+    match (cached_worker_startup(cache), cached_startup_overhead(cache)) {
+        (Some(worker_startup), Some(shard_overhead)) => {
+            let collection_overhead = (shard_overhead - worker_startup).max(0.0);
+            (worker_startup, collection_overhead)
+        }
+        (Some(worker_startup), None) => (worker_startup, 0.0),
+        (None, Some(shard_overhead)) => {
+            // Static-only cache: cap the contention-bearing spawn term at the platform
+            // default and treat any remainder as non-scaling import/collection overhead.
+            let worker_startup = shard_overhead.min(default_startup);
+            let collection_overhead = (shard_overhead - worker_startup).max(0.0);
+            (worker_startup, collection_overhead)
+        }
+        (None, None) => (default_startup, 0.0),
     }
 }
 
@@ -227,12 +279,13 @@ fn predicted_wall_time(
     workers: usize,
     total_est: f64,
     t_max: f64,
-    startup_overhead: f64,
+    worker_startup: f64,
+    collection_overhead: f64,
     contention_factor: f64,
 ) -> f64 {
     let parallel_work = t_max.max(total_est / workers as f64);
-    let startup_cost = startup_overhead * (1.0 + contention_factor * (workers - 1) as f64);
-    parallel_work + startup_cost
+    let startup_cost = worker_startup * (1.0 + contention_factor * (workers - 1) as f64);
+    parallel_work + startup_cost + collection_overhead
 }
 
 /// Maximum number of import names displayed in affinity summaries before collapsing the rest.
@@ -1091,5 +1144,105 @@ mod tests {
             conftest_dir: String::new(),
         };
         assert_eq!(pure.affinity_summary(), "pure-unit");
+    }
+
+    #[test]
+    fn resolve_overhead_model_should_separate_worker_startup_from_import_collection() {
+        // Both dynamic worker startup and static shard overhead present.
+        let mut both = TimingCache::new();
+        both.insert(crate::cache::WORKER_STARTUP_KEY.to_string(), 0.45);
+        both.insert(crate::cache::STARTUP_OVERHEAD_KEY.to_string(), 3.45);
+        let (startup, collection) = resolve_overhead_model(&both, true);
+        assert!((startup - 0.45).abs() < 1e-6);
+        assert!((collection - 3.00).abs() < 1e-6);
+
+        // Dynamic worker startup higher than older static overhead never goes negative.
+        let mut worker_higher = TimingCache::new();
+        worker_higher.insert(crate::cache::WORKER_STARTUP_KEY.to_string(), 0.85);
+        worker_higher.insert(crate::cache::STARTUP_OVERHEAD_KEY.to_string(), 0.60);
+        let (startup, collection) = resolve_overhead_model(&worker_higher, true);
+        assert!((startup - 0.85).abs() < 1e-6);
+        assert!((collection - 0.0).abs() < 1e-6);
+
+        // Static-only cache with heavy imports caps contention-bearing spawn at platform default.
+        let mut static_heavy = TimingCache::new();
+        static_heavy.insert(crate::cache::STARTUP_OVERHEAD_KEY.to_string(), 3.42);
+        let (startup, collection) = resolve_overhead_model(&static_heavy, true);
+        assert!((startup - DEFAULT_WINDOWS_STARTUP_SECS).abs() < 1e-6);
+        assert!((collection - (3.42 - DEFAULT_WINDOWS_STARTUP_SECS)).abs() < 1e-6);
+
+        // Static-only cache faster than platform default keeps the lower observed value.
+        let mut static_fast = TimingCache::new();
+        static_fast.insert(crate::cache::STARTUP_OVERHEAD_KEY.to_string(), 0.25);
+        let (startup, collection) = resolve_overhead_model(&static_fast, true);
+        assert!((startup - 0.25).abs() < 1e-6);
+        assert!((collection - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn choose_worker_count_should_scale_heavy_import_suite_without_inflating_imports() {
+        // Mirror bench/.excel-suite: ~53s total parallel work, ~3.42s static overhead
+        // (bundled heavy pandas/polars/openpyxl imports).
+        let tests: Vec<TestFile> = (0..16)
+            .map(|i| {
+                make_test(
+                    &format!("tests/pandas/test_p_{i:02}.py"),
+                    &["pandas"],
+                    "",
+                    false,
+                )
+            })
+            .chain((0..18).map(|i| {
+                make_test(
+                    &format!("tests/polars/test_l_{i:02}.py"),
+                    &["polars"],
+                    "",
+                    false,
+                )
+            }))
+            .collect();
+        let mut cache = TimingCache::new();
+        for i in 0..16 {
+            cache.insert(format!("tests/pandas/test_p_{i:02}.py"), 2.2);
+        }
+        for i in 0..18 {
+            cache.insert(format!("tests/polars/test_l_{i:02}.py"), 0.95);
+        }
+        cache.insert(crate::cache::STARTUP_OVERHEAD_KEY.to_string(), 3.4189);
+
+        // Static-only cache: should not prematurely cap at 5 workers on 16-core Windows.
+        let sel_static_only = choose_worker_count(&tests, &cache, None, 16, true);
+        assert_eq!(sel_static_only.source, JobsSource::AutoTuned);
+        assert!(
+            sel_static_only.jobs >= 8,
+            "expected >= 8 workers for ~52s heavy-import suite, got {} ({})",
+            sel_static_only.jobs,
+            sel_static_only.describe()
+        );
+        assert!(sel_static_only.describe().contains("import/collection"));
+
+        // With dynamic worker startup recorded separately (0.50s), scaling stays realistic.
+        cache.insert(crate::cache::WORKER_STARTUP_KEY.to_string(), 0.50);
+        let sel_both = choose_worker_count(&tests, &cache, None, 16, true);
+        assert_eq!(sel_both.source, JobsSource::AutoTuned);
+        assert!(
+            sel_both.jobs >= 8,
+            "expected >= 8 workers with separate worker startup, got {} ({})",
+            sel_both.jobs,
+            sel_both.describe()
+        );
+    }
+
+    #[test]
+    fn predicted_wall_time_should_not_multiply_collection_overhead_by_workers() {
+        let p1 = predicted_wall_time(1, 20.0, 2.0, 0.5, 3.0, 0.35);
+        let p4 = predicted_wall_time(4, 20.0, 2.0, 0.5, 3.0, 0.35);
+        // Delta in overhead between P=4 and P=1 must be 0.5 * (0.35 * 3) = 0.525s, not 3.5 * 1.05s.
+        let work_delta = (20.0 / 4.0) - 20.0;
+        let overhead_delta = (p4 - p1) - work_delta;
+        assert!(
+            (overhead_delta - 0.525).abs() < 1e-6,
+            "expected overhead delta 0.525s, got {overhead_delta}"
+        );
     }
 }

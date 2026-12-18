@@ -19,6 +19,7 @@ use std::time::Instant;
 
 use cache::{
     has_partial_run_flags, load_cache, merge_run_timings, save_cache, update_startup_overhead,
+    update_worker_startup,
 };
 use changed::discover_changed_tests;
 use discovery::discover_test_files;
@@ -203,6 +204,7 @@ fn run() -> Result<ExitCode, String> {
     if record_timings
         && (!summary.updated_timings.is_empty()
             || !summary.updated_test_timings.is_empty()
+            || !summary.worker_startups.is_empty()
             || !summary.startup_overheads.is_empty())
     {
         merge_run_timings(
@@ -210,6 +212,7 @@ fn run() -> Result<ExitCode, String> {
             &summary.updated_timings,
             &summary.updated_test_timings,
         );
+        update_worker_startup(&mut timing_cache, &summary.worker_startups);
         update_startup_overhead(&mut timing_cache, &summary.startup_overheads);
         if let Err(e) = save_cache(&opts.cache_file, &timing_cache) {
             eprintln!("fast-pytest: warning: {e}");

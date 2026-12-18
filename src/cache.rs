@@ -9,12 +9,19 @@ use crate::reports::extract_xml_attr;
 
 /// Cached per-file test durations (in seconds), keyed by normalized relative path.
 ///
-/// Metadata entries (such as smoothed worker startup overhead) use the `__meta__/` prefix
-/// so the on-disk file stays a backwards-compatible flat JSON object of string -> float.
+/// Metadata entries (such as smoothed worker startup and static shard overhead) use the
+/// `__meta__/` prefix so the on-disk file stays a backwards-compatible flat JSON object
+/// of string -> float.
 pub type TimingCache = BTreeMap<String, f64>;
 
-/// Reserved cache key for the smoothed per-worker Python/pytest startup overhead (seconds).
+/// Reserved cache key for the smoothed static shard non-test overhead (seconds),
+/// computed as `chunk_elapsed - sum(junit_testcase_times)`. Includes Python startup,
+/// pytest init, plugin loading, module-level imports, collection, and teardown.
 pub const STARTUP_OVERHEAD_KEY: &str = "__meta__/startup_overhead_secs";
+
+/// Reserved cache key for the smoothed dynamic worker spawn + `import pytest` startup
+/// time (seconds), measured up to the `READY` handshake with no test imports or collection.
+pub const WORKER_STARTUP_KEY: &str = "__meta__/worker_startup_secs";
 
 const MIN_STARTUP_OVERHEAD_SECS: f64 = 0.05;
 const MAX_STARTUP_OVERHEAD_SECS: f64 = 60.0;
@@ -95,20 +102,43 @@ fn insert_ema(cache: &mut TimingCache, key: &str, observed: f64) {
     cache.insert(key.to_string(), updated);
 }
 
-/// Return the cached per-worker startup overhead estimate (in seconds), if present and valid.
+/// Return the cached static shard overhead estimate (in seconds), if present and valid.
 pub fn cached_startup_overhead(cache: &TimingCache) -> Option<f64> {
+    cached_positive_meta(cache, STARTUP_OVERHEAD_KEY)
+}
+
+/// Return the cached dynamic worker spawn + `import pytest` startup estimate (in seconds),
+/// if present and valid.
+pub fn cached_worker_startup(cache: &TimingCache) -> Option<f64> {
+    cached_positive_meta(cache, WORKER_STARTUP_KEY)
+}
+
+fn cached_positive_meta(cache: &TimingCache, key: &str) -> Option<f64> {
     cache
-        .get(STARTUP_OVERHEAD_KEY)
+        .get(key)
         .copied()
         .filter(|v| v.is_finite() && *v > 0.0)
 }
 
-/// Update the smoothed per-worker startup overhead estimate in `cache` from observed
+/// Update the smoothed static shard overhead estimate in `cache` from observed
 /// shard samples (each computed as `wall_elapsed - sum(junit_testcase_times)`).
 ///
 /// Uses the median of valid samples for outlier resistance, then blends with the previous
 /// cached value using an exponential moving average (EMA).
 pub fn update_startup_overhead(cache: &mut TimingCache, observed_samples: &[f64]) {
+    update_overhead_metric(cache, STARTUP_OVERHEAD_KEY, observed_samples);
+}
+
+/// Update the smoothed dynamic worker spawn + `import pytest` startup estimate in `cache`
+/// from observed `READY` handshake durations.
+///
+/// Kept separate from [`STARTUP_OVERHEAD_KEY`] so static import/collection times and raw
+/// interpreter spawn times never overwrite each other.
+pub fn update_worker_startup(cache: &mut TimingCache, observed_samples: &[f64]) {
+    update_overhead_metric(cache, WORKER_STARTUP_KEY, observed_samples);
+}
+
+fn update_overhead_metric(cache: &mut TimingCache, key: &str, observed_samples: &[f64]) {
     let mut valid: Vec<f64> = observed_samples
         .iter()
         .copied()
@@ -127,11 +157,11 @@ pub fn update_startup_overhead(cache: &mut TimingCache, observed_samples: &[f64]
     };
     let clamped = median.clamp(MIN_STARTUP_OVERHEAD_SECS, MAX_STARTUP_OVERHEAD_SECS);
 
-    let updated = match cached_startup_overhead(cache) {
+    let updated = match cached_positive_meta(cache, key) {
         Some(prev) => (1.0 - STARTUP_EMA_ALPHA) * prev + STARTUP_EMA_ALPHA * clamped,
         None => clamped,
     };
-    cache.insert(STARTUP_OVERHEAD_KEY.to_string(), updated);
+    cache.insert(key.to_string(), updated);
 }
 
 /// Returns true if pytest `extra_args` contain selection or early-exit flags that
@@ -804,5 +834,26 @@ mod tests {
             (cached_startup_overhead(&tiny_cache).unwrap() - MIN_STARTUP_OVERHEAD_SECS).abs()
                 < 1e-6
         );
+    }
+
+    #[test]
+    fn update_worker_startup_and_static_overhead_should_stay_separate() {
+        let mut cache = TimingCache::new();
+        update_worker_startup(&mut cache, &[0.35, 0.45]);
+        update_startup_overhead(&mut cache, &[3.2, 3.6]);
+
+        assert!((cached_worker_startup(&cache).unwrap() - 0.40).abs() < 1e-6);
+        assert!((cached_startup_overhead(&cache).unwrap() - 3.40).abs() < 1e-6);
+
+        // Updating one with empty samples must not affect the other.
+        update_worker_startup(&mut cache, &[]);
+        update_startup_overhead(&mut cache, &[]);
+        assert!((cached_worker_startup(&cache).unwrap() - 0.40).abs() < 1e-6);
+        assert!((cached_startup_overhead(&cache).unwrap() - 3.40).abs() < 1e-6);
+
+        // Updating static overhead must not alter worker startup.
+        update_startup_overhead(&mut cache, &[5.0]);
+        assert!((cached_worker_startup(&cache).unwrap() - 0.40).abs() < 1e-6);
+        assert!((cached_startup_overhead(&cache).unwrap() - 3.88).abs() < 1e-6);
     }
 }

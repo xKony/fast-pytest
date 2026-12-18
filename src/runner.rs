@@ -178,6 +178,9 @@ pub struct ShardResult {
     pub aborted: bool,
     pub file_durations: BTreeMap<String, f64>,
     pub test_durations: BTreeMap<String, f64>,
+    /// Dynamic worker spawn + `import pytest` startup times (seconds, up to `READY`).
+    pub worker_startups: Vec<f64>,
+    /// Static shard non-test overhead times (seconds, `chunk_elapsed - testcase_sum`).
     pub startup_overheads: Vec<f64>,
     pub junit_xmls: Vec<String>,
     pub coverage_files: Vec<PathBuf>,
@@ -191,6 +194,9 @@ pub struct RunSummary {
     pub counts: TestCounts,
     pub updated_timings: TimingCache,
     pub updated_test_timings: TimingCache,
+    /// Dynamic worker spawn + `import pytest` startup samples (seconds).
+    pub worker_startups: Vec<f64>,
+    /// Static shard non-test overhead samples (seconds).
     pub startup_overheads: Vec<f64>,
 }
 
@@ -210,6 +216,7 @@ struct RunAccumulator {
     updated_timings: TimingCache,
     updated_test_timings: TimingCache,
     failed_files: HashSet<String>,
+    worker_startups: Vec<f64>,
     startup_overheads: Vec<f64>,
     junit_xmls: Vec<String>,
     coverage_files: Vec<PathBuf>,
@@ -223,6 +230,7 @@ impl RunAccumulator {
             updated_timings: BTreeMap::new(),
             updated_test_timings: BTreeMap::new(),
             failed_files: HashSet::new(),
+            worker_startups: Vec::new(),
             startup_overheads: Vec::new(),
             junit_xmls: Vec::new(),
             coverage_files: Vec::new(),
@@ -239,6 +247,7 @@ impl RunAccumulator {
             for (k, v) in sr.test_durations {
                 *self.updated_test_timings.entry(k).or_insert(0.0) += v;
             }
+            self.worker_startups.extend(sr.worker_startups);
             self.startup_overheads.extend(sr.startup_overheads);
         }
         self.junit_xmls.extend(sr.junit_xmls);
@@ -415,6 +424,7 @@ where
         counts: acc.counts,
         updated_timings: acc.updated_timings,
         updated_test_timings: acc.updated_test_timings,
+        worker_startups: acc.worker_startups,
         startup_overheads: acc.startup_overheads,
     })
 }
@@ -647,6 +657,7 @@ fn run_shard_process(
         aborted,
         file_durations,
         test_durations,
+        worker_startups: Vec::new(),
         startup_overheads,
         junit_xmls,
         coverage_files,
@@ -1208,6 +1219,11 @@ def main(args):
             summary.updated_test_timings
         );
         assert!(
+            summary.worker_startups.is_empty(),
+            "aborted/failed workers must not record worker startup: {:?}",
+            summary.worker_startups
+        );
+        assert!(
             summary.startup_overheads.is_empty(),
             "aborted/failed workers must not record startup overhead: {:?}",
             summary.startup_overheads
@@ -1326,6 +1342,7 @@ def main(args):
             aborted: false,
             file_durations: BTreeMap::from([("tests/test_a.py".to_string(), 0.5)]),
             test_durations: BTreeMap::from([("tests/test_a.py::test_1".to_string(), 0.5)]),
+            worker_startups: vec![0.15],
             startup_overheads: vec![0.1],
             junit_xmls: vec!["<testsuite/>".to_string()],
             coverage_files: vec![PathBuf::from("cov-0")],
@@ -1343,6 +1360,7 @@ def main(args):
             aborted: true,
             file_durations: BTreeMap::from([("tests/test_b.py".to_string(), 0.4)]),
             test_durations: BTreeMap::from([("tests/test_b.py::test_2".to_string(), 0.4)]),
+            worker_startups: vec![0.25],
             startup_overheads: vec![0.2],
             junit_xmls: vec!["<testsuite/>".to_string()],
             coverage_files: vec![PathBuf::from("cov-1")],
@@ -1353,6 +1371,7 @@ def main(args):
         assert_eq!(acc.coverage_files.len(), 2);
         assert!(acc.updated_timings.contains_key("tests/test_a.py"));
         assert!(!acc.updated_timings.contains_key("tests/test_b.py"));
+        assert_eq!(acc.worker_startups, vec![0.15]);
         assert_eq!(acc.startup_overheads, vec![0.1]);
     }
 

@@ -200,9 +200,11 @@ def main() -> None:
             "tests/test_text.py",
             "tests/test_outcomes.py",
             "tests/test_serial.py",
+            "__meta__/worker_startup_secs",
             "__meta__/startup_overhead_secs",
         ):
             assert key in timings, f"missing {key} in cache: {timings}"
+        assert timings["__meta__/worker_startup_secs"] > 0
         assert timings["__meta__/startup_overhead_secs"] > 0
 
         # Auto-tuned --dry-run on this tiny suite should select 1 worker and explain why,
