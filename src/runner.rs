@@ -14,6 +14,8 @@ use crate::reports::{
     finalize_coverage, parse_pytest_summary_counts, write_merged_junit_xml, CoverageConfig,
     TestCounts,
 };
+use crate::scheduler::SchedulerMode;
+use crate::worker::{resolve_python_worker_cmd, run_dynamic_pool};
 
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 
@@ -193,6 +195,7 @@ pub struct RunConfig {
     pub junit_output: Option<PathBuf>,
     pub coverage: Option<CoverageConfig>,
     pub fail_fast: bool,
+    pub scheduler: SchedulerMode,
 }
 
 /// Output captured from a single shard (parallel bucket or serial lane).
@@ -302,70 +305,106 @@ where
     let mut all_coverage_files = Vec::new();
 
     if parallel_count > 0 {
-        let mut first_err: Option<String> = None;
-        thread::scope(|s| {
-            let (tx, rx) = mpsc::channel::<(usize, Result<ShardResult, String>)>();
-            let temp_path = temp_dir.path();
-            let abort_flag = &fail_fast_triggered;
+        let dynamic_python = if config.scheduler == SchedulerMode::Dynamic
+            && parallel_count > 1
+            && plan.work_units.len() > parallel_count
+        {
+            resolve_python_worker_cmd(&config.pytest_cmd)
+        } else {
+            None
+        };
 
-            for (bucket_idx, bucket) in plan.parallel_buckets.iter().enumerate() {
-                let tx_clone = tx.clone();
-                s.spawn(move || {
-                    let res = run_bucket(
-                        bucket,
-                        parallel_count,
-                        config,
-                        temp_path,
-                        max_cmdline_len,
-                        cancel,
-                        abort_flag,
-                    );
-                    let _ = tx_clone.send((bucket_idx, res));
-                });
+        if let Some(python_cmd) = dynamic_python {
+            let (worker_results, worker_failed) = run_dynamic_pool(
+                &plan.work_units,
+                parallel_count,
+                &python_cmd,
+                config,
+                temp_dir.path(),
+                cancel,
+                &fail_fast_triggered,
+                &mut on_shard_finish,
+            )?;
+            failed_files.extend(worker_failed);
+            for sr in worker_results {
+                outcomes.push(sr.outcome);
+                total_counts.merge(&sr.counts);
+                for (k, v) in sr.file_durations {
+                    *updated_timings.entry(k).or_insert(0.0) += v;
+                }
+                for (k, v) in sr.test_durations {
+                    *updated_test_timings.entry(k).or_insert(0.0) += v;
+                }
+                startup_overheads.extend(sr.startup_overheads);
+                all_junit_xmls.extend(sr.junit_xmls);
+                all_coverage_files.extend(sr.coverage_files);
             }
-            drop(tx);
+        } else {
+            let mut first_err: Option<String> = None;
+            thread::scope(|s| {
+                let (tx, rx) = mpsc::channel::<(usize, Result<ShardResult, String>)>();
+                let temp_path = temp_dir.path();
+                let abort_flag = &fail_fast_triggered;
 
-            for (bucket_idx, res) in rx {
-                match res {
-                    Ok(sr) => {
-                        if sr.aborted || sr.outcome != RunOutcome::Passed {
+                for (bucket_idx, bucket) in plan.parallel_buckets.iter().enumerate() {
+                    let tx_clone = tx.clone();
+                    s.spawn(move || {
+                        let res = run_bucket(
+                            bucket,
+                            parallel_count,
+                            config,
+                            temp_path,
+                            max_cmdline_len,
+                            cancel,
+                            abort_flag,
+                        );
+                        let _ = tx_clone.send((bucket_idx, res));
+                    });
+                }
+                drop(tx);
+
+                for (bucket_idx, res) in rx {
+                    match res {
+                        Ok(sr) => {
+                            if sr.aborted || sr.outcome != RunOutcome::Passed {
+                                for target in &plan.parallel_buckets[bucket_idx].files {
+                                    failed_files.insert(target_file_key(target).to_string());
+                                }
+                            }
+                            if sr.aborted {
+                                continue;
+                            }
+                            if config.fail_fast && sr.outcome == RunOutcome::Failed {
+                                fail_fast_triggered.store(true, Ordering::SeqCst);
+                            }
+                            on_shard_finish(&sr);
+                            outcomes.push(sr.outcome);
+                            total_counts.merge(&sr.counts);
+                            for (k, v) in sr.file_durations {
+                                *updated_timings.entry(k).or_insert(0.0) += v;
+                            }
+                            for (k, v) in sr.test_durations {
+                                *updated_test_timings.entry(k).or_insert(0.0) += v;
+                            }
+                            startup_overheads.extend(sr.startup_overheads);
+                            all_junit_xmls.extend(sr.junit_xmls);
+                            all_coverage_files.extend(sr.coverage_files);
+                        }
+                        Err(err) => {
                             for target in &plan.parallel_buckets[bucket_idx].files {
                                 failed_files.insert(target_file_key(target).to_string());
                             }
-                        }
-                        if sr.aborted {
-                            continue;
-                        }
-                        if config.fail_fast && sr.outcome == RunOutcome::Failed {
-                            fail_fast_triggered.store(true, Ordering::SeqCst);
-                        }
-                        on_shard_finish(&sr);
-                        outcomes.push(sr.outcome);
-                        total_counts.merge(&sr.counts);
-                        for (k, v) in sr.file_durations {
-                            *updated_timings.entry(k).or_insert(0.0) += v;
-                        }
-                        for (k, v) in sr.test_durations {
-                            *updated_test_timings.entry(k).or_insert(0.0) += v;
-                        }
-                        startup_overheads.extend(sr.startup_overheads);
-                        all_junit_xmls.extend(sr.junit_xmls);
-                        all_coverage_files.extend(sr.coverage_files);
-                    }
-                    Err(err) => {
-                        for target in &plan.parallel_buckets[bucket_idx].files {
-                            failed_files.insert(target_file_key(target).to_string());
-                        }
-                        if first_err.is_none() {
-                            first_err = Some(err);
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
                         }
                     }
                 }
-            }
-        });
+            });
 
-        if let Some(err) = first_err {
-            return Err(err);
+            if let Some(err) = first_err {
+                return Err(err);
+            }
         }
     }
 
@@ -925,6 +964,7 @@ exit "$EXIT_CODE"
                     affinity_groups: vec![],
                 },
             ],
+            work_units: vec![],
             serial_files: vec!["tests/test_serial.py".to_string()],
             split_files: 0,
             split_test_count: 0,
@@ -937,6 +977,7 @@ exit "$EXIT_CODE"
             junit_output: None,
             coverage: None,
             fail_fast: false,
+            scheduler: SchedulerMode::Static,
         };
         let cancel = AtomicBool::new(false);
         let mut streamed_labels = Vec::new();
@@ -970,6 +1011,7 @@ exit "$EXIT_CODE"
             junit_output: None,
             coverage: None,
             fail_fast: false,
+            scheduler: SchedulerMode::Static,
         };
         let files = vec![
             "tests/test_pass.py".to_string(),
@@ -1016,6 +1058,7 @@ exit "$EXIT_CODE"
             junit_output: None,
             coverage: None,
             fail_fast: false,
+            scheduler: SchedulerMode::Static,
         };
         let files = vec!["tests/test_a.py".to_string()];
         let junit_path = tmp.path().join("junit-shard-0.xml");
@@ -1056,6 +1099,7 @@ exit "$EXIT_CODE"
                 estimated_secs: 1.0,
                 affinity_groups: vec![],
             }],
+            work_units: vec![],
             serial_files: vec!["tests/test_serial.py".to_string()],
             split_files: 0,
             split_test_count: 0,
@@ -1068,6 +1112,7 @@ exit "$EXIT_CODE"
             junit_output: None,
             coverage: None,
             fail_fast: false,
+            scheduler: SchedulerMode::Static,
         };
         let cancel = AtomicBool::new(true);
         let mut callbacks = 0;
@@ -1112,6 +1157,7 @@ exit "$EXIT_CODE"
                     affinity_groups: vec![],
                 },
             ],
+            work_units: vec![],
             serial_files: vec!["tests/test_serial.py".to_string()],
             split_files: 0,
             split_test_count: 0,
@@ -1124,6 +1170,7 @@ exit "$EXIT_CODE"
             junit_output: Some(merged_xml.clone()),
             coverage: None,
             fail_fast: true,
+            scheduler: SchedulerMode::Static,
         };
         let cancel = AtomicBool::new(false);
         let mut streamed_labels = Vec::new();

@@ -6,6 +6,8 @@ mod planner;
 mod pytest_config;
 mod reports;
 mod runner;
+mod scheduler;
+mod worker;
 
 use std::env;
 use std::io::{self, Write};
@@ -28,6 +30,7 @@ use reports::{extract_coverage_config, extract_junitxml_arg};
 use runner::{
     has_fail_fast_flag, is_cancelled, run_plan, PytestCmd, RunConfig, RunOutcome, ShardResult,
 };
+use scheduler::SchedulerMode;
 
 #[derive(Debug)]
 struct CliOptions {
@@ -42,6 +45,7 @@ struct CliOptions {
     use_cache: bool,
     junit_output: Option<PathBuf>,
     split_options: SplitOptions,
+    scheduler: SchedulerMode,
     dry_run: bool,
     verbose: bool,
     extra_pytest_args: Vec<String>,
@@ -146,6 +150,7 @@ fn run() -> Result<ExitCode, String> {
 
     if opts.dry_run || opts.verbose {
         println!("  workers: {}", worker_selection.describe());
+        println!("  scheduler: {}", opts.scheduler.as_str());
         for b in &plan.parallel_buckets {
             let unit_label = if b.files.iter().any(|f| f.contains("::")) {
                 "items"
@@ -194,6 +199,7 @@ fn run() -> Result<ExitCode, String> {
         junit_output,
         coverage,
         fail_fast,
+        scheduler: opts.scheduler,
     };
 
     let verbose = opts.verbose;
@@ -362,6 +368,7 @@ where
     let mut cli_no_cache = false;
     let mut cli_no_split = false;
     let mut cli_split_threshold: Option<f64> = None;
+    let mut cli_scheduler: Option<SchedulerMode> = None;
     let mut junit_output_override: Option<PathBuf> = None;
     let mut dry_run = false;
     let mut verbose = false;
@@ -434,6 +441,16 @@ where
                 let val = take_flag_value("--split-threshold", inline_val, &mut args)?;
                 cli_split_threshold = Some(parse_split_threshold(&val)?);
             }
+            "--scheduler" => {
+                let val = take_flag_value("--scheduler", inline_val, &mut args)?;
+                cli_scheduler = Some(parse_scheduler_mode(&val)?);
+            }
+            "--static" if inline_val.is_none() => {
+                cli_scheduler = Some(SchedulerMode::Static);
+            }
+            "--dynamic" if inline_val.is_none() => {
+                cli_scheduler = Some(SchedulerMode::Dynamic);
+            }
             "--junitxml" | "--junit-xml" => {
                 let val = take_flag_value(flag, inline_val, &mut args)?;
                 junit_output_override = Some(PathBuf::from(val));
@@ -505,6 +522,8 @@ where
             .unwrap_or(DEFAULT_SPLIT_THRESHOLD),
     };
 
+    let scheduler = cli_scheduler.or(project_cfg.scheduler).unwrap_or_default();
+
     Ok(Some(CliOptions {
         root,
         search_paths,
@@ -517,6 +536,7 @@ where
         use_cache,
         junit_output,
         split_options,
+        scheduler,
         dry_run,
         verbose,
         extra_pytest_args,
@@ -557,6 +577,12 @@ fn parse_split_threshold(val: &str) -> Result<f64, String> {
         return Err("--split-threshold must be >= 1.0".to_string());
     }
     Ok(threshold)
+}
+
+fn parse_scheduler_mode(val: &str) -> Result<SchedulerMode, String> {
+    SchedulerMode::parse(val).ok_or_else(|| {
+        format!("invalid --scheduler value: {val} (expected \"dynamic\" or \"static\")")
+    })
 }
 
 fn parse_pytest_cmd(raw: &str) -> Result<PytestCmd, String> {
@@ -650,6 +676,8 @@ OPTIONS:
       --no-cache             Disable reading/writing the timing cache
       --no-split             Disable splitting slow outlier files into individual test node IDs
       --split-threshold <F>  Outlier multiplier over target shard time to trigger splitting (default: 1.25)
+      --scheduler <MODE>     Parallel scheduling mode: dynamic (default) or static
+      --static               Force classic static pre-assigned shards (alias for --scheduler static)
       --junitxml <PATH>      Write a merged JUnit XML report across all shards
       --dry-run              Print planned shards and exit without running pytest
   -v, --verbose              Show full shard output even on passing shards
@@ -658,7 +686,7 @@ OPTIONS:
 
 NOTES:
   - Project defaults can be configured under [tool.fast-pytest] in pyproject.toml
-    (jobs, serial_patterns, cache_file, no_cache, junitxml, pytest, split_outliers, split_threshold).
+    (jobs, serial_patterns, cache_file, no_cache, junitxml, pytest, split_outliers, split_threshold, scheduler).
   - Tests decorated with @pytest.mark.serial or matching --serial-pattern run in a dedicated
     serial lane after parallel shards, preventing file-lock collisions (e.g. shared Excel files).
   - Passing --cov after `--` isolates COVERAGE_FILE per shard and combines coverage at the end.
@@ -940,5 +968,42 @@ pytest = "python -m pytest"
         let err = parse_args_from(["--version=1".to_string()], &tmp.0)
             .expect_err("expected error for --version=1");
         assert!(err.contains("unknown option"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn parse_args_from_should_parse_scheduler_flags_and_config_override() {
+        let tmp = TestDir::new("scheduler-flag");
+        let proj = tmp.0.join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(
+            proj.join("pyproject.toml"),
+            "[tool.fast-pytest]\nscheduler = \"static\"\n",
+        )
+        .unwrap();
+
+        let from_cfg = parse_args_from(["--root=proj".to_string()], &tmp.0)
+            .unwrap()
+            .expect("opts from config");
+        assert_eq!(from_cfg.scheduler, SchedulerMode::Static);
+
+        let cli_override = parse_args_from(
+            ["--root=proj".to_string(), "--scheduler=dynamic".to_string()],
+            &tmp.0,
+        )
+        .unwrap()
+        .expect("opts overridden to dynamic");
+        assert_eq!(cli_override.scheduler, SchedulerMode::Dynamic);
+
+        let static_alias = parse_args_from(["--static".to_string()], &tmp.0)
+            .unwrap()
+            .expect("opts with --static");
+        assert_eq!(static_alias.scheduler, SchedulerMode::Static);
+
+        let err = parse_args_from(["--scheduler=invalid".to_string()], &tmp.0)
+            .expect_err("expected error for invalid --scheduler");
+        assert!(
+            err.contains("invalid --scheduler"),
+            "unexpected error: {err}"
+        );
     }
 }

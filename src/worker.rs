@@ -1,0 +1,821 @@
+use std::collections::{BTreeMap, HashSet};
+use std::env;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::cache::{parse_junit_durations, target_file_key};
+use crate::planner::WorkUnit;
+use crate::reports::parse_pytest_summary_counts;
+use crate::runner::{has_junitxml_arg, PytestCmd, RunConfig, RunOutcome, ShardResult};
+use crate::scheduler::WorkQueue;
+
+/// Embedded Python worker loop that imports `pytest` once and executes queued test units
+/// over a line-delimited control protocol on duplicated stdio descriptors.
+const WORKER_SCRIPT: &str = r#"import json
+import os
+import sys
+import time
+
+
+def _main() -> None:
+    # Duplicate stdin/stdout for the coordinator protocol before redirecting fd 0/1 so
+    # test, plugin, or C-extension output can never corrupt control messages.
+    proto_in_fd = os.dup(0)
+    proto_out_fd = os.dup(1)
+    proto_in = os.fdopen(proto_in_fd, "r", encoding="utf-8", buffering=1)
+    proto_out = os.fdopen(proto_out_fd, "w", encoding="utf-8", buffering=1)
+
+    devnull_fd = os.open(os.devnull, os.O_RDWR)
+    os.dup2(devnull_fd, 0)
+    os.dup2(devnull_fd, 1)
+    devnull_in = open(devnull_fd, "r", encoding="utf-8", closefd=False)
+    devnull_out = open(devnull_fd, "w", encoding="utf-8", closefd=False)
+    sys.stdin = devnull_in
+    sys.stdout = devnull_out
+    sys.__stdin__ = devnull_in
+    sys.__stdout__ = devnull_out
+
+    initial_cwd = os.getcwd()
+    if initial_cwd not in sys.path:
+        sys.path.insert(0, initial_cwd)
+
+    import pytest
+
+    proto_out.write("READY\n")
+    proto_out.flush()
+
+    for raw_line in proto_in:
+        line = raw_line.strip()
+        if not line:
+            continue
+        req = json.loads(line)
+        cmd = req.get("cmd")
+        if cmd == "shutdown":
+            break
+        if cmd != "run":
+            continue
+
+        args = req["args"]
+        out_path = req["out_path"]
+        err_path = req["err_path"]
+        cov_file = req.get("cov_file")
+
+        if cov_file is not None:
+            os.environ["COVERAGE_FILE"] = cov_file
+
+        os.chdir(initial_cwd)
+
+        out_f = open(out_path, "w", encoding="utf-8", errors="replace")
+        err_f = open(err_path, "w", encoding="utf-8", errors="replace")
+        saved_stderr_fd = os.dup(2)
+        saved_stderr = sys.stderr
+        saved_dunder_stderr = sys.__stderr__
+
+        t0 = time.monotonic()
+        exit_code = 1
+        try:
+            os.dup2(out_f.fileno(), 1)
+            os.dup2(err_f.fileno(), 2)
+            sys.stdout = out_f
+            sys.__stdout__ = out_f
+            sys.stderr = err_f
+            sys.__stderr__ = err_f
+            try:
+                rc = pytest.main(args)
+                exit_code = int(rc)
+            except SystemExit as exc:
+                code = exc.code
+                exit_code = (
+                    int(code)
+                    if isinstance(code, int)
+                    else (0 if code is None else 1)
+                )
+            except BaseException as exc:
+                err_f.write(f"fast-pytest worker exception: {exc!r}\n")
+                exit_code = 1
+        finally:
+            try:
+                sys.stdout.flush()
+            except Exception:
+                pass
+            try:
+                sys.stderr.flush()
+            except Exception:
+                pass
+            os.dup2(devnull_fd, 1)
+            os.dup2(saved_stderr_fd, 2)
+            os.close(saved_stderr_fd)
+            sys.stdout = devnull_out
+            sys.__stdout__ = devnull_out
+            sys.stderr = saved_stderr
+            sys.__stderr__ = saved_dunder_stderr
+            out_f.close()
+            err_f.close()
+
+        elapsed = time.monotonic() - t0
+        proto_out.write(f"DONE {exit_code} {elapsed:.6f}\n")
+        proto_out.flush()
+
+
+if __name__ == "__main__":
+    _main()
+"#;
+
+/// Python interpreter command derived from a [`PytestCmd`] for launching persistent warm workers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PythonWorkerCmd {
+    pub program: PathBuf,
+    pub prefix_args: Vec<String>,
+    pub extra_pytest_args: Vec<String>,
+}
+
+/// Attempt to derive a Python interpreter invocation matching `pytest_cmd`.
+///
+/// Returns `None` for custom non-Python wrapper scripts so the runner can gracefully
+/// fall back to classic static sharding.
+pub fn resolve_python_worker_cmd(pytest_cmd: &PytestCmd) -> Option<PythonWorkerCmd> {
+    // 1. `<python> -m pytest [extra...]`
+    if pytest_cmd.args.len() >= 2 && pytest_cmd.args[0] == "-m" && pytest_cmd.args[1] == "pytest" {
+        return Some(PythonWorkerCmd {
+            program: pytest_cmd.program.clone(),
+            prefix_args: Vec::new(),
+            extra_pytest_args: pytest_cmd.args[2..].to_vec(),
+        });
+    }
+
+    let prog_name = pytest_cmd
+        .program
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    // 2. `uv run [--no-sync ...] pytest [extra...]`
+    if prog_name == "uv" || prog_name == "uv.exe" {
+        if let Some(pos) = pytest_cmd.args.iter().position(|a| a == "pytest") {
+            let mut prefix_args = pytest_cmd.args[..pos].to_vec();
+            prefix_args.push("python".to_string());
+            return Some(PythonWorkerCmd {
+                program: pytest_cmd.program.clone(),
+                prefix_args,
+                extra_pytest_args: pytest_cmd.args[pos + 1..].to_vec(),
+            });
+        }
+        return None;
+    }
+
+    // 3. Direct pytest executable (`<venv>/Scripts/pytest.exe` or `<venv>/bin/pytest`).
+    if is_pytest_binary_name(&prog_name) {
+        if let Some(dir) = pytest_cmd
+            .program
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            if let Some(py) = find_sibling_python(dir) {
+                return Some(PythonWorkerCmd {
+                    program: py,
+                    prefix_args: Vec::new(),
+                    extra_pytest_args: pytest_cmd.args.clone(),
+                });
+            }
+        } else if let Some(py) = find_python_for_path_pytest(&prog_name) {
+            return Some(PythonWorkerCmd {
+                program: py,
+                prefix_args: Vec::new(),
+                extra_pytest_args: pytest_cmd.args.clone(),
+            });
+        }
+    }
+
+    None
+}
+
+fn is_pytest_binary_name(name: &str) -> bool {
+    matches!(name, "pytest" | "pytest.exe" | "py.test" | "py.test.exe")
+}
+
+fn find_sibling_python(dir: &Path) -> Option<PathBuf> {
+    let candidates = if cfg!(windows) {
+        ["python.exe", "python"]
+    } else {
+        ["python", "python3"]
+    };
+    candidates
+        .into_iter()
+        .map(|name| dir.join(name))
+        .find(|p| p.is_file())
+}
+
+fn find_python_for_path_pytest(pytest_name: &str) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        let candidate = dir.join(pytest_name);
+        let alt_exe = if cfg!(windows) && !pytest_name.ends_with(".exe") {
+            Some(dir.join(format!("{pytest_name}.exe")))
+        } else {
+            None
+        };
+        let found = candidate.is_file() || alt_exe.as_ref().is_some_and(|p| p.is_file());
+        if found {
+            if let Some(py) = find_sibling_python(&dir) {
+                return Some(py);
+            }
+        }
+    }
+    None
+}
+
+/// Result returned by a single persistent worker thread upon completion.
+pub struct WorkerRunOutcome {
+    pub shard: Option<ShardResult>,
+    pub failed_files: HashSet<String>,
+}
+
+/// Run `work_units` across `worker_count` persistent warm Python workers pulling from a
+/// shared LPT + import-affinity work-stealing queue.
+#[allow(clippy::too_many_arguments)]
+pub fn run_dynamic_pool<F>(
+    work_units: &[WorkUnit],
+    worker_count: usize,
+    python_cmd: &PythonWorkerCmd,
+    config: &RunConfig,
+    temp_dir: &Path,
+    cancel: &AtomicBool,
+    fail_fast_triggered: &AtomicBool,
+    mut on_worker_finish: F,
+) -> Result<(Vec<ShardResult>, HashSet<String>), String>
+where
+    F: FnMut(&ShardResult),
+{
+    let script_path = temp_dir.join("fast_pytest_worker.py");
+    fs::write(&script_path, WORKER_SCRIPT).map_err(|e| {
+        format!(
+            "failed to write persistent worker script {}: {e}",
+            script_path.display()
+        )
+    })?;
+
+    let queue = Mutex::new(WorkQueue::new(work_units.to_vec(), worker_count));
+    let mut results = Vec::with_capacity(worker_count);
+    let mut failed_files = HashSet::new();
+    let mut first_err: Option<String> = None;
+
+    thread::scope(|s| {
+        let (tx, rx) = mpsc::channel::<Result<WorkerRunOutcome, String>>();
+        let queue_ref = &queue;
+        let script_ref = script_path.as_path();
+
+        for worker_id in 0..worker_count {
+            let tx_clone = tx.clone();
+            s.spawn(move || {
+                let res = run_persistent_worker(
+                    worker_id,
+                    worker_count,
+                    queue_ref,
+                    python_cmd,
+                    script_ref,
+                    config,
+                    temp_dir,
+                    cancel,
+                    fail_fast_triggered,
+                );
+                let _ = tx_clone.send(res);
+            });
+        }
+        drop(tx);
+
+        for res in rx {
+            match res {
+                Ok(outcome) => {
+                    failed_files.extend(outcome.failed_files);
+                    if let Some(sr) = outcome.shard {
+                        if sr.aborted {
+                            continue;
+                        }
+                        if config.fail_fast && sr.outcome == RunOutcome::Failed {
+                            fail_fast_triggered.store(true, Ordering::SeqCst);
+                        }
+                        on_worker_finish(&sr);
+                        results.push(sr);
+                    }
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+    });
+
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+
+    Ok((results, failed_files))
+}
+
+enum ProtocolRead {
+    Line(String),
+    Aborted,
+    Eof,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_persistent_worker(
+    worker_id: usize,
+    worker_count: usize,
+    queue: &Mutex<WorkQueue>,
+    python_cmd: &PythonWorkerCmd,
+    script_path: &Path,
+    config: &RunConfig,
+    temp_dir: &Path,
+    cancel: &AtomicBool,
+    abort: &AtomicBool,
+) -> Result<WorkerRunOutcome, String> {
+    let worker_label = format!("worker-{worker_id}");
+    let want_junit = config.record_timings || config.junit_output.is_some();
+    let collect_junit = want_junit && !has_junitxml_arg(&config.extra_args);
+
+    let spawn_start = Instant::now();
+    let mut cmd = Command::new(&python_cmd.program);
+    cmd.args(&python_cmd.prefix_args);
+    cmd.arg("-u");
+    cmd.arg(script_path);
+    cmd.current_dir(&config.root);
+    cmd.env("PYTEST_SHARD_ID", worker_id.to_string());
+    cmd.env("PYTEST_SHARD_COUNT", worker_count.to_string());
+    cmd.env("PYTHONUTF8", "1");
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| {
+        format!(
+            "failed to spawn `{}` for {worker_label}: {e}",
+            python_cmd.program.display()
+        )
+    })?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| format!("failed to open stdin pipe for {worker_label}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("failed to open stdout pipe for {worker_label}"))?;
+    let mut stderr = child.stderr.take();
+
+    let (line_tx, line_rx) = mpsc::channel::<std::io::Result<String>>();
+    let _stdout_reader = thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if line_tx.send(Ok(line)).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = line_tx.send(Err(e));
+                    break;
+                }
+            }
+        }
+    });
+
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    // Wait for READY signal from the warm worker.
+    match recv_protocol_line(&line_rx, &mut child, &worker_label, cancel, abort)? {
+        ProtocolRead::Line(line) if line.trim() == "READY" => {}
+        ProtocolRead::Aborted => {
+            return Ok(WorkerRunOutcome {
+                shard: None,
+                failed_files: HashSet::new(),
+            });
+        }
+        ProtocolRead::Line(other) => {
+            kill_and_wait(&mut child);
+            let err_bytes = stderr_handle.join().unwrap_or_default();
+            let err_text = String::from_utf8_lossy(&err_bytes);
+            return Err(format!(
+                "unexpected handshake from {worker_label}: {:?}{}",
+                other.trim(),
+                format_stderr_suffix(&err_text)
+            ));
+        }
+        ProtocolRead::Eof => {
+            let _ = child.wait();
+            let err_bytes = stderr_handle.join().unwrap_or_default();
+            let err_text = String::from_utf8_lossy(&err_bytes);
+            return Err(format!(
+                "{worker_label} exited before becoming ready{}",
+                format_stderr_suffix(&err_text)
+            ));
+        }
+    }
+
+    let startup_secs = spawn_start.elapsed().as_secs_f64();
+    let mut unit_outcomes = Vec::new();
+    let mut combined_stdout = String::new();
+    let mut combined_stderr = String::new();
+    let mut file_durations = BTreeMap::new();
+    let mut test_durations = BTreeMap::new();
+    let mut junit_xmls = Vec::new();
+    let mut coverage_files = Vec::new();
+    let mut failed_files = HashSet::new();
+    let mut completed_units = 0usize;
+    let mut aborted = false;
+
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            kill_and_wait(&mut child);
+            return Err("interrupted by signal".to_string());
+        }
+        if abort.load(Ordering::SeqCst) {
+            kill_and_wait(&mut child);
+            aborted = true;
+            break;
+        }
+
+        let next_unit = {
+            let mut guard = queue
+                .lock()
+                .map_err(|_| format!("{worker_label}: work queue lock poisoned"))?;
+            guard.pop_next(worker_id)
+        };
+        let Some(unit) = next_unit else {
+            let _ = writeln!(stdin, r#"{{"cmd":"shutdown"}}"#);
+            let _ = stdin.flush();
+            drop(stdin);
+            let _ = child.wait();
+            break;
+        };
+
+        let unit_seq = completed_units;
+        let out_path = temp_dir.join(format!("out-w{worker_id}-u{unit_seq}.txt"));
+        let err_path = temp_dir.join(format!("err-w{worker_id}-u{unit_seq}.txt"));
+        let unit_junit_path = temp_dir.join(format!("junit-w{worker_id}-u{unit_seq}.xml"));
+        let cov_file = config.coverage.as_ref().map(|_| {
+            let path = temp_dir.join(format!("coverage-w{worker_id}-u{unit_seq}"));
+            coverage_files.push(path.clone());
+            path
+        });
+
+        let mut pytest_args =
+            Vec::with_capacity(python_cmd.extra_pytest_args.len() + config.extra_args.len() + 2);
+        pytest_args.extend(python_cmd.extra_pytest_args.iter().cloned());
+        if collect_junit {
+            pytest_args.push(format!("--junitxml={}", unit_junit_path.display()));
+        }
+        pytest_args.extend(config.extra_args.iter().cloned());
+        pytest_args.push(unit.target.clone());
+
+        let req_line = encode_run_request(&pytest_args, &out_path, &err_path, cov_file.as_deref());
+        if let Err(e) = writeln!(stdin, "{req_line}").and_then(|()| stdin.flush()) {
+            kill_and_wait(&mut child);
+            failed_files.insert(target_file_key(&unit.target).to_string());
+            let err_bytes = stderr_handle.join().unwrap_or_default();
+            let err_text = String::from_utf8_lossy(&err_bytes);
+            return Err(format!(
+                "failed sending work to {worker_label}: {e}{}",
+                format_stderr_suffix(&err_text)
+            ));
+        }
+
+        let done_line = match recv_protocol_line(&line_rx, &mut child, &worker_label, cancel, abort)
+        {
+            Ok(ProtocolRead::Line(line)) => line,
+            Ok(ProtocolRead::Aborted) => {
+                failed_files.insert(target_file_key(&unit.target).to_string());
+                aborted = true;
+                break;
+            }
+            Ok(ProtocolRead::Eof) => {
+                let _ = child.wait();
+                failed_files.insert(target_file_key(&unit.target).to_string());
+                let err_bytes = stderr_handle.join().unwrap_or_default();
+                let err_text = String::from_utf8_lossy(&err_bytes);
+                return Err(format!(
+                    "{worker_label} crashed while running `{}`{}",
+                    unit.target,
+                    format_stderr_suffix(&err_text)
+                ));
+            }
+            Err(e) => {
+                failed_files.insert(target_file_key(&unit.target).to_string());
+                return Err(e);
+            }
+        };
+
+        let Some(exit_code) = parse_done_line(&done_line) else {
+            kill_and_wait(&mut child);
+            failed_files.insert(target_file_key(&unit.target).to_string());
+            return Err(format!(
+                "malformed protocol response from {worker_label}: {:?}",
+                done_line.trim()
+            ));
+        };
+
+        completed_units += 1;
+        let unit_outcome = RunOutcome::from_pytest_exit(exit_code);
+        unit_outcomes.push(unit_outcome);
+
+        if let Ok(out_str) = fs::read_to_string(&out_path) {
+            append_output(&mut combined_stdout, &out_str);
+            let _ = fs::remove_file(&out_path);
+        }
+        if let Ok(err_str) = fs::read_to_string(&err_path) {
+            append_output(&mut combined_stderr, &err_str);
+            let _ = fs::remove_file(&err_path);
+        }
+
+        if unit_outcome != RunOutcome::Passed {
+            failed_files.insert(target_file_key(&unit.target).to_string());
+        }
+
+        if collect_junit {
+            if let Ok(xml) = fs::read_to_string(&unit_junit_path) {
+                if config.record_timings && unit_outcome == RunOutcome::Passed {
+                    let parsed = parse_junit_durations(&xml, std::slice::from_ref(&unit.target));
+                    for (k, v) in parsed.file_durations {
+                        *file_durations.entry(k).or_insert(0.0) += v;
+                    }
+                    for (k, v) in parsed.test_durations {
+                        *test_durations.entry(k).or_insert(0.0) += v;
+                    }
+                }
+                if config.junit_output.is_some() {
+                    junit_xmls.push(xml);
+                }
+                let _ = fs::remove_file(&unit_junit_path);
+            }
+        }
+
+        if config.fail_fast && unit_outcome == RunOutcome::Failed {
+            abort.store(true, Ordering::SeqCst);
+            let _ = writeln!(stdin, r#"{{"cmd":"shutdown"}}"#);
+            let _ = stdin.flush();
+            drop(stdin);
+            let _ = child.wait();
+            break;
+        }
+    }
+
+    if completed_units == 0 {
+        return Ok(WorkerRunOutcome {
+            shard: None,
+            failed_files,
+        });
+    }
+
+    let elapsed = spawn_start.elapsed();
+    let outcome = RunOutcome::aggregate(&unit_outcomes);
+    let startup_overheads = if outcome == RunOutcome::Passed && !aborted {
+        vec![startup_secs]
+    } else {
+        Vec::new()
+    };
+    let counts = parse_pytest_summary_counts(&combined_stdout);
+    let unit_word = if completed_units == 1 {
+        "unit"
+    } else {
+        "units"
+    };
+
+    Ok(WorkerRunOutcome {
+        shard: Some(ShardResult {
+            label: format!("worker-{worker_id} ({completed_units} {unit_word})"),
+            outcome,
+            elapsed,
+            stdout: combined_stdout,
+            stderr: combined_stderr,
+            counts,
+            aborted,
+            file_durations,
+            test_durations,
+            startup_overheads,
+            junit_xmls,
+            coverage_files,
+        }),
+        failed_files,
+    })
+}
+
+fn recv_protocol_line(
+    rx: &mpsc::Receiver<std::io::Result<String>>,
+    child: &mut Child,
+    label: &str,
+    cancel: &AtomicBool,
+    abort: &AtomicBool,
+) -> Result<ProtocolRead, String> {
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            kill_and_wait(child);
+            return Err("interrupted by signal".to_string());
+        }
+        if abort.load(Ordering::SeqCst) {
+            kill_and_wait(child);
+            return Ok(ProtocolRead::Aborted);
+        }
+        match rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(Ok(line)) => return Ok(ProtocolRead::Line(line)),
+            Ok(Err(e)) => {
+                kill_and_wait(child);
+                return Err(format!("I/O error reading from {label}: {e}"));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(ProtocolRead::Eof),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+fn kill_and_wait(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn append_output(dest: &mut String, chunk: &str) {
+    if chunk.is_empty() {
+        return;
+    }
+    if !dest.is_empty() && !dest.ends_with('\n') {
+        dest.push('\n');
+    }
+    dest.push_str(chunk);
+}
+
+fn format_stderr_suffix(stderr: &str) -> String {
+    let trimmed = stderr.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("\n{trimmed}")
+    }
+}
+
+fn parse_done_line(line: &str) -> Option<i32> {
+    let mut parts = line.split_whitespace();
+    if parts.next()? != "DONE" {
+        return None;
+    }
+    parts.next()?.parse::<i32>().ok()
+}
+
+fn encode_run_request(
+    args: &[String],
+    out_path: &Path,
+    err_path: &Path,
+    cov_file: Option<&Path>,
+) -> String {
+    let mut json = String::from(r#"{"cmd":"run","args":["#);
+    for (i, arg) in args.iter().enumerate() {
+        if i > 0 {
+            json.push(',');
+        }
+        push_json_string(&mut json, arg);
+    }
+    json.push_str(r#"],"out_path":"#);
+    push_json_string(&mut json, &out_path.to_string_lossy());
+    json.push_str(r#","err_path":"#);
+    push_json_string(&mut json, &err_path.to_string_lossy());
+    if let Some(cov) = cov_file {
+        json.push_str(r#","cov_file":"#);
+        push_json_string(&mut json, &cov.to_string_lossy());
+    }
+    json.push('}');
+    json
+}
+
+fn push_json_string(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str(r#"\""#),
+            '\\' => out.push_str(r#"\\"#),
+            '\n' => out.push_str(r#"\n"#),
+            '\r' => out.push_str(r#"\r"#),
+            '\t' => out.push_str(r#"\t"#),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(tag: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!(
+                "fast-pytest-worker-{tag}-{}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).expect("create test temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn resolve_python_worker_cmd_should_handle_python_module_and_uv_invocations() {
+        let py_mod = PytestCmd::new(
+            "/usr/bin/python3",
+            vec!["-m".into(), "pytest".into(), "-q".into()],
+        );
+        let resolved = resolve_python_worker_cmd(&py_mod).expect("python -m pytest");
+        assert_eq!(resolved.program, PathBuf::from("/usr/bin/python3"));
+        assert!(resolved.prefix_args.is_empty());
+        assert_eq!(resolved.extra_pytest_args, vec!["-q"]);
+
+        let uv_cmd = PytestCmd::new(
+            "uv",
+            vec!["run".into(), "--no-sync".into(), "pytest".into()],
+        );
+        let resolved_uv = resolve_python_worker_cmd(&uv_cmd).expect("uv run pytest");
+        assert_eq!(resolved_uv.program, PathBuf::from("uv"));
+        assert_eq!(resolved_uv.prefix_args, vec!["run", "--no-sync", "python"]);
+        assert!(resolved_uv.extra_pytest_args.is_empty());
+    }
+
+    #[test]
+    fn resolve_python_worker_cmd_should_find_sibling_venv_python_and_reject_custom_wrappers() {
+        let tmp = TestDir::new("venv-sibling");
+        let bin_dir = tmp.0.join("Scripts");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let pytest_bin = bin_dir.join(if cfg!(windows) {
+            "pytest.exe"
+        } else {
+            "pytest"
+        });
+        let python_bin = bin_dir.join(if cfg!(windows) {
+            "python.exe"
+        } else {
+            "python"
+        });
+        fs::write(&pytest_bin, "").unwrap();
+        fs::write(&python_bin, "").unwrap();
+
+        let venv_cmd = PytestCmd::new(&pytest_bin, Vec::new());
+        let resolved = resolve_python_worker_cmd(&venv_cmd).expect("venv sibling python");
+        assert_eq!(resolved.program, python_bin);
+
+        let custom = PytestCmd::new("sh", vec!["custom-wrapper.sh".into()]);
+        assert!(resolve_python_worker_cmd(&custom).is_none());
+    }
+
+    #[test]
+    fn encode_run_request_should_escape_windows_paths_and_quotes() {
+        let req = encode_run_request(
+            &["-k".into(), r#"foo"bar"#.into()],
+            Path::new(r"C:\tmp\out.txt"),
+            Path::new(r"C:\tmp\err.txt"),
+            Some(Path::new(r"C:\tmp\.cov")),
+        );
+        assert!(req.contains(r#""cmd":"run""#));
+        assert!(req.contains(r#"foo\"bar"#));
+        assert!(req.contains(r#"C:\\tmp\\out.txt"#));
+        assert!(req.contains(r#""cov_file":"C:\\tmp\\.cov""#));
+    }
+
+    #[test]
+    fn parse_done_line_should_extract_exit_code() {
+        assert_eq!(parse_done_line("DONE 0 0.123456\n"), Some(0));
+        assert_eq!(parse_done_line("DONE 5 0.010000"), Some(5));
+        assert_eq!(parse_done_line("DONE 1 1.5"), Some(1));
+        assert_eq!(parse_done_line("READY\n"), None);
+        assert_eq!(parse_done_line("DONE abc 0.1"), None);
+    }
+}

@@ -176,7 +176,7 @@ def main() -> None:
         setup_sample_repo(repo)
 
         # 1. Parallel run + serial lane + aggregated summary + timing cache + merged JUnit XML
-        print("[1/8] Parallel run, serial lane, summary counts, cache, merged JUnit XML...")
+        print("[1/9] Parallel run, serial lane, summary counts, cache, merged JUnit XML...")
         res = run_cmd(
             [
                 str(binary),
@@ -226,7 +226,7 @@ def main() -> None:
         assert len(root.findall("testsuite")) >= 2
 
         # 2. Forwarded --junitxml after `--` should also merge cleanly
-        print("[2/8] Forwarded --junitxml after `--`...")
+        print("[2/9] Forwarded --junitxml after `--`...")
         res_fwd = run_cmd(
             [
                 str(binary),
@@ -244,7 +244,7 @@ def main() -> None:
         assert int(fwd_tree.getroot().attrib["tests"]) == 8
 
         # 3. [tool.fast-pytest] project config in pyproject.toml
-        print("[3/8] [tool.fast-pytest] config in pyproject.toml...")
+        print("[3/9] [tool.fast-pytest] config in pyproject.toml...")
         write_file(
             repo / "tests" / "test_pattern_serial.py",
             """import os
@@ -283,7 +283,7 @@ cache_file = ".cache/custom-timings.json"
         run_cmd(["git", "checkout", "--", "pyproject.toml"], repo)
 
         # 4. --changed mode (Python import graph + non-Python data file)
-        print("[4/8] --changed mode (Python import + data file)...")
+        print("[4/9] --changed mode (Python import + data file)...")
         write_file(
             repo / "pkg" / "math_ops.py",
             """def add(a: int, b: int) -> int:
@@ -312,7 +312,7 @@ def unused_branch(x: int) -> int:
         run_cmd(["git", "checkout", "--", "data/sample.json"], repo)
 
         # 5. Exit code 5 when no tests collected
-        print("[5/8] Exit code 5 when -k selects nothing...")
+        print("[5/9] Exit code 5 when -k selects nothing...")
         res_empty = run_cmd(
             [
                 str(binary),
@@ -333,7 +333,7 @@ def unused_branch(x: int) -> int:
         assert "NO TESTS COLLECTED" in res_empty.stdout, res_empty.stdout
 
         # 6. Cross-shard fail-fast (-x) cancels slow sibling shard and skips serial lane
-        print("[6/8] Cross-shard fail-fast (-x)...")
+        print("[6/9] Cross-shard fail-fast (-x)...")
         ff_repo = tmp_dir / "failfast-repo"
         ff_repo.mkdir()
         write_file(
@@ -380,7 +380,7 @@ def test_serial_skipped():
             and importlib.util.find_spec("coverage") is not None
         )
         if has_pytest_cov:
-            print("[7/8] Coverage isolation & combining (--cov)...")
+            print("[7/9] Coverage isolation & combining (--cov)...")
             res_cov = run_cmd(
                 [
                     str(binary),
@@ -420,11 +420,11 @@ def test_serial_skipped():
                 f"expected exit code 1 for --cov-fail-under=100, got {res_cov_fail.returncode}"
             )
         else:
-            print("[7/8] Skipping --cov E2E test (pytest-cov not installed in this Python)")
+            print("[7/9] Skipping --cov E2E test (pytest-cov not installed in this Python)")
 
         # 8. Slow outlier file splitting (per-test cache, parametrized tests,
         #    class methods, module-fixture & serial safety fallbacks, newly added test fallback)
-        print("[8/8] Slow outlier file splitting & safety guardrails...")
+        print("[8/9] Slow outlier file splitting & safety guardrails...")
         split_repo = tmp_dir / "split-repo"
         split_repo.mkdir()
         write_file(
@@ -587,6 +587,150 @@ def test_serial_2():
         assert "tests/test_outlier.py::test_brand_new" in refreshed_cache, (
             refreshed_cache
         )
+
+        # 9. Dynamic work-stealing with persistent warm workers, stale-cache speedup,
+        #    dynamic fail-fast, and --static fallback
+        print("[9/9] Dynamic work-stealing, warm worker reuse, fail-fast, and --static fallback...")
+        dyn_repo = tmp_dir / "dynamic-repo"
+        dyn_repo.mkdir()
+        write_file(
+            dyn_repo / "pyproject.toml",
+            """[tool.pytest.ini_options]
+testpaths = ["tests"]
+""",
+        )
+        write_file(dyn_repo / "shared_mod" / "__init__.py", "")
+        write_file(
+            dyn_repo / "shared_mod" / "counter.py",
+            """IMPORT_COUNT = 1
+""",
+        )
+        # File 0 is unexpectedly slow (0.9s), while files 1..5 take 0.15s each.
+        # With a stale cache claiming all files take 0.10s, static sharding puts 3 files
+        # on the straggler worker (0.9 + 0.15 + 0.15 = 1.2s + startup), whereas dynamic
+        # work-stealing lets the fast worker steal all 5 fast files while worker A runs file 0.
+        write_file(
+            dyn_repo / "tests" / "test_dyn_0.py",
+            """import os
+import time
+import shared_mod.counter as counter
+
+
+def test_straggler():
+    assert counter.IMPORT_COUNT == 1
+    time.sleep(0.9)
+    assert os.getpid() > 0
+""",
+        )
+        for i in range(1, 6):
+            write_file(
+                dyn_repo / "tests" / f"test_dyn_{i}.py",
+                f"""import os
+import time
+import shared_mod.counter as counter
+
+
+def test_fast_{i}():
+    assert counter.IMPORT_COUNT == 1
+    time.sleep(0.15)
+    assert os.getpid() > 0
+""",
+            )
+
+        # Seed a stale cache where all files appear equally fast.
+        stale_cache = {f"tests/test_dyn_{i}.py": 0.10 for i in range(6)}
+        write_file(
+            dyn_repo / ".fast-pytest-cache.json",
+            json.dumps(stale_cache),
+        )
+
+        t_dyn_start = time.monotonic()
+        res_dyn = run_cmd(
+            [
+                str(binary),
+                "-j",
+                "2",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+                "--junitxml",
+                "reports/dyn-junit.xml",
+            ],
+            dyn_repo,
+        )
+        dyn_elapsed = time.monotonic() - t_dyn_start
+        assert "PASSED (6 passed)" in res_dyn.stdout, res_dyn.stdout
+        assert "[PASS] worker-" in res_dyn.stdout, res_dyn.stdout
+        dyn_tree = ET.parse(dyn_repo / "reports" / "dyn-junit.xml")
+        assert int(dyn_tree.getroot().attrib["tests"]) == 6
+
+        # Classic --static fallback should use static shards (`[PASS] shard-`).
+        res_static_dry = run_cmd(
+            [str(binary), "-j", "2", "--static", "--dry-run"], dyn_repo
+        )
+        assert "scheduler: static" in res_static_dry.stdout, res_static_dry.stdout
+        t_static_start = time.monotonic()
+        res_static = run_cmd(
+            [
+                str(binary),
+                "-j",
+                "2",
+                "--static",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+            ],
+            dyn_repo,
+        )
+        static_elapsed = time.monotonic() - t_static_start
+        assert "PASSED (6 passed)" in res_static.stdout, res_static.stdout
+        assert "[PASS] shard-" in res_static.stdout, res_static.stdout
+        print(
+            f"      stale-cache timing: dynamic={dyn_elapsed:.2f}s vs static={static_elapsed:.2f}s"
+        )
+
+        # Dynamic fail-fast (-x) with 4 parallel files cancels slow sibling and queued work.
+        dyn_ff_repo = tmp_dir / "dynamic-failfast-repo"
+        dyn_ff_repo.mkdir()
+        write_file(
+            dyn_ff_repo / "tests" / "test_a_fail.py",
+            """def test_boom():
+    assert False, "dynamic fail-fast"
+""",
+        )
+        write_file(
+            dyn_ff_repo / "tests" / "test_b_slow.py",
+            """import time
+
+
+def test_slow_sibling():
+    time.sleep(10)
+    assert True
+""",
+        )
+        for idx in ("c", "d"):
+            write_file(
+                dyn_ff_repo / "tests" / f"test_{idx}_queued.py",
+                """import time
+
+
+def test_queued():
+    time.sleep(5)
+    assert True
+""",
+            )
+        t_ff0 = time.monotonic()
+        res_dyn_ff = run_cmd(
+            [str(binary), "-j", "2", "--pytest", pytest_override, "--", "-x"],
+            dyn_ff_repo,
+            check=False,
+        )
+        dyn_ff_elapsed = time.monotonic() - t_ff0
+        assert res_dyn_ff.returncode == 1, res_dyn_ff.stdout
+        assert dyn_ff_elapsed < 6.0, (
+            f"dynamic fail-fast took too long ({dyn_ff_elapsed:.2f}s)"
+        )
+        assert "FAILED (1 failed)" in res_dyn_ff.stdout, res_dyn_ff.stdout
 
         print("All E2E tests passed!")
     finally:

@@ -1,6 +1,8 @@
 use std::fs;
 use std::path::Path;
 
+use crate::scheduler::SchedulerMode;
+
 /// Pytest configuration values read from `pytest.ini`, `pyproject.toml`, `tox.ini`, or `setup.cfg`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PytestConfig {
@@ -19,6 +21,7 @@ pub struct FastPytestConfig {
     pub pytest: Option<String>,
     pub split_outliers: Option<bool>,
     pub split_threshold: Option<f64>,
+    pub scheduler: Option<SchedulerMode>,
 }
 
 /// Load `[tool.fast-pytest]` settings from `<root>/pyproject.toml`, if present.
@@ -153,6 +156,17 @@ pub fn parse_fast_pytest_config(content: &str) -> Result<FastPytestConfig, Strin
                     ));
                 }
                 cfg.split_threshold = Some(parsed);
+            }
+            "scheduler" => {
+                let s = parse_toml_string_value(val).ok_or_else(|| {
+                    format!("invalid [tool.fast-pytest] scheduler value in pyproject.toml: {val}")
+                })?;
+                let mode = SchedulerMode::parse(&s).ok_or_else(|| {
+                    format!(
+                        "invalid [tool.fast-pytest] scheduler value in pyproject.toml: {s} (expected \"dynamic\" or \"static\")"
+                    )
+                })?;
+                cfg.scheduler = Some(mode);
             }
             _ => {}
         }
@@ -544,5 +558,12 @@ junit-xml = "out.xml"
 
         let bad_bool = "[tool.fast-pytest]\nno_cache = maybe\n";
         assert!(parse_fast_pytest_config(bad_bool).is_err());
+
+        let dyn_cfg = parse_fast_pytest_config("[tool.fast-pytest]\nscheduler = \"static\"\n")
+            .expect("parse scheduler = static");
+        assert_eq!(dyn_cfg.scheduler, Some(SchedulerMode::Static));
+
+        let bad_sched = "[tool.fast-pytest]\nscheduler = \"round-robin\"\n";
+        assert!(parse_fast_pytest_config(bad_sched).is_err());
     }
 }

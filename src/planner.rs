@@ -235,6 +235,16 @@ fn predicted_wall_time(
     parallel_work + startup_cost
 }
 
+/// A single schedulable test unit (file path or split pytest node ID) with its
+/// estimated duration and static import/conftest affinity metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkUnit {
+    pub target: String,
+    pub estimated_secs: f64,
+    pub affinity_imports: Vec<String>,
+    pub conftest_dir: String,
+}
+
 /// A single parallel shard of test files to execute in one Python process.
 #[derive(Debug, Clone)]
 pub struct Bucket {
@@ -248,6 +258,7 @@ pub struct Bucket {
 #[derive(Debug, Clone)]
 pub struct ExecutionPlan {
     pub parallel_buckets: Vec<Bucket>,
+    pub work_units: Vec<WorkUnit>,
     pub serial_files: Vec<String>,
     /// Number of outlier test files split into individual pytest node IDs.
     pub split_files: usize,
@@ -293,6 +304,7 @@ pub fn build_plan_with_options(
     if parallel_tests.is_empty() {
         return ExecutionPlan {
             parallel_buckets: Vec::new(),
+            work_units: Vec::new(),
             serial_files,
             split_files: 0,
             split_test_count: 0,
@@ -304,13 +316,7 @@ pub fn build_plan_with_options(
     let split_target_secs = (total_est / requested_workers as f64).max(0.1);
     let split_cutoff = split_target_secs * split_opts.threshold.max(1.0);
 
-    struct WorkUnit<'a> {
-        target: String,
-        estimated_secs: f64,
-        source_file: &'a TestFile,
-    }
-
-    let mut work_units: Vec<WorkUnit<'_>> = Vec::with_capacity(parallel_tests.len());
+    let mut work_units: Vec<WorkUnit> = Vec::with_capacity(parallel_tests.len());
     let mut split_files = 0usize;
     let mut split_test_count = 0usize;
 
@@ -327,7 +333,8 @@ pub fn build_plan_with_options(
                     work_units.push(WorkUnit {
                         target: node_id.to_string(),
                         estimated_secs: node_secs.max(0.01),
-                        source_file: test,
+                        affinity_imports: test.affinity_imports.iter().cloned().collect(),
+                        conftest_dir: test.conftest_dir.clone(),
                     });
                 }
                 continue;
@@ -336,7 +343,8 @@ pub fn build_plan_with_options(
         work_units.push(WorkUnit {
             target: test.key.clone(),
             estimated_secs: est,
-            source_file: test,
+            affinity_imports: test.affinity_imports.iter().cloned().collect(),
+            conftest_dir: test.conftest_dir.clone(),
         });
     }
 
@@ -351,12 +359,7 @@ pub fn build_plan_with_options(
         b.estimated_secs
             .partial_cmp(&a.estimated_secs)
             .unwrap_or(Ordering::Equal)
-            .then_with(|| {
-                b.source_file
-                    .affinity_imports
-                    .len()
-                    .cmp(&a.source_file.affinity_imports.len())
-            })
+            .then_with(|| b.affinity_imports.len().cmp(&a.affinity_imports.len()))
             .then_with(|| a.target.cmp(&b.target))
     });
 
@@ -378,7 +381,7 @@ pub fn build_plan_with_options(
         })
         .collect();
 
-    for unit in work_units {
+    for unit in &work_units {
         let best_idx = states
             .iter()
             .enumerate()
@@ -387,8 +390,7 @@ pub fn build_plan_with_options(
                     a.estimated_secs,
                     &a.imports,
                     &a.conftest_dirs,
-                    unit.source_file,
-                    unit.estimated_secs,
+                    unit,
                     target_bucket_secs,
                     balance_budget,
                 );
@@ -396,8 +398,7 @@ pub fn build_plan_with_options(
                     b.estimated_secs,
                     &b.imports,
                     &b.conftest_dirs,
-                    unit.source_file,
-                    unit.estimated_secs,
+                    unit,
                     target_bucket_secs,
                     balance_budget,
                 );
@@ -415,16 +416,14 @@ pub fn build_plan_with_options(
             .unwrap_or(0);
 
         let state = &mut states[best_idx];
-        state.files.push(unit.target);
+        state.files.push(unit.target.clone());
         state.estimated_secs += unit.estimated_secs;
-        for imp in &unit.source_file.affinity_imports {
+        for imp in &unit.affinity_imports {
             state.imports.insert(imp.as_str());
             *state.import_counts.entry(imp.as_str()).or_insert(0) += 1;
         }
-        if !unit.source_file.conftest_dir.is_empty() {
-            state
-                .conftest_dirs
-                .insert(unit.source_file.conftest_dir.as_str());
+        if !unit.conftest_dir.is_empty() {
+            state.conftest_dirs.insert(unit.conftest_dir.as_str());
         }
     }
 
@@ -442,6 +441,7 @@ pub fn build_plan_with_options(
 
     ExecutionPlan {
         parallel_buckets,
+        work_units,
         serial_files,
         split_files,
         split_test_count,
@@ -478,26 +478,25 @@ fn bucket_score(
     current_load: f64,
     bucket_imports: &HashSet<&str>,
     bucket_conftests: &HashSet<&str>,
-    test: &TestFile,
-    est: f64,
+    unit: &WorkUnit,
     target_bucket_secs: f64,
     balance_budget: f64,
 ) -> f64 {
     let mut overlap = 0.0_f64;
-    if !test.affinity_imports.is_empty() {
-        let shared = test
+    if !unit.affinity_imports.is_empty() {
+        let shared = unit
             .affinity_imports
             .iter()
             .filter(|imp| bucket_imports.contains(imp.as_str()))
             .count();
-        overlap += shared as f64 / test.affinity_imports.len() as f64;
+        overlap += shared as f64 / unit.affinity_imports.len() as f64;
     }
-    if !test.conftest_dir.is_empty() && bucket_conftests.contains(test.conftest_dir.as_str()) {
+    if !unit.conftest_dir.is_empty() && bucket_conftests.contains(unit.conftest_dir.as_str()) {
         overlap += 0.25;
     }
 
     let credit = if overlap > 0.0 {
-        if current_load + est <= balance_budget {
+        if current_load + unit.estimated_secs <= balance_budget {
             overlap * target_bucket_secs
         } else {
             overlap * (target_bucket_secs * 0.10)
