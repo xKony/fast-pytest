@@ -113,7 +113,7 @@ impl TempDir {
                 .unwrap_or(0);
             let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
             let dir = base.join(format!("fast-pytest-{pid}-{nanos}-{seq}"));
-            match fs::create_dir(&dir) {
+            match create_private_dir(&dir) {
                 Ok(()) => return Ok(Self(dir)),
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
                 Err(e) => {
@@ -134,6 +134,19 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+#[cfg(unix)]
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    // Restrict run artifacts (worker script, captured output, reports) to the owner on Unix.
+    fs::DirBuilder::new().mode(0o700).create(dir)
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir(dir)
 }
 
 /// Captured exit status, stdout bytes, and stderr bytes from a child process.
@@ -233,6 +246,19 @@ mod tests {
         drop(d2);
         assert!(!p1.exists());
         assert!(!p2.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temp_dir_create_should_restrict_permissions_to_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::create().expect("create temp dir");
+        let mode = fs::metadata(dir.path())
+            .expect("read temp dir metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[test]
