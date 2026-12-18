@@ -228,7 +228,8 @@ pub fn discover_test_files_with_config(
         let conftest_dir = find_nearest_conftest(rel_path, &conftest_dirs);
         let is_serial = has_serial_marker(&source)
             || serial_patterns.iter().any(|pat| wildcard_match(pat, &key));
-        let (test_nodes, mut split_safe) = analyze_test_file_for_splitting(&source, &key, is_serial);
+        let (test_nodes, mut split_safe) =
+            analyze_test_file_for_splitting(&source, &key, is_serial);
         if split_safe && has_ancestor_in(rel_path, &blocked_conftest_dirs) {
             split_safe = false;
         }
@@ -1030,9 +1031,18 @@ def test_café(shared_café):
             .map(|t| (t.key.as_str(), t.split_safe))
             .collect();
 
-        assert_eq!(by_key.get("tests/scoped/nested/test_blocked.py"), Some(&false));
-        assert_eq!(by_key.get("tests/session_only/test_splittable.py"), Some(&true));
-        assert_eq!(by_key.get("tests/func_only/test_splittable.py"), Some(&true));
+        assert_eq!(
+            by_key.get("tests/scoped/nested/test_blocked.py"),
+            Some(&false)
+        );
+        assert_eq!(
+            by_key.get("tests/session_only/test_splittable.py"),
+            Some(&true)
+        );
+        assert_eq!(
+            by_key.get("tests/func_only/test_splittable.py"),
+            Some(&true)
+        );
 
         // Explicit subdirectory search path must still inspect ancestor conftest.py.
         let sub_tests = discover_test_files_with_config(

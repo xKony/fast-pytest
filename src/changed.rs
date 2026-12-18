@@ -1289,8 +1289,8 @@ mod tests {
         .unwrap();
 
         let cache_file = repo_root.join(".fast-pytest-cache.json");
-        let tests = discover_changed_tests(&repo_root, &[], &[], None, &cache_file)
-            .expect("changed tests");
+        let tests =
+            discover_changed_tests(&repo_root, &[], &[], None, &cache_file).expect("changed tests");
         let by_key: BTreeMap<&str, bool> = tests
             .iter()
             .map(|t| (t.key.as_str(), t.split_safe))

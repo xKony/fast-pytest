@@ -624,7 +624,8 @@ fn bucket_score(
         let weight = if within_fair_share {
             let headroom =
                 ((target_bucket_secs - current_load) / target_bucket_secs).clamp(0.0, 1.0);
-            target_bucket_secs * (FAIR_SHARE_BASE_CREDIT + (1.0 - FAIR_SHARE_BASE_CREDIT) * headroom)
+            target_bucket_secs
+                * (FAIR_SHARE_BASE_CREDIT + (1.0 - FAIR_SHARE_BASE_CREDIT) * headroom)
         } else if projected_load <= balance_budget {
             let span = (balance_budget - target_bucket_secs).max(1e-6);
             let headroom = ((balance_budget - projected_load) / span).clamp(0.0, 1.0);

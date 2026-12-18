@@ -771,8 +771,13 @@ mod tests {
         let tests = vec![test_file("tests/test_0.py")];
         let plan = plan_with_loads(&[1.0, 1.0], 4);
 
-        let dyn_sel =
-            resolve_scheduler_mode(SchedulerMode::Dynamic, &tests, &TimingCache::new(), &plan, 2);
+        let dyn_sel = resolve_scheduler_mode(
+            SchedulerMode::Dynamic,
+            &tests,
+            &TimingCache::new(),
+            &plan,
+            2,
+        );
         assert_eq!(dyn_sel.mode, SchedulerMode::Dynamic);
         let static_sel =
             resolve_scheduler_mode(SchedulerMode::Static, &tests, &TimingCache::new(), &plan, 2);
