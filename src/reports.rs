@@ -1,10 +1,12 @@
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
+use crate::process::TempDir;
 use crate::runner::{PytestCmd, MAX_CMDLINE_LEN};
-use crate::worker::resolve_python_worker_cmd;
+use crate::worker::{push_json_string, resolve_python_worker_cmd, PythonWorkerCmd};
 
 /// Aggregated pytest outcome counts across one or more shards.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -493,8 +495,270 @@ fn chunk_paths_for_cmdline<'a>(
     chunks
 }
 
+/// Exit code returned by [`COVERAGE_FINALIZE_SCRIPT`] (and `coverage report`) when
+/// coverage finishes successfully except `--cov-fail-under` was not met.
+const COVERAGE_FAIL_UNDER_EXIT_CODE: i32 = 2;
+
+/// Embedded Python runner that combines shard coverage files, renders all requested
+/// `--cov-report` outputs, and enforces `--cov-fail-under` inside a single Python process.
+const COVERAGE_FINALIZE_SCRIPT: &str = r#"import io
+import json
+import os
+import sys
+
+FAIL_UNDER_EXIT_CODE = 2
+
+
+def check_fail_under(total, fail_under, cov):
+    precision = getattr(cov.config, "precision", 0)
+    try:
+        from coverage.results import should_fail_under
+
+        return not should_fail_under(total, fail_under, precision), precision
+    except Exception:
+        return total >= fail_under, precision
+
+
+def main():
+    payload = json.loads(sys.stdin.read())
+    data_files = payload.get("data_files", [])
+    target_file = payload["target_file"]
+    append = bool(payload.get("append", False))
+    rcfile = payload.get("rcfile")
+    reports = payload.get("reports", [])
+    raw_fail_under = payload.get("fail_under")
+
+    fail_under = None
+    if raw_fail_under is not None:
+        try:
+            fail_under = float(raw_fail_under)
+        except ValueError:
+            sys.stderr.write(f"invalid --cov-fail-under value: {raw_fail_under!r}\n")
+            return 1
+
+    try:
+        import coverage
+    except Exception as exc:
+        sys.stderr.write(f"failed to import coverage: {exc}\n")
+        return 1
+
+    config_file = rcfile if rcfile else True
+    try:
+        cov = coverage.Coverage(data_file=target_file, config_file=config_file)
+        if append and os.path.exists(target_file):
+            cov.load()
+        cov.combine(data_paths=data_files, strict=True, keep=False)
+        cov.save()
+    except Exception as exc:
+        sys.stderr.write(f"coverage combine failed: {exc}\n")
+        return 1
+
+    passed_threshold = True
+    checked_fail_under = False
+
+    for spec in reports:
+        kind = spec["kind"]
+        target = spec.get("target")
+        try:
+            if kind == "term":
+                kwargs = {"file": sys.stdout}
+                if target == "skip-covered":
+                    kwargs["skip_covered"] = True
+                total = cov.report(**kwargs)
+                if fail_under is not None:
+                    checked_fail_under = True
+                    ok, precision = check_fail_under(total, fail_under, cov)
+                    if not ok:
+                        passed_threshold = False
+                        sys.stdout.write(
+                            f"Coverage failure: total of {total:.{precision}f} is less than fail-under={fail_under:.2f}\n"
+                        )
+            elif kind == "term-missing":
+                kwargs = {"file": sys.stdout, "show_missing": True}
+                if target == "skip-covered":
+                    kwargs["skip_covered"] = True
+                total = cov.report(**kwargs)
+                if fail_under is not None:
+                    checked_fail_under = True
+                    ok, precision = check_fail_under(total, fail_under, cov)
+                    if not ok:
+                        passed_threshold = False
+                        sys.stdout.write(
+                            f"Coverage failure: total of {total:.{precision}f} is less than fail-under={fail_under:.2f}\n"
+                        )
+            elif kind == "xml":
+                kwargs = {"outfile": target} if target else {}
+                cov.xml_report(**kwargs)
+            elif kind == "html":
+                kwargs = {"directory": target} if target else {}
+                cov.html_report(**kwargs)
+            elif kind == "json":
+                kwargs = {"outfile": target} if target else {}
+                cov.json_report(**kwargs)
+            elif kind == "lcov":
+                kwargs = {"outfile": target} if target else {}
+                cov.lcov_report(**kwargs)
+            elif kind == "annotate":
+                kwargs = {"directory": target} if target else {}
+                cov.annotate(**kwargs)
+        except Exception as exc:
+            sys.stderr.write(f"coverage {kind} failed: {exc}\n")
+            return 1
+
+    if fail_under is not None and not checked_fail_under:
+        buf = io.StringIO()
+        try:
+            total = cov.report(file=buf)
+        except Exception as exc:
+            sys.stderr.write(f"failed to check coverage threshold: {exc}\n")
+            return 1
+        ok, precision = check_fail_under(total, fail_under, cov)
+        if not ok:
+            text = buf.getvalue()
+            if text.strip():
+                sys.stdout.write(text)
+            sys.stdout.write(
+                f"Coverage failure: total of {total:.{precision}f} is less than fail-under={fail_under:.2f}\n"
+            )
+            passed_threshold = False
+
+    return 0 if passed_threshold else FAIL_UNDER_EXIT_CODE
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+"#;
+
+fn encode_coverage_payload(
+    cov_cfg: &CoverageConfig,
+    data_files: &[&PathBuf],
+    target_cov_file: &Path,
+) -> String {
+    let mut json = String::with_capacity(256 + data_files.len() * 64);
+    json.push_str(r#"{"data_files":["#);
+    for (i, path) in data_files.iter().enumerate() {
+        if i > 0 {
+            json.push(',');
+        }
+        push_json_string(&mut json, &path.to_string_lossy());
+    }
+    json.push_str(r#"],"target_file":"#);
+    push_json_string(&mut json, &target_cov_file.to_string_lossy());
+    json.push_str(r#","append":"#);
+    json.push_str(if cov_cfg.append { "true" } else { "false" });
+    json.push_str(r#","rcfile":"#);
+    match &cov_cfg.rcfile {
+        Some(rc) => push_json_string(&mut json, rc),
+        None => json.push_str("null"),
+    }
+    json.push_str(r#","fail_under":"#);
+    match &cov_cfg.fail_under {
+        Some(min) => push_json_string(&mut json, min),
+        None => json.push_str("null"),
+    }
+    json.push_str(r#","reports":["#);
+    for (i, spec) in cov_cfg.reports.iter().enumerate() {
+        if i > 0 {
+            json.push(',');
+        }
+        let (kind, target) = match spec.split_once(':') {
+            Some((k, t)) => (k, Some(t)),
+            None => (spec.as_str(), None),
+        };
+        json.push_str(r#"{"kind":"#);
+        push_json_string(&mut json, kind);
+        json.push_str(r#","target":"#);
+        match target {
+            Some(t) => push_json_string(&mut json, t),
+            None => json.push_str("null"),
+        }
+        json.push('}');
+    }
+    json.push_str("]}");
+    json
+}
+
+fn finalize_coverage_single_process(
+    py_cmd: &PythonWorkerCmd,
+    cov_cfg: &CoverageConfig,
+    existing: &[&PathBuf],
+    target_cov_file: &Path,
+    root: &Path,
+) -> Result<bool, String> {
+    let script_dir = TempDir::create()?;
+    let script_path = script_dir.path().join("fast_pytest_coverage.py");
+    fs::write(&script_path, COVERAGE_FINALIZE_SCRIPT).map_err(|e| {
+        format!(
+            "failed to write coverage finalizer script {}: {e}",
+            script_path.display()
+        )
+    })?;
+
+    let payload = encode_coverage_payload(cov_cfg, existing, target_cov_file);
+
+    let mut cmd = Command::new(&py_cmd.program);
+    cmd.args(&py_cmd.prefix_args);
+    cmd.arg(&script_path);
+    cmd.current_dir(root);
+    cmd.env("COVERAGE_FILE", target_cov_file);
+    cmd.env("PYTHONUTF8", "1");
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| {
+        format!(
+            "failed to spawn coverage finalizer via `{}`: {e}",
+            py_cmd.program.display()
+        )
+    })?;
+
+    let stdin = child.stdin.take();
+    let output = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            if let Some(mut stdin) = stdin {
+                let _ = stdin.write_all(payload.as_bytes());
+            }
+        });
+        let output = child.wait_with_output();
+        let _ = writer.join();
+        output
+    })
+    .map_err(|e| format!("failed waiting on coverage finalizer: {e}"))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stdout.trim().is_empty() {
+        println!("{}", stdout.trim_end());
+    }
+    if !stderr.trim().is_empty() {
+        eprintln!("{}", stderr.trim_end());
+    }
+
+    if output.status.success() {
+        return Ok(true);
+    }
+    if output.status.code() == Some(COVERAGE_FAIL_UNDER_EXIT_CODE) {
+        return Ok(false);
+    }
+    Err(format!(
+        "coverage finalization failed with status {}: {}{}",
+        output.status,
+        stderr.trim(),
+        if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            ""
+        }
+    ))
+}
+
 /// Combine isolated per-shard coverage files into the target `.coverage` file and render
 /// any requested `--cov-report` outputs.
+///
+/// Uses a single Python process via the `coverage.Coverage` API when a Python interpreter
+/// can be resolved from `pytest_cmd`, falling back to chunked `coverage` CLI invocations
+/// for custom wrappers.
 ///
 /// Returns `Ok(true)` if coverage succeeded (and met `--cov-fail-under` if set), or
 /// `Ok(false)` if `--cov-fail-under` failed.
@@ -504,9 +768,41 @@ pub fn finalize_coverage(
     root: &Path,
     pytest_cmd: &PytestCmd,
 ) -> Result<bool, String> {
-    finalize_coverage_with_budget(cov_cfg, data_files, root, pytest_cmd, MAX_CMDLINE_LEN)
+    let existing: Vec<&PathBuf> = data_files.iter().filter(|p| p.is_file()).collect();
+    if existing.is_empty() {
+        return Ok(true);
+    }
+
+    let target_cov_file = resolve_target_coverage_file(root);
+    if let Some(py_cmd) = resolve_python_worker_cmd(pytest_cmd) {
+        return finalize_coverage_single_process(
+            &py_cmd,
+            cov_cfg,
+            &existing,
+            &target_cov_file,
+            root,
+        );
+    }
+
+    finalize_coverage_cli_with_budget(
+        cov_cfg,
+        &existing,
+        &target_cov_file,
+        root,
+        pytest_cmd,
+        MAX_CMDLINE_LEN,
+    )
 }
 
+fn resolve_target_coverage_file(root: &Path) -> PathBuf {
+    env::var("COVERAGE_FILE")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join(".coverage"))
+}
+
+#[cfg(test)]
 fn finalize_coverage_with_budget(
     cov_cfg: &CoverageConfig,
     data_files: &[PathBuf],
@@ -518,13 +814,26 @@ fn finalize_coverage_with_budget(
     if existing.is_empty() {
         return Ok(true);
     }
+    let target_cov_file = resolve_target_coverage_file(root);
+    finalize_coverage_cli_with_budget(
+        cov_cfg,
+        &existing,
+        &target_cov_file,
+        root,
+        pytest_cmd,
+        max_cmdline_len,
+    )
+}
 
+fn finalize_coverage_cli_with_budget(
+    cov_cfg: &CoverageConfig,
+    existing: &[&PathBuf],
+    target_cov_file: &Path,
+    root: &Path,
+    pytest_cmd: &PytestCmd,
+    max_cmdline_len: usize,
+) -> Result<bool, String> {
     let (cov_prog, cov_prefix_args) = build_coverage_cmd(pytest_cmd);
-    let target_cov_file = env::var("COVERAGE_FILE")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root.join(".coverage"));
 
     // 1. Combine shard coverage files into the target coverage file, chunking invocations
     //    within `max_cmdline_len` so large suites never exceed OS command-line limits.
@@ -535,7 +844,7 @@ fn finalize_coverage_with_budget(
             .rcfile
             .as_ref()
             .map_or(0, |rc| "--rcfile=".len() + rc.len() + 3);
-    let chunks = chunk_paths_for_cmdline(&existing, base_len, max_cmdline_len);
+    let chunks = chunk_paths_for_cmdline(existing, base_len, max_cmdline_len);
 
     for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
         let mut combine = Command::new(&cov_prog);
@@ -551,7 +860,7 @@ fn finalize_coverage_with_budget(
             combine.arg(file);
         }
         combine.current_dir(root);
-        combine.env("COVERAGE_FILE", &target_cov_file);
+        combine.env("COVERAGE_FILE", target_cov_file);
         combine.env("PYTHONUTF8", "1");
 
         let combine_out = combine.output().map_err(|e| {
@@ -588,7 +897,7 @@ fn finalize_coverage_with_budget(
         let mut cmd = Command::new(&cov_prog);
         cmd.args(&cov_prefix_args);
         cmd.current_dir(root);
-        cmd.env("COVERAGE_FILE", &target_cov_file);
+        cmd.env("COVERAGE_FILE", target_cov_file);
         cmd.env("PYTHONUTF8", "1");
 
         match kind {
@@ -686,7 +995,7 @@ fn finalize_coverage_with_budget(
                 cmd.arg(format!("--rcfile={rc}"));
             }
             cmd.current_dir(root);
-            cmd.env("COVERAGE_FILE", &target_cov_file);
+            cmd.env("COVERAGE_FILE", target_cov_file);
             cmd.env("PYTHONUTF8", "1");
             let output = cmd
                 .output()
@@ -1011,5 +1320,217 @@ tests/test_b.py .F
                 ],
             )
         );
+    }
+
+    #[test]
+    fn encode_coverage_payload_should_escape_paths_and_serialize_all_fields() {
+        let p1 = PathBuf::from(r"C:\tmp\cov-0");
+        let p2 = PathBuf::from(r#"C:\tmp\cov "1""#);
+        let refs = [&p1, &p2];
+        let cfg = CoverageConfig {
+            reports: vec![
+                "term-missing:skip-covered".to_string(),
+                "xml:reports/cov.xml".to_string(),
+                "html".to_string(),
+            ],
+            fail_under: Some("80".to_string()),
+            append: true,
+            rcfile: Some("pyproject.toml".to_string()),
+        };
+
+        let json = encode_coverage_payload(&cfg, &refs, Path::new(r"C:\repo\.coverage"));
+        assert!(json.contains(r#""data_files":["C:\\tmp\\cov-0","C:\\tmp\\cov \"1\""]"#));
+        assert!(json.contains(r#""target_file":"C:\\repo\\.coverage""#));
+        assert!(json.contains(r#""append":true"#));
+        assert!(json.contains(r#""rcfile":"pyproject.toml""#));
+        assert!(json.contains(r#""fail_under":"80""#));
+        assert!(json.contains(r#"{"kind":"term-missing","target":"skip-covered"}"#));
+        assert!(json.contains(r#"{"kind":"xml","target":"reports/cov.xml"}"#));
+        assert!(json.contains(r#"{"kind":"html","target":null}"#));
+    }
+
+    #[test]
+    fn finalize_coverage_single_process_should_combine_render_all_reports_and_check_fail_under() {
+        let python = if Command::new("python").arg("--version").output().is_ok() {
+            "python"
+        } else if Command::new("python3").arg("--version").output().is_ok() {
+            "python3"
+        } else {
+            eprintln!("skipping python single-process coverage test: python not found");
+            return;
+        };
+
+        let dir = TempDir::create().expect("create temp dir");
+        let pkg_dir = dir.path().join("coverage");
+        fs::create_dir_all(&pkg_dir).expect("create fake coverage pkg");
+        let log_path = dir.path().join("calls.json");
+
+        fs::write(
+            pkg_dir.join("results.py"),
+            "def should_fail_under(total, fail_under, precision):\n    return round(total, precision) < fail_under\n",
+        )
+        .expect("write fake results.py");
+        fs::write(
+            pkg_dir.join("__init__.py"),
+            r#"import json, os, types
+
+class Coverage:
+    def __init__(self, data_file=None, config_file=True):
+        self.data_file = data_file
+        self.config_file = config_file
+        self.config = types.SimpleNamespace(precision=1)
+        self.calls = []
+        self._total = float(os.environ.get("FAKE_COV_TOTAL", "85.0"))
+
+    def _record(self, name, **kwargs):
+        self.calls.append({"op": name, **kwargs})
+        with open(os.environ["FAKE_COV_LOG"], "w", encoding="utf-8") as fh:
+            json.dump({"data_file": self.data_file, "config_file": self.config_file, "calls": self.calls}, fh)
+
+    def load(self):
+        self._record("load")
+
+    def combine(self, data_paths=None, strict=False, keep=False):
+        if os.environ.get("FAKE_COV_COMBINE_FAIL") == "1":
+            raise RuntimeError("boom combine")
+        self._record("combine", data_paths=list(data_paths or []), strict=strict, keep=keep)
+
+    def save(self):
+        self._record("save")
+
+    def report(self, file=None, show_missing=False, skip_covered=False):
+        self._record("report", show_missing=show_missing, skip_covered=skip_covered)
+        if file is not None:
+            file.write(f"TOTAL {self._total:.1f}%\n")
+        return self._total
+
+    def xml_report(self, outfile=None):
+        self._record("xml_report", outfile=outfile)
+        return self._total
+
+    def html_report(self, directory=None):
+        self._record("html_report", directory=directory)
+        return self._total
+
+    def json_report(self, outfile=None):
+        self._record("json_report", outfile=outfile)
+        return self._total
+
+    def lcov_report(self, outfile=None):
+        self._record("lcov_report", outfile=outfile)
+        return self._total
+
+    def annotate(self, directory=None):
+        self._record("annotate", directory=directory)
+"#,
+        )
+        .expect("write fake coverage/__init__.py");
+
+        let d0 = dir.path().join("cov-0");
+        let d1 = dir.path().join("cov-1");
+        fs::write(&d0, b"0").expect("write cov-0");
+        fs::write(&d1, b"1").expect("write cov-1");
+        let target = dir.path().join(".coverage");
+        fs::write(&target, b"existing").expect("write existing .coverage");
+
+        // Run directly via python with PYTHONPATH pointing to our fake package.
+        let prev_pythonpath = env::var_os("PYTHONPATH");
+        let prev_log = env::var_os("FAKE_COV_LOG");
+        let prev_total = env::var_os("FAKE_COV_TOTAL");
+        let prev_fail = env::var_os("FAKE_COV_COMBINE_FAIL");
+
+        env::set_var("PYTHONPATH", dir.path());
+        env::set_var("FAKE_COV_LOG", &log_path);
+        env::set_var("FAKE_COV_TOTAL", "85.0");
+        env::remove_var("FAKE_COV_COMBINE_FAIL");
+
+        let py_cmd = PythonWorkerCmd {
+            program: PathBuf::from(python),
+            prefix_args: Vec::new(),
+            extra_pytest_args: Vec::new(),
+        };
+        let cfg = CoverageConfig {
+            reports: vec![
+                "term-missing:skip-covered".to_string(),
+                "xml:reports/cov.xml".to_string(),
+                "html:htmlcov".to_string(),
+                "json:cov.json".to_string(),
+                "lcov:cov.lcov".to_string(),
+                "annotate:ann".to_string(),
+            ],
+            fail_under: Some("80".to_string()),
+            append: true,
+            rcfile: Some("pyproject.toml".to_string()),
+        };
+
+        let ok = finalize_coverage_single_process(&py_cmd, &cfg, &[&d0, &d1], &target, dir.path())
+            .expect("single-process coverage pass");
+        assert!(ok);
+
+        let log_json = fs::read_to_string(&log_path).expect("read fake coverage log");
+        let ops: Vec<&str> = log_json
+            .split("\"op\": \"")
+            .skip(1)
+            .filter_map(|part| part.split('"').next())
+            .collect();
+        assert_eq!(
+            ops,
+            vec![
+                "load",
+                "combine",
+                "save",
+                "report",
+                "xml_report",
+                "html_report",
+                "json_report",
+                "lcov_report",
+                "annotate",
+            ]
+        );
+        assert!(log_json.contains("\"config_file\": \"pyproject.toml\""));
+        assert!(log_json.contains("\"show_missing\": true"));
+        assert!(log_json.contains("\"skip_covered\": true"));
+        assert!(log_json.contains("\"outfile\": \"reports/cov.xml\""));
+        assert!(log_json.contains("\"directory\": \"htmlcov\""));
+        assert!(log_json.contains("\"outfile\": \"cov.json\""));
+        assert!(log_json.contains("\"outfile\": \"cov.lcov\""));
+        assert!(log_json.contains("\"directory\": \"ann\""));
+
+        // Verify silent fail-under check (no term report) returns Ok(false).
+        env::set_var("FAKE_COV_TOTAL", "50.0");
+        let silent_cfg = CoverageConfig {
+            reports: vec!["xml:reports/cov.xml".to_string()],
+            fail_under: Some("80".to_string()),
+            append: false,
+            rcfile: None,
+        };
+        let threshold_ok =
+            finalize_coverage_single_process(&py_cmd, &silent_cfg, &[&d0], &target, dir.path())
+                .expect("silent fail-under check should return Ok(false)");
+        assert!(!threshold_ok);
+
+        // Verify combine errors propagate as Err.
+        env::set_var("FAKE_COV_COMBINE_FAIL", "1");
+        let err =
+            finalize_coverage_single_process(&py_cmd, &silent_cfg, &[&d0], &target, dir.path())
+                .expect_err("combine failure should return Err");
+        assert!(err.contains("boom combine"), "unexpected error: {err}");
+
+        match prev_pythonpath {
+            Some(v) => env::set_var("PYTHONPATH", v),
+            None => env::remove_var("PYTHONPATH"),
+        }
+        match prev_log {
+            Some(v) => env::set_var("FAKE_COV_LOG", v),
+            None => env::remove_var("FAKE_COV_LOG"),
+        }
+        match prev_total {
+            Some(v) => env::set_var("FAKE_COV_TOTAL", v),
+            None => env::remove_var("FAKE_COV_TOTAL"),
+        }
+        match prev_fail {
+            Some(v) => env::set_var("FAKE_COV_COMBINE_FAIL", v),
+            None => env::remove_var("FAKE_COV_COMBINE_FAIL"),
+        }
     }
 }
