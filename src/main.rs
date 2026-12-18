@@ -416,6 +416,7 @@ where
             }
             "--base" => {
                 let val = take_flag_value("--base", inline_val, &mut args)?;
+                changed::validate_base_ref(&val)?;
                 base_ref = Some(val);
                 changed = true;
             }
@@ -883,6 +884,12 @@ mod tests {
                 "unexpected error for {empty_flag}: {err}"
             );
         }
+        let err = parse_args_from(["--base=--output=/tmp/pwn".to_string()], &tmp.0)
+            .expect_err("expected leading-dash --base error");
+        assert!(
+            err.contains("must not start with '-'"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

@@ -261,11 +261,31 @@ fn enqueue_importers(
     }
 }
 
+/// Validates a user-supplied `--base` Git revision before passing it to `git diff`.
+pub(crate) fn validate_base_ref(base: &str) -> Result<(), String> {
+    if base.trim().is_empty() {
+        return Err("invalid --base ref: value cannot be empty".to_string());
+    }
+    if base.starts_with('-') {
+        return Err(format!(
+            "invalid --base ref '{base}': must not start with '-'"
+        ));
+    }
+    if base.chars().any(char::is_control) {
+        return Err("invalid --base ref: must not contain control characters".to_string());
+    }
+    Ok(())
+}
+
 fn collect_git_changed_files(
     root: &Path,
     base_ref: Option<&str>,
     ignored_cache_key: Option<&str>,
 ) -> Result<BTreeSet<String>, String> {
+    if let Some(base) = base_ref {
+        validate_base_ref(base)?;
+    }
+
     let repo_prefix = git_repo_prefix(root)?;
     let mut changed = BTreeSet::new();
 
@@ -299,6 +319,7 @@ fn collect_git_changed_files(
                 "--no-renames",
                 "-z",
                 &format!("{base}...HEAD"),
+                "--",
             ])
             .current_dir(root)
             .output()
@@ -1048,5 +1069,118 @@ mod tests {
             "a = 'données_backup'; b = 'data/données/a.csv'",
             "données"
         ));
+    }
+
+    #[test]
+    fn validate_base_ref_should_accept_valid_revisions() {
+        for rev in [
+            "main",
+            "origin/main",
+            "HEAD~3",
+            "abc1234",
+            "v1.0.0",
+            "main^1",
+        ] {
+            assert!(
+                validate_base_ref(rev).is_ok(),
+                "expected valid base ref '{rev}', got {:?}",
+                validate_base_ref(rev)
+            );
+        }
+    }
+
+    #[test]
+    fn validate_base_ref_should_reject_empty_value() {
+        let err = validate_base_ref("   ").unwrap_err();
+        assert!(err.contains("cannot be empty"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn validate_base_ref_should_reject_leading_dash_values() {
+        for bad in ["-p", "--output=/tmp/pwn", "--exec=id"] {
+            let err = validate_base_ref(bad).unwrap_err();
+            assert!(
+                err.contains("must not start with '-'"),
+                "unexpected error for '{bad}': {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_base_ref_should_reject_control_characters() {
+        for bad in ["main\0extra", "main\nHEAD", "main\r", "main\x1b[31m"] {
+            let err = validate_base_ref(bad).unwrap_err();
+            assert!(
+                err.contains("control characters"),
+                "unexpected error for '{bad:?}': {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn collect_git_changed_files_should_reject_leading_dash_base_ref_before_git() {
+        let err = collect_git_changed_files(
+            &std::env::temp_dir(),
+            Some("--output=/tmp/should-not-run"),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("must not start with '-'"),
+            "expected validation error before git invocation, got: {err}"
+        );
+    }
+
+    #[test]
+    fn collect_git_changed_files_should_diff_against_valid_base_ref() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        struct TempRepo(PathBuf);
+        impl Drop for TempRepo {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let repo_root = std::env::temp_dir().join(format!(
+            "fast-pytest-git-base-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(repo_root.join("src")).unwrap();
+        let _guard = TempRepo(repo_root.clone());
+
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&repo_root)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+
+        fs::write(repo_root.join("src/a.py"), "x = 1\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "base"]);
+        run_git(&["tag", "base-tag"]);
+
+        fs::write(repo_root.join("src/a.py"), "x = 2\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "head change"]);
+
+        let changed = collect_git_changed_files(&repo_root, Some("base-tag"), None).unwrap();
+        assert_eq!(changed, BTreeSet::from(["src/a.py".to_string()]));
     }
 }
