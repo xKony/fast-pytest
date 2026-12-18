@@ -300,76 +300,90 @@ fn collect_git_changed_files(
         validate_base_ref(base)?;
     }
 
-    let repo_prefix = git_repo_prefix(root)?;
+    // Run independent git subprocesses concurrently; git spawn overhead dominates on Windows.
+    let (prefix_res, status_res, diff_res) = std::thread::scope(|s| {
+        let prefix_handle = s.spawn(|| git_repo_prefix(root));
+        let diff_handle = base_ref.map(|base| s.spawn(move || git_diff_output(root, base)));
+        let status_res = git_status_output(root);
+
+        let prefix_res = prefix_handle
+            .join()
+            .unwrap_or_else(|_| Err("git rev-parse thread panicked".to_string()));
+        let diff_res = diff_handle.map(|h| {
+            h.join()
+                .unwrap_or_else(|_| Err("git diff thread panicked".to_string()))
+        });
+        (prefix_res, status_res, diff_res)
+    });
+
+    let repo_prefix = prefix_res?;
+    let status_stdout = status_res?;
+    let diff_stdout = diff_res.transpose()?;
+
     let mut changed = BTreeSet::new();
-
     // Unstaged + staged + untracked files (NUL-delimited, expanding untracked directories).
-    let status = Command::new("git")
-        .args(["status", "--porcelain", "-z", "-uall"])
-        .current_dir(root)
-        .output()
-        .map_err(|e| format!("failed to run git status: {e}"))?;
-
-    if !status.status.success() {
-        return Err(format!(
-            "git status failed: {}",
-            String::from_utf8_lossy(&status.stderr)
-        ));
-    }
-
     parse_porcelain_z(
-        &status.stdout,
+        &status_stdout,
         &repo_prefix,
         ignored_cache_key,
         &mut changed,
     );
 
     // Committed changes since base_ref, if provided (--no-renames reports both old & new paths).
-    if let Some(base) = base_ref {
-        let diff = Command::new("git")
-            .args([
-                "diff",
-                "--name-only",
-                "--no-renames",
-                "-z",
-                &format!("{base}...HEAD"),
-                "--",
-            ])
-            .current_dir(root)
-            .output()
-            .map_err(|e| format!("failed to run git diff: {e}"))?;
-
-        if !diff.status.success() {
-            return Err(format!(
-                "git diff against {base} failed: {}",
-                String::from_utf8_lossy(&diff.stderr)
-            ));
-        }
-
-        parse_nul_paths(&diff.stdout, &repo_prefix, ignored_cache_key, &mut changed);
+    if let Some(stdout) = diff_stdout {
+        parse_nul_paths(&stdout, &repo_prefix, ignored_cache_key, &mut changed);
     }
 
     Ok(changed)
 }
 
-/// Returns `root`'s path relative to the Git repository root with a trailing `/` (or `""` at root).
-fn git_repo_prefix(root: &Path) -> Result<String, String> {
+fn run_git(root: &Path, args: &[&str], spawn_err: &str, exit_err: &str) -> Result<Vec<u8>, String> {
     let out = Command::new("git")
-        .args(["rev-parse", "--show-prefix"])
+        .args(args)
         .current_dir(root)
         .output()
-        .map_err(|e| format!("failed to run git rev-parse: {e}"))?;
+        .map_err(|e| format!("{spawn_err}: {e}"))?;
 
     if !out.status.success() {
         return Err(format!(
-            "git rev-parse --show-prefix failed: {}",
+            "{exit_err}: {}",
             String::from_utf8_lossy(&out.stderr)
         ));
     }
 
-    Ok(String::from_utf8_lossy(&out.stdout)
+    Ok(out.stdout)
+}
+
+/// Returns `root`'s path relative to the Git repository root with a trailing `/` (or `""` at root).
+fn git_repo_prefix(root: &Path) -> Result<String, String> {
+    let stdout = run_git(
+        root,
+        &["rev-parse", "--show-prefix"],
+        "failed to run git rev-parse",
+        "git rev-parse --show-prefix failed",
+    )?;
+    Ok(String::from_utf8_lossy(&stdout)
         .trim_end_matches(['\r', '\n'])
         .replace('\\', "/"))
+}
+
+fn git_status_output(root: &Path) -> Result<Vec<u8>, String> {
+    run_git(
+        root,
+        &["status", "--porcelain", "-z", "-uall"],
+        "failed to run git status",
+        "git status failed",
+    )
+}
+
+fn git_diff_output(root: &Path, base: &str) -> Result<Vec<u8>, String> {
+    let range = format!("{base}...HEAD");
+    run_git(
+        root,
+        &["diff", "--name-only", "--no-renames", "-z", &range, "--"],
+        "failed to run git diff",
+        &format!("git diff against {base} failed"),
+    )
 }
 
 fn parse_porcelain_z(
