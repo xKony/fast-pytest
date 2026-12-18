@@ -747,6 +747,7 @@ def test_fast_{i}():
                 str(binary),
                 "-j",
                 "2",
+                "--scheduler=dynamic",
                 "--cache-file",
                 str(dyn_cache_path),
                 "--pytest",
