@@ -162,6 +162,7 @@ pub fn discover_test_files_with_config(
     pytest_cfg: &PytestConfig,
 ) -> Result<Vec<TestFile>, String> {
     let mut conftest_dirs = BTreeSet::new();
+    let mut conftest_files: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut discovered: BTreeMap<String, PathBuf> = BTreeMap::new();
     let roots_to_walk = resolve_walk_roots(root, search_paths, pytest_cfg)?;
 
@@ -176,7 +177,11 @@ pub fn discover_test_files_with_config(
             if name == "conftest.py" {
                 if let Some(dir) = path.parent() {
                     if let Ok(rel_dir) = dir.strip_prefix(root) {
-                        conftest_dirs.insert(normalize_rel_path(rel_dir));
+                        let norm_dir = normalize_rel_path(rel_dir);
+                        conftest_dirs.insert(norm_dir.clone());
+                        conftest_files
+                            .entry(norm_dir)
+                            .or_insert_with(|| path.to_path_buf());
                     }
                 }
             } else if is_test_filename(name) {
@@ -196,22 +201,37 @@ pub fn discover_test_files_with_config(
             if !checked_ancestor_dirs.insert(dir) {
                 break;
             }
-            if root.join(dir).join("conftest.py").is_file() {
-                conftest_dirs.insert(normalize_rel_path(dir));
+            let conftest_path = root.join(dir).join("conftest.py");
+            if conftest_path.is_file() {
+                let norm_dir = normalize_rel_path(dir);
+                conftest_dirs.insert(norm_dir.clone());
+                conftest_files.entry(norm_dir).or_insert(conftest_path);
             }
             cursor = dir.parent();
+        }
+    }
+
+    let mut blocked_conftest_dirs = BTreeSet::new();
+    for (norm_dir, conftest_path) in &conftest_files {
+        let source = read_python_source(conftest_path)?;
+        if has_conftest_split_blocking_scope(&source) {
+            blocked_conftest_dirs.insert(norm_dir.clone());
         }
     }
 
     let mut results = Vec::with_capacity(discovered.len());
     for (key, full_path) in discovered {
         let source = read_python_source(&full_path)?;
+        let rel_path = Path::new(&key);
 
         let affinity_imports = extract_affinity_imports(&source, &key);
-        let conftest_dir = find_nearest_conftest(Path::new(&key), &conftest_dirs);
+        let conftest_dir = find_nearest_conftest(rel_path, &conftest_dirs);
         let is_serial = has_serial_marker(&source)
             || serial_patterns.iter().any(|pat| wildcard_match(pat, &key));
-        let (test_nodes, split_safe) = analyze_test_file_for_splitting(&source, &key, is_serial);
+        let (test_nodes, mut split_safe) = analyze_test_file_for_splitting(&source, &key, is_serial);
+        if split_safe && has_ancestor_in(rel_path, &blocked_conftest_dirs) {
+            split_safe = false;
+        }
 
         results.push(TestFile {
             key,
@@ -236,6 +256,20 @@ pub(crate) fn find_nearest_conftest(rel_path: &Path, conftest_dirs: &BTreeSet<St
         cursor = dir.parent();
     }
     String::new()
+}
+
+pub(crate) fn has_ancestor_in(rel_path: &Path, dirs: &BTreeSet<String>) -> bool {
+    if dirs.is_empty() {
+        return false;
+    }
+    let mut cursor = rel_path.parent();
+    while let Some(dir) = cursor {
+        if dirs.contains(&normalize_rel_path(dir)) {
+            return true;
+        }
+        cursor = dir.parent();
+    }
+    false
 }
 
 /// Returns true if a test file opts into serial execution via `@pytest.mark.serial`
@@ -443,9 +477,28 @@ fn contains_dynamic_test_hook(line: &str) -> bool {
         || line.contains(" setattr(")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FixtureScopeCheck {
+    /// Match `module`, `class`, `session`, and `package` (used for test files).
+    AnyNonFunction,
+    /// Match `module`, `class`, and `package` (used for ancestor `conftest.py` files;
+    /// `session` fixtures already execute once per worker shard).
+    ConftestNonSession,
+}
+
+/// Returns true if an ancestor `conftest.py` defines a `module`, `class`, or `package`
+/// scoped fixture that would run repeatedly if a test file under it were split.
+pub(crate) fn has_conftest_split_blocking_scope(source: &str) -> bool {
+    has_fixture_scope(source, FixtureScopeCheck::ConftestNonSession)
+}
+
 /// Returns true if `source` contains a non-function fixture scope (`module`, `class`,
 /// `session`, or `package`) in code outside comments and triple-quoted docstrings.
 fn has_non_function_fixture_scope(source: &str) -> bool {
+    has_fixture_scope(source, FixtureScopeCheck::AnyNonFunction)
+}
+
+fn has_fixture_scope(source: &str, check: FixtureScopeCheck) -> bool {
     if !source.contains("scope") {
         return false;
     }
@@ -487,7 +540,7 @@ fn has_non_function_fixture_scope(source: &str) -> bool {
                 continue;
             }
 
-            // Match `scope = "module" | "class" | "session" | "package"` (single or double quotes).
+            // Match `scope = "<scoped>"` (single or double quotes).
             // Compare on bytes first so `i` and `i + 5` are guaranteed UTF-8 char boundaries.
             if bytes[i..].starts_with(b"scope")
                 && !raw_line[..i].chars().next_back().is_some_and(is_ident_char)
@@ -496,7 +549,7 @@ fn has_non_function_fixture_scope(source: &str) -> bool {
                 let after_scope = raw_line[i + 5..].trim_start();
                 if let Some(after_eq) = after_scope.strip_prefix('=') {
                     let val = after_eq.trim_start();
-                    if matches_non_function_scope_literal(val) {
+                    if matches_scope_literal(val, check) {
                         return true;
                     }
                 }
@@ -527,7 +580,7 @@ fn has_non_function_fixture_scope(source: &str) -> bool {
     false
 }
 
-fn matches_non_function_scope_literal(val: &str) -> bool {
+fn matches_scope_literal(val: &str, check: FixtureScopeCheck) -> bool {
     let Some(quote) = val.bytes().next().filter(|&b| b == b'"' || b == b'\'') else {
         return false;
     };
@@ -535,7 +588,14 @@ fn matches_non_function_scope_literal(val: &str) -> bool {
     let Some(end) = rest.bytes().position(|b| b == quote) else {
         return false;
     };
-    matches!(&rest[..end], "module" | "class" | "session" | "package")
+    match check {
+        FixtureScopeCheck::AnyNonFunction => {
+            matches!(&rest[..end], "module" | "class" | "session" | "package")
+        }
+        FixtureScopeCheck::ConftestNonSession => {
+            matches!(&rest[..end], "module" | "class" | "package")
+        }
+    }
 }
 
 /// Simple `*` and `?` glob matcher for `--serial-pattern` and `norecursedirs`.
@@ -916,5 +976,95 @@ def test_café(shared_café):
 "#;
         assert!(has_non_function_fixture_scope(scoped_non_ascii));
         assert!(!analyze_test_file_for_splitting(scoped_non_ascii, "tests/test_utf8.py", false).1);
+    }
+
+    #[test]
+    fn discover_test_files_should_disable_split_for_scoped_ancestor_conftest() {
+        let dir = TempDirGuard::new("ancestor-conftest-scope");
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("tests/scoped/nested")).unwrap();
+        fs::create_dir_all(root.join("tests/session_only")).unwrap();
+        fs::create_dir_all(root.join("tests/func_only")).unwrap();
+
+        fs::write(
+            root.join("tests/scoped/conftest.py"),
+            "import pytest\n@pytest.fixture(scope=\"module\")\ndef shared(): return 1\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/scoped/nested/conftest.py"),
+            "import pytest\n@pytest.fixture(scope=\"function\")\ndef local(): return 2\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/scoped/nested/test_blocked.py"),
+            "def test_a(): pass\ndef test_b(): pass\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/session_only/conftest.py"),
+            "import pytest\n@pytest.fixture(scope=\"session\")\ndef sess(): return 3\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/session_only/test_splittable.py"),
+            "def test_a(): pass\ndef test_b(): pass\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/func_only/conftest.py"),
+            "import pytest\n@pytest.fixture\ndef helper(): return 4\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/func_only/test_splittable.py"),
+            "def test_a(): pass\ndef test_b(): pass\n",
+        )
+        .unwrap();
+
+        let tests = discover_test_files_with_config(root, &[], &[], &PytestConfig::default())
+            .expect("discover tests");
+        let by_key: BTreeMap<&str, bool> = tests
+            .iter()
+            .map(|t| (t.key.as_str(), t.split_safe))
+            .collect();
+
+        assert_eq!(by_key.get("tests/scoped/nested/test_blocked.py"), Some(&false));
+        assert_eq!(by_key.get("tests/session_only/test_splittable.py"), Some(&true));
+        assert_eq!(by_key.get("tests/func_only/test_splittable.py"), Some(&true));
+
+        // Explicit subdirectory search path must still inspect ancestor conftest.py.
+        let sub_tests = discover_test_files_with_config(
+            root,
+            &[root.join("tests/scoped/nested")],
+            &[],
+            &PytestConfig::default(),
+        )
+        .expect("discover nested tests");
+        assert_eq!(sub_tests.len(), 1);
+        assert!(!sub_tests[0].split_safe);
+    }
+
+    #[test]
+    fn has_conftest_split_blocking_scope_should_allow_session_and_block_module_class_package() {
+        assert!(!has_conftest_split_blocking_scope(
+            "@pytest.fixture(scope='session')\ndef db(): pass\n"
+        ));
+        assert!(!has_conftest_split_blocking_scope(
+            "@pytest.fixture(scope='function')\ndef tmp(): pass\n"
+        ));
+        assert!(has_conftest_split_blocking_scope(
+            "@pytest.fixture(scope='module')\ndef mod(): pass\n"
+        ));
+        assert!(has_conftest_split_blocking_scope(
+            "@pytest.fixture(scope=\"class\")\ndef cls(): pass\n"
+        ));
+        assert!(has_conftest_split_blocking_scope(
+            "@pytest.fixture(scope=\"package\")\ndef pkg(): pass\n"
+        ));
+        assert!(!has_conftest_split_blocking_scope(
+            "# scope='module'\n\"\"\"scope='package'\"\"\"\n"
+        ));
     }
 }

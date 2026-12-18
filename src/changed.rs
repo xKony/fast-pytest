@@ -4,8 +4,9 @@ use std::process::Command;
 
 use crate::discovery::{
     analyze_test_file_for_splitting, discover_test_files_with_config, find_nearest_conftest,
-    has_serial_marker, is_test_filename, normalize_rel_path, read_python_source,
-    resolve_walk_roots, walk_files, wildcard_match, TestFile,
+    has_ancestor_in, has_conftest_split_blocking_scope, has_serial_marker, is_test_filename,
+    normalize_rel_path, read_python_source, resolve_walk_roots, walk_files, wildcard_match,
+    TestFile,
 };
 use crate::imports::{affinity_imports_from_targets, extract_import_targets, ModulePath};
 use crate::pytest_config::load_pytest_config;
@@ -93,6 +94,7 @@ pub fn discover_changed_tests(
     let mut interner = FileInterner::default();
     let mut target_to_importers: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut conftest_dirs: BTreeSet<String> = BTreeSet::new();
+    let mut blocked_conftest_dirs: BTreeSet<String> = BTreeSet::new();
     let mut discovered_tests: BTreeMap<String, TestFile> = BTreeMap::new();
 
     let changed_data_files: Vec<ChangedDataFile> = changed_files
@@ -120,6 +122,14 @@ pub fn discover_changed_tests(
         let Ok(src) = read_python_source(path) else {
             return;
         };
+
+        if name == "conftest.py" && has_conftest_split_blocking_scope(&src) {
+            if let Some(dir) = path.parent() {
+                if let Ok(rel_dir) = dir.strip_prefix(root) {
+                    blocked_conftest_dirs.insert(normalize_rel_path(rel_dir));
+                }
+            }
+        }
 
         let file_id = interner.intern(key.clone());
         let import_targets = extract_import_targets(&src, &key);
@@ -159,7 +169,11 @@ pub fn discover_changed_tests(
 
     let mut all_tests: Vec<TestFile> = discovered_tests.into_values().collect();
     for test in &mut all_tests {
-        test.conftest_dir = find_nearest_conftest(Path::new(&test.key), &conftest_dirs);
+        let rel_path = Path::new(&test.key);
+        test.conftest_dir = find_nearest_conftest(rel_path, &conftest_dirs);
+        if test.split_safe && has_ancestor_in(rel_path, &blocked_conftest_dirs) {
+            test.split_safe = false;
+        }
     }
 
     let mut extra_affected_ids: Vec<usize> = Vec::new();
@@ -1182,5 +1196,93 @@ mod tests {
 
         let changed = collect_git_changed_files(&repo_root, Some("base-tag"), None).unwrap();
         assert_eq!(changed, BTreeSet::from(["src/a.py".to_string()]));
+    }
+
+    #[test]
+    fn discover_changed_tests_should_disable_split_for_scoped_ancestor_conftest() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        struct TempRepo(PathBuf);
+        impl Drop for TempRepo {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let repo_root = std::env::temp_dir().join(format!(
+            "fast-pytest-changed-conftest-scope-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(repo_root.join("tests/scoped/nested")).unwrap();
+        fs::create_dir_all(repo_root.join("tests/func_only")).unwrap();
+        let _guard = TempRepo(repo_root.clone());
+
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&repo_root)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+
+        fs::write(
+            repo_root.join("tests/scoped/conftest.py"),
+            "import pytest\n@pytest.fixture(scope=\"package\")\ndef pkg_res(): return 1\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_root.join("tests/scoped/nested/test_a.py"),
+            "def test_1(): pass\ndef test_2(): pass\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_root.join("tests/func_only/conftest.py"),
+            "import pytest\n@pytest.fixture(scope=\"function\")\ndef fn_res(): return 2\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_root.join("tests/func_only/test_b.py"),
+            "def test_1(): pass\ndef test_2(): pass\n",
+        )
+        .unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        // Modify only the test files so we exercise the single-pass `--changed` path.
+        fs::write(
+            repo_root.join("tests/scoped/nested/test_a.py"),
+            "def test_1(): pass\ndef test_2(): pass\n# changed\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_root.join("tests/func_only/test_b.py"),
+            "def test_1(): pass\ndef test_2(): pass\n# changed\n",
+        )
+        .unwrap();
+
+        let cache_file = repo_root.join(".fast-pytest-cache.json");
+        let tests = discover_changed_tests(&repo_root, &[], &[], None, &cache_file)
+            .expect("changed tests");
+        let by_key: BTreeMap<&str, bool> = tests
+            .iter()
+            .map(|t| (t.key.as_str(), t.split_safe))
+            .collect();
+
+        assert_eq!(by_key.get("tests/scoped/nested/test_a.py"), Some(&false));
+        assert_eq!(by_key.get("tests/func_only/test_b.py"), Some(&true));
     }
 }
