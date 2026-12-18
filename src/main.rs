@@ -23,14 +23,17 @@ use cache::{
 use changed::discover_changed_tests;
 use discovery::discover_test_files;
 use planner::{
-    build_plan_with_options, choose_worker_count_with_split, JobsSource, SplitOptions,
-    DEFAULT_SPLIT_THRESHOLD,
+    build_plan_with_options, choose_worker_count_with_split, ExecutionPlan, JobsSource,
+    SplitOptions, DEFAULT_SPLIT_THRESHOLD,
 };
 use process::is_cancelled;
 use pytest_config::load_fast_pytest_config;
 use reports::{extract_coverage_config, extract_junitxml_arg};
-use runner::{has_fail_fast_flag, run_plan, PytestCmd, RunConfig, RunOutcome, ShardResult};
-use scheduler::{resolve_scheduler_mode, SchedulerMode};
+use runner::{
+    dynamic_plan_fallback, has_fail_fast_flag, resolve_dynamic_dispatch, run_plan, DynamicDispatch,
+    PytestCmd, RunConfig, RunOutcome, ShardResult,
+};
+use scheduler::{resolve_scheduler_mode, SchedulerMode, SchedulerSelection};
 
 #[derive(Debug)]
 struct CliOptions {
@@ -128,61 +131,42 @@ fn run() -> Result<ExitCode, String> {
     let plan_ms = plan_start.elapsed().as_secs_f64() * 1000.0;
     let scheduler_selection = resolve_scheduler_mode(opts.scheduler, &tests, &timing_cache, &plan);
 
-    let split_note = if plan.split_files > 0 {
-        format!(
-            " ({} split into {} tests)",
-            plan.split_files, plan.split_test_count
-        )
+    let mut resolved_pytest_cmd = opts.pytest_cmd;
+    let dynamic_fallback = if scheduler_selection.mode == SchedulerMode::Dynamic {
+        if let Some(reason) = dynamic_plan_fallback(&plan) {
+            Some(reason)
+        } else {
+            let cmd = resolved_pytest_cmd.get_or_insert_with(|| detect_pytest_cmd(&opts.root));
+            match resolve_dynamic_dispatch(scheduler_selection.mode, &plan, cmd) {
+                DynamicDispatch::Enabled(_) => None,
+                DynamicDispatch::Fallback(reason) => Some(reason),
+                DynamicDispatch::NotRequested => None,
+            }
+        }
     } else {
-        String::new()
+        None
     };
+    let dynamic_enabled =
+        scheduler_selection.mode == SchedulerMode::Dynamic && dynamic_fallback.is_none();
 
     println!(
-        "fast-pytest: planned {} test file(s){split_note} into {} parallel shard(s){} in {:.1} ms",
-        tests.len(),
-        plan.parallel_buckets.len(),
-        if plan.serial_files.is_empty() {
-            String::new()
-        } else {
-            format!(" + {} serial file(s)", plan.serial_files.len())
-        },
-        plan_ms
+        "{}",
+        format_plan_summary(tests.len(), &plan, dynamic_enabled, plan_ms)
     );
 
     if opts.dry_run || opts.verbose {
         println!("  workers: {}", worker_selection.describe());
-        println!("  scheduler: {}", scheduler_selection.describe());
-        for b in &plan.parallel_buckets {
-            let unit_label = if b.files.iter().any(|f| f.contains("::")) {
-                "items"
-            } else {
-                "files"
-            };
-            println!(
-                "  shard-{} ({} {unit_label}, est {:.2}s, affinity: {}):",
-                b.id,
-                b.files.len(),
-                b.estimated_secs,
-                b.affinity_groups.join(", ")
-            );
-            for f in &b.files {
-                println!("    - {f}");
-            }
-        }
-        if !plan.serial_files.is_empty() {
-            println!("  serial ({} files):", plan.serial_files.len());
-            for f in &plan.serial_files {
-                println!("    - {f}");
-            }
-        }
+        println!(
+            "  scheduler: {}",
+            format_scheduler_description(&scheduler_selection, dynamic_fallback)
+        );
+        print!("{}", format_plan_details(&plan, dynamic_enabled));
         if opts.dry_run {
             return Ok(ExitCode::SUCCESS);
         }
     }
 
-    let pytest_cmd = opts
-        .pytest_cmd
-        .unwrap_or_else(|| detect_pytest_cmd(&opts.root));
+    let pytest_cmd = resolved_pytest_cmd.unwrap_or_else(|| detect_pytest_cmd(&opts.root));
 
     let (forwarded_junit, after_junit_args) = extract_junitxml_arg(&opts.extra_pytest_args);
     let junit_output = opts
@@ -200,7 +184,11 @@ fn run() -> Result<ExitCode, String> {
         junit_output,
         coverage,
         fail_fast,
-        scheduler: scheduler_selection.mode,
+        scheduler: if dynamic_enabled {
+            SchedulerMode::Dynamic
+        } else {
+            SchedulerMode::Static
+        },
     };
 
     let verbose = opts.verbose;
@@ -237,6 +225,107 @@ fn run() -> Result<ExitCode, String> {
     }
 
     Ok(ExitCode::from(summary.outcome.exit_code()))
+}
+
+fn format_scheduler_description(
+    selection: &SchedulerSelection,
+    fallback_reason: Option<&str>,
+) -> String {
+    match fallback_reason {
+        Some(reason) if selection.reason == "explicit" || selection.reason.is_empty() => {
+            format!("static (fallback from dynamic: {reason})")
+        }
+        Some(reason) => {
+            format!(
+                "static (fallback from dynamic: {reason}; {})",
+                selection.reason
+            )
+        }
+        None => selection.describe(),
+    }
+}
+
+fn format_plan_summary(
+    file_count: usize,
+    plan: &ExecutionPlan,
+    dynamic_enabled: bool,
+    plan_ms: f64,
+) -> String {
+    let split_note = if plan.split_files > 0 {
+        format!(
+            " ({} split into {} tests)",
+            plan.split_files, plan.split_test_count
+        )
+    } else {
+        String::new()
+    };
+    let parallel_note = if dynamic_enabled {
+        format!("across {} dynamic worker(s)", plan.parallel_buckets.len())
+    } else {
+        format!("into {} parallel shard(s)", plan.parallel_buckets.len())
+    };
+    let serial_note = if plan.serial_files.is_empty() {
+        String::new()
+    } else {
+        format!(" + {} serial file(s)", plan.serial_files.len())
+    };
+    format!(
+        "fast-pytest: planned {file_count} test file(s){split_note} {parallel_note}{serial_note} in {plan_ms:.1} ms"
+    )
+}
+
+fn format_plan_details(plan: &ExecutionPlan, dynamic_enabled: bool) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    if dynamic_enabled {
+        let unit_label = if plan.work_units.iter().any(|u| u.target.contains("::")) {
+            "items"
+        } else {
+            "files"
+        };
+        let _ = writeln!(
+            out,
+            "  work queue ({} {unit_label} across {} dynamic workers, LPT order; pulled at runtime):",
+            plan.work_units.len(),
+            plan.parallel_buckets.len()
+        );
+        for unit in &plan.work_units {
+            let _ = writeln!(
+                out,
+                "    - {} (est {:.2}s, affinity: {})",
+                unit.target,
+                unit.estimated_secs,
+                unit.affinity_summary()
+            );
+        }
+    } else {
+        for b in &plan.parallel_buckets {
+            let unit_label = if b.files.iter().any(|f| f.contains("::")) {
+                "items"
+            } else {
+                "files"
+            };
+            let _ = writeln!(
+                out,
+                "  shard-{} ({} {unit_label}, est {:.2}s, affinity: {}):",
+                b.id,
+                b.files.len(),
+                b.estimated_secs,
+                b.affinity_groups.join(", ")
+            );
+            for f in &b.files {
+                let _ = writeln!(out, "    - {f}");
+            }
+        }
+    }
+    if !plan.serial_files.is_empty() {
+        let _ = writeln!(out, "  serial ({} files):", plan.serial_files.len());
+        for f in &plan.serial_files {
+            let _ = writeln!(out, "    - {f}");
+        }
+    }
+    out
 }
 
 fn print_shard_result(sr: &ShardResult, verbose: bool) {
@@ -1014,5 +1103,108 @@ pytest = "python -m pytest"
             err.contains("invalid --scheduler"),
             "unexpected error: {err}"
         );
+    }
+
+    fn make_sample_plan() -> ExecutionPlan {
+        ExecutionPlan {
+            parallel_buckets: vec![
+                planner::Bucket {
+                    id: 0,
+                    files: vec!["tests/test_a.py".to_string()],
+                    estimated_secs: 2.0,
+                    affinity_groups: vec!["pandas".to_string()],
+                },
+                planner::Bucket {
+                    id: 1,
+                    files: vec!["tests/test_b.py".to_string(), "tests/test_c.py".to_string()],
+                    estimated_secs: 1.5,
+                    affinity_groups: vec!["pure-unit".to_string()],
+                },
+            ],
+            work_units: vec![
+                planner::WorkUnit {
+                    target: "tests/test_a.py".to_string(),
+                    estimated_secs: 2.0,
+                    affinity_imports: vec!["pandas".to_string()],
+                    conftest_dir: String::new(),
+                },
+                planner::WorkUnit {
+                    target: "tests/test_b.py".to_string(),
+                    estimated_secs: 1.0,
+                    affinity_imports: Vec::new(),
+                    conftest_dir: "tests".to_string(),
+                },
+                planner::WorkUnit {
+                    target: "tests/test_c.py".to_string(),
+                    estimated_secs: 0.5,
+                    affinity_imports: Vec::new(),
+                    conftest_dir: String::new(),
+                },
+            ],
+            serial_files: vec!["tests/test_serial.py".to_string()],
+            split_files: 0,
+            split_test_count: 0,
+        }
+    }
+
+    #[test]
+    fn format_scheduler_description_should_include_fallback_and_auto_reason() {
+        let explicit_dyn = SchedulerSelection {
+            mode: SchedulerMode::Dynamic,
+            reason: "explicit".to_string(),
+        };
+        assert_eq!(
+            format_scheduler_description(&explicit_dyn, None),
+            "dynamic (explicit)"
+        );
+        assert_eq!(
+            format_scheduler_description(&explicit_dyn, Some("non-Python pytest command")),
+            "static (fallback from dynamic: non-Python pytest command)"
+        );
+
+        let auto_dyn = SchedulerSelection {
+            mode: SchedulerMode::Dynamic,
+            reason: "auto: 0/3 parallel files cached (<80%)".to_string(),
+        };
+        assert_eq!(
+            format_scheduler_description(&auto_dyn, Some("only 1 parallel worker")),
+            "static (fallback from dynamic: only 1 parallel worker; auto: 0/3 parallel files cached (<80%))"
+        );
+    }
+
+    #[test]
+    fn format_plan_summary_and_details_should_show_work_queue_in_dynamic_mode() {
+        let plan = make_sample_plan();
+        let summary = format_plan_summary(4, &plan, true, 1.2);
+        assert_eq!(
+            summary,
+            "fast-pytest: planned 4 test file(s) across 2 dynamic worker(s) + 1 serial file(s) in 1.2 ms"
+        );
+
+        let details = format_plan_details(&plan, true);
+        assert!(details.contains(
+            "work queue (3 files across 2 dynamic workers, LPT order; pulled at runtime):"
+        ));
+        assert!(details.contains("- tests/test_a.py (est 2.00s, affinity: pandas)"));
+        assert!(details.contains("- tests/test_b.py (est 1.00s, affinity: conftest:tests)"));
+        assert!(details.contains("- tests/test_c.py (est 0.50s, affinity: pure-unit)"));
+        assert!(details.contains("serial (1 files):"));
+        assert!(!details.contains("shard-0"));
+    }
+
+    #[test]
+    fn format_plan_summary_and_details_should_show_shards_in_static_mode() {
+        let plan = make_sample_plan();
+        let summary = format_plan_summary(4, &plan, false, 1.2);
+        assert_eq!(
+            summary,
+            "fast-pytest: planned 4 test file(s) into 2 parallel shard(s) + 1 serial file(s) in 1.2 ms"
+        );
+
+        let details = format_plan_details(&plan, false);
+        assert!(details.contains("shard-0 (1 files, est 2.00s, affinity: pandas):"));
+        assert!(details.contains("shard-1 (2 files, est 1.50s, affinity: pure-unit):"));
+        assert!(details.contains("serial (1 files):"));
+        assert!(!details.contains("work queue"));
     }
 }

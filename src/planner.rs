@@ -235,6 +235,9 @@ fn predicted_wall_time(
     parallel_work + startup_cost
 }
 
+/// Maximum number of import names displayed in affinity summaries before collapsing the rest.
+const MAX_DISPLAY_IMPORTS: usize = 5;
+
 /// A single schedulable test unit (file path or split pytest node ID) with its
 /// estimated duration and static import/conftest affinity metadata.
 #[derive(Debug, Clone, PartialEq)]
@@ -243,6 +246,33 @@ pub struct WorkUnit {
     pub estimated_secs: f64,
     pub affinity_imports: Vec<String>,
     pub conftest_dir: String,
+}
+
+impl WorkUnit {
+    /// Human-readable affinity tag matching bucket summary conventions.
+    pub fn affinity_summary(&self) -> String {
+        if !self.affinity_imports.is_empty() {
+            let summary: Vec<&str> = self
+                .affinity_imports
+                .iter()
+                .take(MAX_DISPLAY_IMPORTS)
+                .map(String::as_str)
+                .collect();
+            let extra = self
+                .affinity_imports
+                .len()
+                .saturating_sub(MAX_DISPLAY_IMPORTS);
+            if extra > 0 {
+                let overflow = format!("+{extra} more");
+                return format!("{}, {overflow}", summary.join(", "));
+            }
+            return summary.join(", ");
+        }
+        if !self.conftest_dir.is_empty() {
+            return format!("conftest:{}", self.conftest_dir);
+        }
+        "pure-unit".to_string()
+    }
 }
 
 /// A single parallel shard of test files to execute in one Python process.
@@ -512,8 +542,6 @@ fn summarize_affinity(
     import_counts: &BTreeMap<&str, usize>,
     conftest_dirs: &HashSet<&str>,
 ) -> Vec<String> {
-    const MAX_DISPLAY_IMPORTS: usize = 5;
-
     if !import_counts.is_empty() {
         let mut ranked: Vec<(&str, usize)> = import_counts
             .iter()
@@ -919,5 +947,40 @@ mod tests {
             "expected auto-tuning to scale past 1 worker for splittable outlier file, got {}",
             sel.jobs
         );
+    }
+
+    #[test]
+    fn work_unit_affinity_summary_should_cap_imports_and_fallback_to_conftest_or_pure_unit() {
+        let many_imports = WorkUnit {
+            target: "tests/test_a.py".to_string(),
+            estimated_secs: 1.0,
+            affinity_imports: vec![
+                "a".to_string(),
+                "b".to_string(),
+                "c".to_string(),
+                "d".to_string(),
+                "e".to_string(),
+                "f".to_string(),
+                "g".to_string(),
+            ],
+            conftest_dir: "tests".to_string(),
+        };
+        assert_eq!(many_imports.affinity_summary(), "a, b, c, d, e, +2 more");
+
+        let conftest_only = WorkUnit {
+            target: "tests/sub/test_b.py".to_string(),
+            estimated_secs: 0.5,
+            affinity_imports: Vec::new(),
+            conftest_dir: "tests/sub".to_string(),
+        };
+        assert_eq!(conftest_only.affinity_summary(), "conftest:tests/sub");
+
+        let pure = WorkUnit {
+            target: "tests/test_c.py".to_string(),
+            estimated_secs: 0.1,
+            affinity_imports: Vec::new(),
+            conftest_dir: String::new(),
+        };
+        assert_eq!(pure.affinity_summary(), "pure-unit");
     }
 }

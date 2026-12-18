@@ -668,6 +668,64 @@ def test_fast_{i}():
         write_file(dyn_cache_path, stale_cache_json)
         write_file(static_cache_path, stale_cache_json)
 
+        res_dyn_dry = run_cmd(
+            [
+                str(binary),
+                "-j",
+                "2",
+                "--scheduler=dynamic",
+                "--cache-file",
+                str(dyn_cache_path),
+                "--pytest",
+                pytest_override,
+                "--dry-run",
+            ],
+            dyn_repo,
+        )
+        assert "across 2 dynamic worker(s)" in res_dyn_dry.stdout, res_dyn_dry.stdout
+        assert "scheduler: dynamic" in res_dyn_dry.stdout, res_dyn_dry.stdout
+        assert "work queue (6 files across 2 dynamic workers" in res_dyn_dry.stdout, (
+            res_dyn_dry.stdout
+        )
+        assert "shard-0" not in res_dyn_dry.stdout, res_dyn_dry.stdout
+
+        res_dyn_wrapper_dry = run_cmd(
+            [
+                str(binary),
+                "-j",
+                "2",
+                "--scheduler=dynamic",
+                "--cache-file",
+                str(dyn_cache_path),
+                "--pytest",
+                "custom-pytest-wrapper",
+                "--dry-run",
+            ],
+            dyn_repo,
+        )
+        assert (
+            "scheduler: static (fallback from dynamic: non-Python pytest command)"
+            in res_dyn_wrapper_dry.stdout
+        ), res_dyn_wrapper_dry.stdout
+        assert "shard-0" in res_dyn_wrapper_dry.stdout, res_dyn_wrapper_dry.stdout
+
+        res_dyn_single_dry = run_cmd(
+            [
+                str(binary),
+                "-j",
+                "1",
+                "--scheduler=dynamic",
+                "--cache-file",
+                str(dyn_cache_path),
+                "--dry-run",
+            ],
+            dyn_repo,
+        )
+        assert (
+            "scheduler: static (fallback from dynamic: only 1 parallel worker)"
+            in res_dyn_single_dry.stdout
+        ), res_dyn_single_dry.stdout
+
         t_dyn_start = time.monotonic()
         res_dyn = run_cmd(
             [

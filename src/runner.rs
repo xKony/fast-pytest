@@ -17,7 +17,49 @@ use crate::reports::{
     TestCounts,
 };
 use crate::scheduler::SchedulerMode;
-use crate::worker::{resolve_python_worker_cmd, run_dynamic_pool};
+use crate::worker::{resolve_python_worker_cmd, run_dynamic_pool, PythonWorkerCmd};
+
+/// Outcome of checking whether dynamic work-stealing can run for a plan and pytest command.
+#[derive(Debug)]
+pub enum DynamicDispatch {
+    /// Dynamic work-stealing pool will run using this resolved Python command.
+    Enabled(PythonWorkerCmd),
+    /// Dynamic mode was selected, but degrades to static sharding for the given reason.
+    Fallback(&'static str),
+    /// Static sharding was selected directly.
+    NotRequested,
+}
+
+/// Check plan-level preconditions for dynamic work-stealing before probing `pytest_cmd`.
+pub fn dynamic_plan_fallback(plan: &ExecutionPlan) -> Option<&'static str> {
+    let parallel_count = plan.parallel_buckets.len();
+    if parallel_count <= 1 {
+        Some("only 1 parallel worker")
+    } else if plan.work_units.len() <= parallel_count {
+        Some("at most 1 work unit per worker")
+    } else {
+        None
+    }
+}
+
+/// Determine whether dynamic work-stealing will execute for `plan` and `pytest_cmd`,
+/// returning a fallback reason when it must degrade to static sharding.
+pub fn resolve_dynamic_dispatch(
+    scheduler: SchedulerMode,
+    plan: &ExecutionPlan,
+    pytest_cmd: &PytestCmd,
+) -> DynamicDispatch {
+    if scheduler != SchedulerMode::Dynamic {
+        return DynamicDispatch::NotRequested;
+    }
+    if let Some(reason) = dynamic_plan_fallback(plan) {
+        return DynamicDispatch::Fallback(reason);
+    }
+    match resolve_python_worker_cmd(pytest_cmd) {
+        Some(python_cmd) => DynamicDispatch::Enabled(python_cmd),
+        None => DynamicDispatch::Fallback("non-Python pytest command"),
+    }
+}
 
 /// Non-empty command specification for invoking pytest.
 #[derive(Debug, Clone)]
@@ -267,16 +309,9 @@ where
     let mut acc = RunAccumulator::with_capacity(total_shards);
 
     if parallel_count > 0 {
-        let dynamic_python = if config.scheduler == SchedulerMode::Dynamic
-            && parallel_count > 1
-            && plan.work_units.len() > parallel_count
+        if let DynamicDispatch::Enabled(python_cmd) =
+            resolve_dynamic_dispatch(config.scheduler, plan, &config.pytest_cmd)
         {
-            resolve_python_worker_cmd(&config.pytest_cmd)
-        } else {
-            None
-        };
-
-        if let Some(python_cmd) = dynamic_python {
             let (worker_results, worker_failed) = run_dynamic_pool(
                 &plan.work_units,
                 parallel_count,
@@ -1318,5 +1353,78 @@ def main(args):
         assert!(acc.updated_timings.contains_key("tests/test_a.py"));
         assert!(!acc.updated_timings.contains_key("tests/test_b.py"));
         assert_eq!(acc.startup_overheads, vec![0.1]);
+    }
+
+    fn make_plan(parallel_workers: usize, unit_count: usize) -> ExecutionPlan {
+        let work_units = (0..unit_count)
+            .map(|i| crate::planner::WorkUnit {
+                target: format!("tests/test_{i}.py"),
+                estimated_secs: 1.0,
+                affinity_imports: Vec::new(),
+                conftest_dir: String::new(),
+            })
+            .collect();
+        let parallel_buckets = (0..parallel_workers)
+            .map(|id| Bucket {
+                id,
+                files: vec![format!("tests/test_{id}.py")],
+                estimated_secs: 1.0,
+                affinity_groups: vec!["pure-unit".to_string()],
+            })
+            .collect();
+        ExecutionPlan {
+            parallel_buckets,
+            work_units,
+            serial_files: Vec::new(),
+            split_files: 0,
+            split_test_count: 0,
+        }
+    }
+
+    #[test]
+    fn resolve_dynamic_dispatch_should_report_not_requested_for_static_mode() {
+        let plan = make_plan(2, 4);
+        let cmd = PytestCmd::new("python", vec!["-m".to_string(), "pytest".to_string()]);
+        assert!(matches!(
+            resolve_dynamic_dispatch(SchedulerMode::Static, &plan, &cmd),
+            DynamicDispatch::NotRequested
+        ));
+    }
+
+    #[test]
+    fn resolve_dynamic_dispatch_should_report_fallback_for_single_worker_or_few_units() {
+        let cmd = PytestCmd::new("python", vec!["-m".to_string(), "pytest".to_string()]);
+
+        let single_worker = make_plan(1, 4);
+        assert!(matches!(
+            resolve_dynamic_dispatch(SchedulerMode::Dynamic, &single_worker, &cmd),
+            DynamicDispatch::Fallback("only 1 parallel worker")
+        ));
+
+        let one_unit_per_worker = make_plan(2, 2);
+        assert!(matches!(
+            resolve_dynamic_dispatch(SchedulerMode::Dynamic, &one_unit_per_worker, &cmd),
+            DynamicDispatch::Fallback("at most 1 work unit per worker")
+        ));
+    }
+
+    #[test]
+    fn resolve_dynamic_dispatch_should_report_fallback_for_non_python_wrapper() {
+        let plan = make_plan(2, 4);
+        let wrapper = PytestCmd::new("custom-pytest-wrapper", Vec::new());
+        assert!(matches!(
+            resolve_dynamic_dispatch(SchedulerMode::Dynamic, &plan, &wrapper),
+            DynamicDispatch::Fallback("non-Python pytest command")
+        ));
+    }
+
+    #[test]
+    fn resolve_dynamic_dispatch_should_enable_for_python_module_pytest() {
+        let plan = make_plan(2, 4);
+        let cmd = PytestCmd::new("python", vec!["-m".to_string(), "pytest".to_string()]);
+        assert!(matches!(
+            resolve_dynamic_dispatch(SchedulerMode::Dynamic, &plan, &cmd),
+            DynamicDispatch::Enabled(_)
+        ));
     }
 }
