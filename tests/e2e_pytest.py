@@ -278,6 +278,19 @@ cache_file = ".cache/custom-timings.json"
         custom_timings = json.loads(custom_cache.read_text(encoding="utf-8"))
         assert "tests/test_pattern_serial.py" in custom_timings
 
+        write_file(
+            repo / "pyproject.toml",
+            """[tool.fast-pytest]
+job = 2
+jobs = 2
+""",
+        )
+        res_warn = run_cmd([str(binary), "--dry-run"], repo)
+        assert (
+            "fast-pytest: warning: unknown [tool.fast-pytest] key 'job'"
+            in res_warn.stderr
+        ), res_warn.stderr
+
         # Restore clean git state after pyproject.toml test
         (repo / "tests" / "test_pattern_serial.py").unlink()
         run_cmd(["git", "checkout", "--", "pyproject.toml"], repo)

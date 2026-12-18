@@ -25,17 +25,34 @@ pub struct FastPytestConfig {
 }
 
 /// Load `[tool.fast-pytest]` settings from `<root>/pyproject.toml`, if present.
+///
+/// Emits a non-fatal warning to stderr for unrecognized keys to catch typos while
+/// keeping configs forward-compatible across `fast-pytest` versions.
 pub fn load_fast_pytest_config(root: &Path) -> Result<FastPytestConfig, String> {
     let Ok(text) = fs::read_to_string(root.join("pyproject.toml")) else {
         return Ok(FastPytestConfig::default());
     };
-    parse_fast_pytest_config(&text)
+    let (cfg, warnings) = parse_fast_pytest_config_with_warnings(&text)?;
+    for warning in warnings {
+        eprintln!("fast-pytest: warning: {warning}");
+    }
+    Ok(cfg)
 }
 
 /// Parse `[tool.fast-pytest]` settings from `pyproject.toml` text.
+#[cfg(test)]
 pub fn parse_fast_pytest_config(content: &str) -> Result<FastPytestConfig, String> {
+    parse_fast_pytest_config_with_warnings(content).map(|(cfg, _)| cfg)
+}
+
+/// Parse `[tool.fast-pytest]` settings from `pyproject.toml` text and collect
+/// non-fatal warnings for unrecognized keys.
+pub fn parse_fast_pytest_config_with_warnings(
+    content: &str,
+) -> Result<(FastPytestConfig, Vec<String>), String> {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut cfg = FastPytestConfig::default();
+    let mut warnings = Vec::new();
     let mut in_section = false;
     let mut reading_serial_array = false;
     let mut array_buf = String::new();
@@ -168,11 +185,24 @@ pub fn parse_fast_pytest_config(content: &str) -> Result<FastPytestConfig, Strin
                 })?;
                 cfg.scheduler = Some(mode);
             }
-            _ => {}
+            _ => {
+                warnings.push(format!("unknown [tool.fast-pytest] key '{key}'"));
+            }
         }
     }
 
-    Ok(cfg)
+    Ok((cfg, warnings))
+}
+
+fn unescape_toml_basic_char(escaped: char) -> char {
+    match escaped {
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        '\\' => '\\',
+        '"' => '"',
+        other => other,
+    }
 }
 
 fn parse_toml_string_value(raw: &str) -> Option<String> {
@@ -196,7 +226,7 @@ fn parse_toml_string_value(raw: &str) -> Option<String> {
     while let Some(c) = chars.next() {
         if c == '\\' {
             if let Some(next_c) = chars.next() {
-                out.push(next_c);
+                out.push(unescape_toml_basic_char(next_c));
             }
         } else {
             out.push(c);
@@ -417,7 +447,7 @@ fn parse_toml_string_list(raw: &str) -> Vec<String> {
             while let Some(c) = chars.next() {
                 if c == '\\' && quote == '"' {
                     if let Some(next_c) = chars.next() {
-                        item.push(next_c);
+                        item.push(unescape_toml_basic_char(next_c));
                     }
                 } else if c == quote {
                     break;
@@ -565,5 +595,43 @@ junit-xml = "out.xml"
 
         let bad_sched = "[tool.fast-pytest]\nscheduler = \"round-robin\"\n";
         assert!(parse_fast_pytest_config(bad_sched).is_err());
+    }
+
+    #[test]
+    fn parse_fast_pytest_config_with_warnings_should_report_unknown_keys() {
+        let toml = r#"
+[tool.fast-pytest]
+job = 4
+split_treshold = 1.5
+jobs = 2
+"#;
+        let (cfg, warnings) =
+            parse_fast_pytest_config_with_warnings(toml).expect("unknown keys remain non-fatal");
+        assert_eq!(cfg.jobs, Some(2));
+        assert_eq!(
+            warnings,
+            vec![
+                "unknown [tool.fast-pytest] key 'job'".to_string(),
+                "unknown [tool.fast-pytest] key 'split_treshold'".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_toml_string_value_should_decode_standard_escapes_and_preserve_literal_strings() {
+        assert_eq!(
+            parse_toml_string_value(r#""a\nb\rc\td\\e\"f""#).as_deref(),
+            Some("a\nb\rc\td\\e\"f")
+        );
+        assert_eq!(
+            parse_toml_string_value(r#"'a\nb\tc\\d'"#).as_deref(),
+            Some(r"a\nb\tc\\d")
+        );
+    }
+
+    #[test]
+    fn parse_toml_string_list_should_decode_standard_escapes_in_basic_strings() {
+        let list = parse_toml_string_list(r#"["a\nb", "c\td", "e\rf", "g\"h\\i", 'j\nk']"#);
+        assert_eq!(list, vec!["a\nb", "c\td", "e\rf", "g\"h\\i", r"j\nk"]);
     }
 }
