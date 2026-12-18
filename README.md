@@ -12,7 +12,7 @@ On Windows, `pytest-xdist` often feels slower than expected because it spawns N 
 | --- | --- | --- | --- |
 | Test discovery | Python (1×) | Python (N× full collection) | Rust static scan (~15 ms, 0 Python) |
 | Heavy imports (`pandas`, `polars`, etc.) | 1× | N× (every worker imports all) | Grouped by import affinity |
-| Duration balancing across workers | N/A | Dynamic per-test queue | Cached per-file LPT scheduling |
+| Duration balancing across workers | N/A | Dynamic per-test queue | Auto: micro-batched dynamic (cold/skewed) or LPT static (warm) |
 | Shared-file / fixed-port tests | Safe | Needs manual `-m` split | Built-in `@pytest.mark.serial` lane |
 | Run only affected tests (`--changed`) | No | No | Yes (`.py` imports + `.xlsx`/fixture files) |
 
@@ -21,6 +21,7 @@ On Windows, `pytest-xdist` often feels slower than expected because it spawns N 
 - Discovers test files in Rust while respecting `testpaths` and `norecursedirs` in `pytest.ini`, `pyproject.toml`, `tox.ini`, or `setup.cfg`.
 - Groups files by nearest `conftest.py` and third-party imports so heavy-import tests stay together and unit-test workers stay light.
 - Saves per-file durations and smoothed per-worker startup overhead from JUnit XML to `.fast-pytest-cache.json`, packing future runs with Longest Processing Time (LPT) scheduling and auto-tuning the default worker count when `-j` is not specified.
+- Automatically selects the scheduler (`--scheduler auto`, default): uses persistent warm Python workers with guided, affinity-matched micro-batching (`dynamic`) when the timing cache is cold, partial (`<80%`), or skewed (`>1.25x`), and switches to zero-overhead static pre-assigned shards (`static`) when warm cache coverage is high and shards are balanced. Override anytime with `--scheduler dynamic|static`, `--dynamic`, or `--static`.
 - Runs tests marked `@pytest.mark.serial` or matched by `--serial-pattern` sequentially after the parallel shards finish, avoiding file-lock collisions (`WinError 32`) or fixed-port conflicts.
 - Passes `PYTEST_SHARD_ID` and `PYTEST_SHARD_COUNT` to every worker.
 - Supports `--changed` and `--base <REF>`, tracing `git status` / `git diff` through a static dotted + relative Python import graph (plus non-Python fixture/reference files like `.xlsx`, `.csv`, `.json` via exact filenames, f-string/template patterns, helper imports, and directory-glob fallback) to run only affected test files.
@@ -29,7 +30,7 @@ On Windows, `pytest-xdist` often feels slower than expected because it spawns N 
 - Aggregates total `passed / failed / skipped / xfailed / errors` counts across all shards in the final summary.
 - Merges per-shard JUnit XML reports when `--junitxml <PATH>` is passed (either directly or after `--`), and automatically isolates `COVERAGE_FILE` per shard and combines coverage reports when `--cov` (`pytest-cov`) is passed.
 - Cancels sibling parallel shards (and skips the serial lane) on the first failure when `-x`, `--exitfirst`, or `--maxfail=1` is passed.
-- Supports project defaults under `[tool.fast-pytest]` in `pyproject.toml` (`jobs`, `serial_patterns`, `cache_file`, `no_cache`, `junitxml`, `pytest`).
+- Supports project defaults under `[tool.fast-pytest]` in `pyproject.toml` (`jobs`, `serial_patterns`, `cache_file`, `no_cache`, `junitxml`, `pytest`, `split_outliers`, `split_threshold`, `scheduler`).
 
 ## Install
 
@@ -84,6 +85,10 @@ fast-pytest --base main
 # Force matching files into the serial lane
 fast-pytest --serial-pattern "*excel*" --serial-pattern "tests/db/*"
 
+# Override scheduler mode (default: auto)
+fast-pytest --scheduler dynamic
+fast-pytest --static
+
 # Forward extra flags to pytest after `--`
 fast-pytest -j 4 -- -q --maxfail=1
 ```
@@ -120,20 +125,20 @@ The generator (`bench/generate_excel_suite.py`) creates 22 real `.xlsx` workbook
 - 12 `openpyxl` golden-reference verification files (132 tests)
 - 2 `@pytest.mark.serial` shared-workbook export files (8 tests)
 
-Measured on Windows (Python 3.13 `.venv`, all 1,000 tests passing):
+Measured on Windows (Python 3.13 `.venv`, all 1,000 tests passing, `--scheduler auto`):
 
 | Runner | Wall Time | Speedup vs Sequential |
 | --- | ---: | ---: |
-| `pytest` (sequential, 1,000 tests) | 19.44s | 1.00x |
-| `pytest-xdist -n 4` (`-m "not serial"` + `-m serial`) | 12.31s | 1.58x |
-| `pytest-xdist -n 8` (`-m "not serial"` + `-m serial`) | 13.61s | 1.43x |
-| `fast-pytest -j 4` (cold, no cache) | 15.46s | 1.26x |
-| `fast-pytest -j 4` (warm cache) | 10.29s | 1.89x |
-| `fast-pytest -j 8` (warm cache) | 9.32s | 2.09x |
-| `fast-pytest --changed` (`bizapp/polars_pipeline.py` edited) | 5.59s | 3.48x |
-| `fast-pytest --changed` (`bizapp/rules.py` edited) | 1.63s | 11.93x |
+| `pytest` (sequential, 1,000 tests) | 48.06s | 1.00x |
+| `pytest-xdist -n 4` (`-m "not serial"` + `-m serial`) | 29.78s | 1.61x |
+| `pytest-xdist -n 8` (`-m "not serial"` + `-m serial`) | 27.41s | 1.75x |
+| `fast-pytest -j 4` (cold, auto → dynamic micro-batched) | 27.40s | 1.75x |
+| `fast-pytest -j 4` (warm cache, auto → static) | 25.59s | 1.88x |
+| `fast-pytest -j 8` (warm cache, auto → static) | 19.16s | 2.51x |
+| `fast-pytest --changed` (`bizapp/polars_pipeline.py` edited) | 13.13s | 3.66x |
+| `fast-pytest --changed` (`bizapp/rules.py` edited) | 3.83s | 12.55x |
 
-Notice how `pytest-xdist` actually gets *slower* going from `-n 4` (12.31s) to `-n 8` (13.61s) because every worker collects the full suite and imports `pandas`, `polars`, and `openpyxl`, whereas warm-cached `fast-pytest` balances shards to within ~50ms of each other and drops to 9.32s at `-j 8` (and handles `@pytest.mark.serial` automatically without a separate pass).
+Notice how `fast-pytest -j 4` beats `pytest-xdist -n 4` (27.40s vs 29.78s) even on a cold cache via affinity-matched micro-batched dynamic workers, and on a warm cache switches automatically to static LPT shards — cutting `-j 8` down to 19.16s (2.51x, vs 27.41s for `pytest-xdist -n 8`) while handling `@pytest.mark.serial` automatically without a separate pass. On the same machine state, explicit `--scheduler dynamic` also improved from 33.19s → 27.62s at `-j 4` and 28.90s → 22.68s at `-j 8` (cold `-j 4` improved from 42.13s → 26.84s).
 
 ### Included synthetic suite
 

@@ -474,6 +474,7 @@ fn run_persistent_worker(
         .map(|_| temp_dir.join(format!("coverage-w{worker_id}")));
     let mut failed_files = HashSet::new();
     let mut completed_units = 0usize;
+    let mut batch_seq = 0usize;
     let mut aborted = false;
 
     loop {
@@ -487,36 +488,39 @@ fn run_persistent_worker(
             break;
         }
 
-        let next_unit = {
+        let batch = {
             let mut guard = queue
                 .lock()
                 .map_err(|_| format!("{worker_label}: work queue lock poisoned"))?;
-            guard.pop_next(worker_id)
+            guard.pop_batch(worker_id)
         };
-        let Some(unit) = next_unit else {
+        if batch.is_empty() {
             let _ = writeln!(stdin, r#"{{"cmd":"shutdown"}}"#);
             let _ = stdin.flush();
             drop(stdin);
             let _ = child.wait();
             break;
-        };
+        }
 
-        let unit_seq = completed_units;
-        let out_path = temp_dir.join(format!("out-w{worker_id}-u{unit_seq}.txt"));
-        let err_path = temp_dir.join(format!("err-w{worker_id}-u{unit_seq}.txt"));
-        let unit_junit_path = temp_dir.join(format!("junit-w{worker_id}-u{unit_seq}.xml"));
+        let batch_targets: Vec<String> = batch.into_iter().map(|u| u.target).collect();
+        let current_seq = batch_seq;
+        batch_seq += 1;
+        let out_path = temp_dir.join(format!("out-w{worker_id}-u{current_seq}.txt"));
+        let err_path = temp_dir.join(format!("err-w{worker_id}-u{current_seq}.txt"));
+        let unit_junit_path = temp_dir.join(format!("junit-w{worker_id}-u{current_seq}.xml"));
 
-        let mut pytest_args =
-            Vec::with_capacity(python_cmd.extra_pytest_args.len() + config.extra_args.len() + 3);
+        let mut pytest_args = Vec::with_capacity(
+            python_cmd.extra_pytest_args.len() + config.extra_args.len() + batch_targets.len() + 2,
+        );
         pytest_args.extend(python_cmd.extra_pytest_args.iter().cloned());
         if collect_junit {
             pytest_args.push(format!("--junitxml={}", unit_junit_path.display()));
         }
-        if unit_seq > 0 && worker_cov_file.is_some() {
+        if current_seq > 0 && worker_cov_file.is_some() {
             pytest_args.push("--cov-append".to_string());
         }
         pytest_args.extend(config.extra_args.iter().cloned());
-        pytest_args.push(unit.target.clone());
+        pytest_args.extend(batch_targets.iter().cloned());
 
         let req_line = encode_run_request(
             &pytest_args,
@@ -526,7 +530,7 @@ fn run_persistent_worker(
         );
         if let Err(e) = writeln!(stdin, "{req_line}").and_then(|()| stdin.flush()) {
             kill_and_wait(&mut child);
-            failed_files.insert(target_file_key(&unit.target).to_string());
+            mark_failed_batch(&mut failed_files, &batch_targets);
             let err_bytes = stderr_handle.join().unwrap_or_default();
             let err_text = String::from_utf8_lossy(&err_bytes);
             return Err(format!(
@@ -539,37 +543,37 @@ fn run_persistent_worker(
         {
             Ok(ProtocolRead::Line(line)) => line,
             Ok(ProtocolRead::Aborted) => {
-                failed_files.insert(target_file_key(&unit.target).to_string());
+                mark_failed_batch(&mut failed_files, &batch_targets);
                 aborted = true;
                 break;
             }
             Ok(ProtocolRead::Eof) => {
                 let _ = child.wait();
-                failed_files.insert(target_file_key(&unit.target).to_string());
+                mark_failed_batch(&mut failed_files, &batch_targets);
                 let err_bytes = stderr_handle.join().unwrap_or_default();
                 let err_text = String::from_utf8_lossy(&err_bytes);
                 return Err(format!(
                     "{worker_label} crashed while running `{}`{}",
-                    unit.target,
+                    format_batch_label(&batch_targets),
                     format_stderr_suffix(&err_text)
                 ));
             }
             Err(e) => {
-                failed_files.insert(target_file_key(&unit.target).to_string());
+                mark_failed_batch(&mut failed_files, &batch_targets);
                 return Err(e);
             }
         };
 
         let Some(exit_code) = parse_done_line(&done_line) else {
             kill_and_wait(&mut child);
-            failed_files.insert(target_file_key(&unit.target).to_string());
+            mark_failed_batch(&mut failed_files, &batch_targets);
             return Err(format!(
                 "malformed protocol response from {worker_label}: {:?}",
                 done_line.trim()
             ));
         };
 
-        completed_units += 1;
+        completed_units += batch_targets.len();
         let unit_outcome = RunOutcome::from_pytest_exit(exit_code);
         unit_outcomes.push(unit_outcome);
 
@@ -583,13 +587,13 @@ fn run_persistent_worker(
         }
 
         if unit_outcome != RunOutcome::Passed {
-            failed_files.insert(target_file_key(&unit.target).to_string());
+            mark_failed_batch(&mut failed_files, &batch_targets);
         }
 
         if collect_junit {
             if let Ok(xml) = fs::read_to_string(&unit_junit_path) {
                 if config.record_timings && unit_outcome == RunOutcome::Passed {
-                    let parsed = parse_junit_durations(&xml, std::slice::from_ref(&unit.target));
+                    let parsed = parse_junit_durations(&xml, &batch_targets);
                     for (k, v) in parsed.file_durations {
                         *file_durations.entry(k).or_insert(0.0) += v;
                     }
@@ -690,6 +694,20 @@ fn recv_protocol_line(
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(ProtocolRead::Eof),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
+    }
+}
+
+fn mark_failed_batch(failed_files: &mut HashSet<String>, targets: &[String]) {
+    for target in targets {
+        failed_files.insert(target_file_key(target).to_string());
+    }
+}
+
+fn format_batch_label(targets: &[String]) -> String {
+    match targets {
+        [] => String::new(),
+        [only] => only.clone(),
+        [first, rest @ ..] => format!("{first} (+{} more)", rest.len()),
     }
 }
 

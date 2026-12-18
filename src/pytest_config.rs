@@ -163,7 +163,7 @@ pub fn parse_fast_pytest_config(content: &str) -> Result<FastPytestConfig, Strin
                 })?;
                 let mode = SchedulerMode::parse(&s).ok_or_else(|| {
                     format!(
-                        "invalid [tool.fast-pytest] scheduler value in pyproject.toml: {s} (expected \"dynamic\" or \"static\")"
+                        "invalid [tool.fast-pytest] scheduler value in pyproject.toml: {s} (expected \"auto\", \"dynamic\", or \"static\")"
                     )
                 })?;
                 cfg.scheduler = Some(mode);

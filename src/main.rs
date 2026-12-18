@@ -30,7 +30,7 @@ use process::is_cancelled;
 use pytest_config::load_fast_pytest_config;
 use reports::{extract_coverage_config, extract_junitxml_arg};
 use runner::{has_fail_fast_flag, run_plan, PytestCmd, RunConfig, RunOutcome, ShardResult};
-use scheduler::SchedulerMode;
+use scheduler::{resolve_scheduler_mode, SchedulerMode};
 
 #[derive(Debug)]
 struct CliOptions {
@@ -126,6 +126,7 @@ fn run() -> Result<ExitCode, String> {
         opts.split_options,
     );
     let plan_ms = plan_start.elapsed().as_secs_f64() * 1000.0;
+    let scheduler_selection = resolve_scheduler_mode(opts.scheduler, &tests, &timing_cache, &plan);
 
     let split_note = if plan.split_files > 0 {
         format!(
@@ -150,7 +151,7 @@ fn run() -> Result<ExitCode, String> {
 
     if opts.dry_run || opts.verbose {
         println!("  workers: {}", worker_selection.describe());
-        println!("  scheduler: {}", opts.scheduler.as_str());
+        println!("  scheduler: {}", scheduler_selection.describe());
         for b in &plan.parallel_buckets {
             let unit_label = if b.files.iter().any(|f| f.contains("::")) {
                 "items"
@@ -199,7 +200,7 @@ fn run() -> Result<ExitCode, String> {
         junit_output,
         coverage,
         fail_fast,
-        scheduler: opts.scheduler,
+        scheduler: scheduler_selection.mode,
     };
 
     let verbose = opts.verbose;
@@ -582,7 +583,7 @@ fn parse_split_threshold(val: &str) -> Result<f64, String> {
 
 fn parse_scheduler_mode(val: &str) -> Result<SchedulerMode, String> {
     SchedulerMode::parse(val).ok_or_else(|| {
-        format!("invalid --scheduler value: {val} (expected \"dynamic\" or \"static\")")
+        format!("invalid --scheduler value: {val} (expected \"auto\", \"dynamic\", or \"static\")")
     })
 }
 
@@ -677,8 +678,9 @@ OPTIONS:
       --no-cache             Disable reading/writing the timing cache
       --no-split             Disable splitting slow outlier files into individual test node IDs
       --split-threshold <F>  Outlier multiplier over target shard time to trigger splitting (default: 1.25)
-      --scheduler <MODE>     Parallel scheduling mode: dynamic (default) or static
+      --scheduler <MODE>     Parallel scheduling mode: auto (default), dynamic, or static
       --static               Force classic static pre-assigned shards (alias for --scheduler static)
+      --dynamic              Force dynamic work-stealing workers (alias for --scheduler dynamic)
       --junitxml <PATH>      Write a merged JUnit XML report across all shards
       --dry-run              Print planned shards and exit without running pytest
   -v, --verbose              Show full shard output even on passing shards
