@@ -962,4 +962,54 @@ tests/test_b.py .F
             (PathBuf::from("coverage"), Vec::new())
         );
     }
+
+    #[test]
+    fn build_coverage_cmd_should_not_duplicate_python_for_uv_run_python_module_pytest() {
+        let uv_no_sync = PytestCmd::new(
+            "uv",
+            vec![
+                "run".to_string(),
+                "--no-sync".to_string(),
+                "python".to_string(),
+                "-m".to_string(),
+                "pytest".to_string(),
+            ],
+        );
+        assert_eq!(
+            build_coverage_cmd(&uv_no_sync),
+            (
+                PathBuf::from("uv"),
+                vec![
+                    "run".to_string(),
+                    "--no-sync".to_string(),
+                    "python".to_string(),
+                    "-m".to_string(),
+                    "coverage".to_string(),
+                ],
+            )
+        );
+
+        let uv_with_extra = PytestCmd::new(
+            "uv",
+            vec![
+                "run".to_string(),
+                "python".to_string(),
+                "-m".to_string(),
+                "pytest".to_string(),
+                "-q".to_string(),
+            ],
+        );
+        assert_eq!(
+            build_coverage_cmd(&uv_with_extra),
+            (
+                PathBuf::from("uv"),
+                vec![
+                    "run".to_string(),
+                    "python".to_string(),
+                    "-m".to_string(),
+                    "coverage".to_string(),
+                ],
+            )
+        );
+    }
 }

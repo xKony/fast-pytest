@@ -196,11 +196,18 @@ pub fn resolve_python_worker_cmd(pytest_cmd: &PytestCmd) -> Option<PythonWorkerC
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    // 2. `uv run [--no-sync ...] pytest [extra...]`
+    // 2. `uv run [--no-sync ...] pytest [extra...]` or `uv run [--no-sync ...] <python> -m pytest [extra...]`
     if prog_name == "uv" || prog_name == "uv.exe" {
         if let Some(pos) = pytest_cmd.args.iter().position(|a| a == "pytest") {
-            let mut prefix_args = pytest_cmd.args[..pos].to_vec();
-            prefix_args.push("python".to_string());
+            let prefix_args = if pos >= 1 && pytest_cmd.args[pos - 1] == "-m" {
+                // Keep the existing `<python>` token without appending another `python` after `-m`.
+                pytest_cmd.args[..pos - 1].to_vec()
+            } else {
+                let mut args = Vec::with_capacity(pos + 1);
+                args.extend_from_slice(&pytest_cmd.args[..pos]);
+                args.push("python".to_string());
+                args
+            };
             return Some(PythonWorkerCmd {
                 program: pytest_cmd.program.clone(),
                 prefix_args,
@@ -818,6 +825,44 @@ mod tests {
         assert_eq!(resolved_uv.program, PathBuf::from("uv"));
         assert_eq!(resolved_uv.prefix_args, vec!["run", "--no-sync", "python"]);
         assert!(resolved_uv.extra_pytest_args.is_empty());
+    }
+
+    #[test]
+    fn resolve_python_worker_cmd_should_preserve_python_for_uv_run_python_module_pytest() {
+        let uv_no_sync = PytestCmd::new(
+            "uv",
+            vec![
+                "run".into(),
+                "--no-sync".into(),
+                "python".into(),
+                "-m".into(),
+                "pytest".into(),
+            ],
+        );
+        let resolved_no_sync =
+            resolve_python_worker_cmd(&uv_no_sync).expect("uv run --no-sync python -m pytest");
+        assert_eq!(resolved_no_sync.program, PathBuf::from("uv"));
+        assert_eq!(
+            resolved_no_sync.prefix_args,
+            vec!["run", "--no-sync", "python"]
+        );
+        assert!(resolved_no_sync.extra_pytest_args.is_empty());
+
+        let uv_with_extra = PytestCmd::new(
+            "uv",
+            vec![
+                "run".into(),
+                "python".into(),
+                "-m".into(),
+                "pytest".into(),
+                "-q".into(),
+            ],
+        );
+        let resolved_with_extra =
+            resolve_python_worker_cmd(&uv_with_extra).expect("uv run python -m pytest -q");
+        assert_eq!(resolved_with_extra.program, PathBuf::from("uv"));
+        assert_eq!(resolved_with_extra.prefix_args, vec!["run", "python"]);
+        assert_eq!(resolved_with_extra.extra_pytest_args, vec!["-q"]);
     }
 
     #[test]
