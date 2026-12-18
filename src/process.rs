@@ -169,6 +169,20 @@ pub fn append_output(dest: &mut String, chunk: &str) {
     dest.push_str(chunk);
 }
 
+const INITIAL_WAIT_POLL: Duration = Duration::from_millis(1);
+const MAX_WAIT_POLL: Duration = Duration::from_millis(25);
+
+/// Double the child poll interval up to [`MAX_WAIT_POLL`] to keep completion jitter low
+/// for short processes while keeping idle CPU usage negligible for long shards.
+const fn next_wait_poll(current: Duration) -> Duration {
+    let doubled = current.saturating_mul(2);
+    if doubled.as_nanos() < MAX_WAIT_POLL.as_nanos() {
+        doubled
+    } else {
+        MAX_WAIT_POLL
+    }
+}
+
 /// Spawn `cmd` with piped stdout/stderr and poll until completion, cancellation, or abort.
 ///
 /// Returns `Ok(None)` when `abort` is set (e.g. fail-fast), or `Err(...)` when `cancel` is set
@@ -205,6 +219,7 @@ pub fn run_child_cancellable(
         buf
     });
 
+    let mut poll_interval = INITIAL_WAIT_POLL;
     let status = loop {
         if cancel.load(Ordering::SeqCst) {
             kill_and_wait(&mut child);
@@ -216,7 +231,10 @@ pub fn run_child_cancellable(
         }
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) => thread::sleep(Duration::from_millis(25)),
+            Ok(None) => {
+                thread::sleep(poll_interval);
+                poll_interval = next_wait_poll(poll_interval);
+            }
             Err(e) => {
                 kill_and_wait(&mut child);
                 return Err(format!("failed waiting on {label}: {e}"));
@@ -269,5 +287,46 @@ mod tests {
         append_output(&mut buf, "second\n");
         append_output(&mut buf, "third");
         assert_eq!(buf, "first\nsecond\nthird");
+    }
+
+    #[test]
+    fn next_wait_poll_should_double_from_initial_and_cap_at_max() {
+        let mut intervals = Vec::new();
+        let mut current = INITIAL_WAIT_POLL;
+        for _ in 0..7 {
+            intervals.push(current);
+            current = next_wait_poll(current);
+        }
+        assert_eq!(
+            intervals,
+            vec![
+                Duration::from_millis(1),
+                Duration::from_millis(2),
+                Duration::from_millis(4),
+                Duration::from_millis(8),
+                Duration::from_millis(16),
+                Duration::from_millis(25),
+                Duration::from_millis(25),
+            ]
+        );
+    }
+
+    #[test]
+    fn run_child_cancellable_should_capture_output_from_fast_child() {
+        #[cfg(windows)]
+        let (program, args) = ("cmd", ["/C", "echo ok"].as_slice());
+        #[cfg(not(windows))]
+        let (program, args) = ("sh", ["-c", "echo ok"].as_slice());
+
+        let mut cmd = Command::new(program);
+        cmd.args(args);
+        let cancel = AtomicBool::new(false);
+        let abort = AtomicBool::new(false);
+
+        let result = run_child_cancellable(&mut cmd, "test", Path::new(program), &cancel, &abort)
+            .expect("child should succeed")
+            .expect("child should not abort");
+        assert!(result.0.success());
+        assert_eq!(String::from_utf8_lossy(&result.1).trim(), "ok");
     }
 }
