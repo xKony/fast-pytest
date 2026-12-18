@@ -5,6 +5,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::reports::extract_xml_attr;
+
 /// Cached per-file test durations (in seconds), keyed by normalized relative path.
 ///
 /// Metadata entries (such as smoothed worker startup overhead) use the `__meta__/` prefix
@@ -530,23 +532,6 @@ fn match_classname_attr<'a, 'b>(
         }
     }
 
-    None
-}
-
-fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
-    let bytes = tag.as_bytes();
-    let mut offset = 0;
-    while let Some(rel) = tag[offset..].find(attr) {
-        let idx = offset + rel;
-        let after = idx + attr.len();
-        if idx > 0 && bytes[idx - 1].is_ascii_whitespace() && tag[after..].starts_with("=\"") {
-            let val_start = after + 2;
-            let rest = &tag[val_start..];
-            let end = rest.find('"')?;
-            return Some(&rest[..end]);
-        }
-        offset = idx + 1;
-    }
     None
 }
 

@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 
 use crate::cache::{parse_junit_durations, target_file_key};
 use crate::planner::WorkUnit;
+use crate::process::{append_output, kill_and_wait};
 use crate::reports::parse_pytest_summary_counts;
-use crate::runner::{has_junitxml_arg, PytestCmd, RunConfig, RunOutcome, ShardResult};
+use crate::runner::{has_junitxml_arg, PytestCmd, RunContext, RunOutcome, ShardResult};
 use crate::scheduler::WorkQueue;
 
 /// Embedded Python worker loop that imports `pytest` once and executes queued test units
@@ -278,21 +279,17 @@ pub struct WorkerRunOutcome {
 
 /// Run `work_units` across `worker_count` persistent warm Python workers pulling from a
 /// shared LPT + import-affinity work-stealing queue.
-#[allow(clippy::too_many_arguments)]
-pub fn run_dynamic_pool<F>(
+pub(crate) fn run_dynamic_pool<F>(
     work_units: &[WorkUnit],
     worker_count: usize,
     python_cmd: &PythonWorkerCmd,
-    config: &RunConfig,
-    temp_dir: &Path,
-    cancel: &AtomicBool,
-    fail_fast_triggered: &AtomicBool,
+    ctx: &RunContext<'_>,
     mut on_worker_finish: F,
 ) -> Result<(Vec<ShardResult>, HashSet<String>), String>
 where
     F: FnMut(&ShardResult),
 {
-    let script_path = temp_dir.join("fast_pytest_worker.py");
+    let script_path = ctx.temp_dir.join("fast_pytest_worker.py");
     fs::write(&script_path, WORKER_SCRIPT).map_err(|e| {
         format!(
             "failed to write persistent worker script {}: {e}",
@@ -319,10 +316,7 @@ where
                     queue_ref,
                     python_cmd,
                     script_ref,
-                    config,
-                    temp_dir,
-                    cancel,
-                    fail_fast_triggered,
+                    ctx,
                 );
                 let _ = tx_clone.send(res);
             });
@@ -334,8 +328,8 @@ where
                 Ok(outcome) => {
                     failed_files.extend(outcome.failed_files);
                     if let Some(sr) = outcome.shard {
-                        if config.fail_fast && sr.outcome == RunOutcome::Failed {
-                            fail_fast_triggered.store(true, Ordering::SeqCst);
+                        if ctx.config.fail_fast && sr.outcome == RunOutcome::Failed {
+                            ctx.abort.store(true, Ordering::SeqCst);
                         }
                         on_worker_finish(&sr);
                         results.push(sr);
@@ -363,18 +357,18 @@ enum ProtocolRead {
     Eof,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_persistent_worker(
     worker_id: usize,
     worker_count: usize,
     queue: &Mutex<WorkQueue>,
     python_cmd: &PythonWorkerCmd,
     script_path: &Path,
-    config: &RunConfig,
-    temp_dir: &Path,
-    cancel: &AtomicBool,
-    abort: &AtomicBool,
+    ctx: &RunContext<'_>,
 ) -> Result<WorkerRunOutcome, String> {
+    let config = ctx.config;
+    let temp_dir = ctx.temp_dir;
+    let cancel = ctx.cancel;
+    let abort = ctx.abort;
     let worker_label = format!("worker-{worker_id}");
     let want_junit = config.record_timings || config.junit_output.is_some();
     let collect_junit = want_junit && !has_junitxml_arg(&config.extra_args);
@@ -697,21 +691,6 @@ fn recv_protocol_line(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
-}
-
-fn kill_and_wait(child: &mut Child) {
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-fn append_output(dest: &mut String, chunk: &str) {
-    if chunk.is_empty() {
-        return;
-    }
-    if !dest.is_empty() && !dest.ends_with('\n') {
-        dest.push('\n');
-    }
-    dest.push_str(chunk);
 }
 
 fn format_stderr_suffix(stderr: &str) -> String {

@@ -3,6 +3,7 @@ mod changed;
 mod discovery;
 mod imports;
 mod planner;
+mod process;
 mod pytest_config;
 mod reports;
 mod runner;
@@ -25,11 +26,10 @@ use planner::{
     build_plan_with_options, choose_worker_count_with_split, JobsSource, SplitOptions,
     DEFAULT_SPLIT_THRESHOLD,
 };
+use process::is_cancelled;
 use pytest_config::load_fast_pytest_config;
 use reports::{extract_coverage_config, extract_junitxml_arg};
-use runner::{
-    has_fail_fast_flag, is_cancelled, run_plan, PytestCmd, RunConfig, RunOutcome, ShardResult,
-};
+use runner::{has_fail_fast_flag, run_plan, PytestCmd, RunConfig, RunOutcome, ShardResult};
 use scheduler::SchedulerMode;
 
 #[derive(Debug)]

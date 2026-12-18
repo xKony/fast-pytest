@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::runner::{PytestCmd, MAX_CMDLINE_LEN};
+use crate::worker::resolve_python_worker_cmd;
 
 /// Aggregated pytest outcome counts across one or more shards.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -323,7 +324,7 @@ fn find_testsuite_open(s: &str) -> Option<usize> {
     None
 }
 
-fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+pub(crate) fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
     let bytes = tag.as_bytes();
     let mut offset = 0;
     while let Some(rel) = tag[offset..].find(attr) {
@@ -454,48 +455,13 @@ pub fn extract_coverage_config(extra_args: &[String]) -> (Option<CoverageConfig>
 
 /// Derive a `python -m coverage` (or `coverage`) command matching the active `PytestCmd`.
 fn build_coverage_cmd(pytest_cmd: &PytestCmd) -> (PathBuf, Vec<String>) {
-    // 1. If pytest_cmd is `<python> -m pytest ...`, reuse `<python> -m coverage`.
-    if pytest_cmd.args.len() >= 2 && pytest_cmd.args[0] == "-m" && pytest_cmd.args[1] == "pytest" {
-        return (
-            pytest_cmd.program.clone(),
-            vec!["-m".to_string(), "coverage".to_string()],
-        );
+    if let Some(mut py) = resolve_python_worker_cmd(pytest_cmd) {
+        py.prefix_args.push("-m".to_string());
+        py.prefix_args.push("coverage".to_string());
+        return (py.program, py.prefix_args);
     }
 
-    // 2. If pytest_cmd is `uv run ... pytest`, reuse `uv run ... python -m coverage`.
-    let prog_name = pytest_cmd
-        .program
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if prog_name == "uv" || prog_name == "uv.exe" {
-        if let Some(pos) = pytest_cmd.args.iter().position(|a| a == "pytest") {
-            let mut args = pytest_cmd.args[..pos].to_vec();
-            args.push("python".to_string());
-            args.push("-m".to_string());
-            args.push("coverage".to_string());
-            return (pytest_cmd.program.clone(), args);
-        }
-    }
-
-    // 3. If pytest_cmd is a venv binary like `<venv>/Scripts/pytest.exe` or `<venv>/bin/pytest`,
-    //    prefer the sibling `python` binary in the same directory.
-    if let Some(dir) = pytest_cmd.program.parent() {
-        let candidates = if cfg!(windows) {
-            ["python.exe", "python"]
-        } else {
-            ["python", "python3"]
-        };
-        for cand in candidates {
-            let py = dir.join(cand);
-            if py.is_file() {
-                return (py, vec!["-m".to_string(), "coverage".to_string()]);
-            }
-        }
-    }
-
-    // 4. Fallback to `coverage` on PATH.
+    // Fallback to `coverage` on PATH.
     (PathBuf::from("coverage"), Vec::new())
 }
 
@@ -952,5 +918,48 @@ tests/test_b.py .F
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_coverage_cmd_should_reuse_python_resolver_and_fallback_to_coverage() {
+        let py_cmd = PytestCmd::new(
+            "/venv/bin/python",
+            vec!["-m".to_string(), "pytest".to_string(), "-q".to_string()],
+        );
+        assert_eq!(
+            build_coverage_cmd(&py_cmd),
+            (
+                PathBuf::from("/venv/bin/python"),
+                vec!["-m".to_string(), "coverage".to_string()],
+            )
+        );
+
+        let uv_cmd = PytestCmd::new(
+            "uv",
+            vec![
+                "run".to_string(),
+                "--no-sync".to_string(),
+                "pytest".to_string(),
+            ],
+        );
+        assert_eq!(
+            build_coverage_cmd(&uv_cmd),
+            (
+                PathBuf::from("uv"),
+                vec![
+                    "run".to_string(),
+                    "--no-sync".to_string(),
+                    "python".to_string(),
+                    "-m".to_string(),
+                    "coverage".to_string(),
+                ],
+            )
+        );
+
+        let wrapper_cmd = PytestCmd::new("/custom/my-pytest-wrapper", vec![]);
+        assert_eq!(
+            build_coverage_cmd(&wrapper_cmd),
+            (PathBuf::from("coverage"), Vec::new())
+        );
     }
 }
