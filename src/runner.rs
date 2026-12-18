@@ -357,6 +357,7 @@ where
                             acc.mark_failed_targets(&plan.parallel_buckets[bucket_idx].files);
                             if first_err.is_none() {
                                 first_err = Some(err);
+                                ctx.abort.store(true, Ordering::SeqCst);
                             }
                         }
                     }
@@ -1426,5 +1427,146 @@ def main(args):
             resolve_dynamic_dispatch(SchedulerMode::Dynamic, &plan, &cmd),
             DynamicDispatch::Enabled(_)
         ));
+    }
+
+    #[test]
+    fn run_plan_static_should_abort_sibling_shards_on_worker_error() {
+        let tmp = TempDir::create().expect("create test temp dir");
+        let python = find_test_python();
+        let stub_pytest = r#"import time
+
+def main(args):
+    time.sleep(30.0)
+    return 0
+"#;
+        fs::write(tmp.path().join("pytest.py"), stub_pytest).expect("write stub pytest.py");
+
+        let plan = ExecutionPlan {
+            parallel_buckets: vec![
+                Bucket {
+                    id: 0,
+                    files: vec!["tests/test_hang.py".to_string()],
+                    estimated_secs: 30.0,
+                    affinity_groups: vec![],
+                },
+                Bucket {
+                    id: 1,
+                    files: vec!["tests/test_bad\0name.py".to_string()],
+                    estimated_secs: 1.0,
+                    affinity_groups: vec![],
+                },
+            ],
+            work_units: vec![],
+            serial_files: vec![],
+            split_files: 0,
+            split_test_count: 0,
+        };
+        let config = RunConfig {
+            root: tmp.path().to_path_buf(),
+            pytest_cmd: PytestCmd::new(python, vec!["-m".to_string(), "pytest".to_string()]),
+            extra_args: vec![],
+            record_timings: false,
+            junit_output: None,
+            coverage: None,
+            fail_fast: false,
+            scheduler: SchedulerMode::Static,
+        };
+        let cancel = AtomicBool::new(false);
+        let start = Instant::now();
+        let res = run_plan_with_options(&plan, &config, MAX_CMDLINE_LEN, &cancel, |_| {});
+        let elapsed = start.elapsed();
+
+        assert!(res.is_err(), "expected spawn error, got {res:?}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "sibling shard was not aborted promptly on worker error (elapsed {elapsed:?})"
+        );
+    }
+
+    #[test]
+    fn run_plan_dynamic_should_abort_sibling_workers_on_worker_error() {
+        let tmp = TempDir::create().expect("create test temp dir");
+        let python = find_test_python();
+        let stub_pytest = r#"import os
+import time
+
+
+def _wait_for_file(path, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if os.path.exists(path):
+            return
+        time.sleep(0.01)
+
+
+def main(args):
+    target = args[-1]
+    if target.endswith("test_hang.py"):
+        with open("hang_started.flag", "w", encoding="utf-8") as fh:
+            fh.write("ok")
+        time.sleep(30.0)
+        return 0
+    if target.endswith("test_crash.py"):
+        _wait_for_file("hang_started.flag")
+        os._exit(2)
+    if target.endswith("test_never_run.py"):
+        with open("never_run.flag", "w", encoding="utf-8") as fh:
+            fh.write("ok")
+        return 0
+    return 0
+"#;
+        fs::write(tmp.path().join("pytest.py"), stub_pytest).expect("write stub pytest.py");
+
+        let plan = ExecutionPlan {
+            parallel_buckets: vec![
+                Bucket {
+                    id: 0,
+                    files: vec![
+                        "tests/test_hang.py".to_string(),
+                        "tests/test_never_run.py".to_string(),
+                    ],
+                    estimated_secs: 40.0,
+                    affinity_groups: vec![],
+                },
+                Bucket {
+                    id: 1,
+                    files: vec!["tests/test_crash.py".to_string()],
+                    estimated_secs: 20.0,
+                    affinity_groups: vec![],
+                },
+            ],
+            work_units: vec![
+                work_unit("tests/test_hang.py", 30.0),
+                work_unit("tests/test_crash.py", 20.0),
+                work_unit("tests/test_never_run.py", 10.0),
+            ],
+            serial_files: vec![],
+            split_files: 0,
+            split_test_count: 0,
+        };
+        let config = RunConfig {
+            root: tmp.path().to_path_buf(),
+            pytest_cmd: PytestCmd::new(python, vec!["-m".to_string(), "pytest".to_string()]),
+            extra_args: vec![],
+            record_timings: false,
+            junit_output: None,
+            coverage: None,
+            fail_fast: false,
+            scheduler: SchedulerMode::Dynamic,
+        };
+        let cancel = AtomicBool::new(false);
+        let start = Instant::now();
+        let res = run_plan_with_options(&plan, &config, MAX_CMDLINE_LEN, &cancel, |_| {});
+        let elapsed = start.elapsed();
+
+        assert!(res.is_err(), "expected worker crash error, got {res:?}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "sibling worker was not aborted promptly on worker error (elapsed {elapsed:?})"
+        );
+        assert!(
+            !tmp.path().join("never_run.flag").exists(),
+            "queued unit should not have been started after sibling worker error"
+        );
     }
 }

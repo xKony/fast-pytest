@@ -345,6 +345,7 @@ where
                 Err(err) => {
                     if first_err.is_none() {
                         first_err = Some(err);
+                        ctx.abort.store(true, Ordering::SeqCst);
                     }
                 }
             }
