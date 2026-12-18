@@ -129,7 +129,13 @@ fn run() -> Result<ExitCode, String> {
         opts.split_options,
     );
     let plan_ms = plan_start.elapsed().as_secs_f64() * 1000.0;
-    let scheduler_selection = resolve_scheduler_mode(opts.scheduler, &tests, &timing_cache, &plan);
+    let scheduler_selection = resolve_scheduler_mode(
+        opts.scheduler,
+        &tests,
+        &timing_cache,
+        &plan,
+        worker_selection.jobs,
+    );
 
     let mut resolved_pytest_cmd = opts.pytest_cmd;
     let dynamic_fallback = if scheduler_selection.mode == SchedulerMode::Dynamic {

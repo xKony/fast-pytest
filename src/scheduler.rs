@@ -13,6 +13,10 @@ const AUTO_STATIC_MIN_COVERAGE_PCT: usize = 80;
 /// `auto` mode to pick static shards over dynamic work-stealing.
 const AUTO_STATIC_MAX_IMBALANCE: f64 = 1.25;
 
+/// Maximum ratio between the heaviest and lightest static shard allowed for `auto` mode
+/// to pick static shards over dynamic work-stealing.
+const AUTO_STATIC_MAX_SPREAD: f64 = 1.50;
+
 /// Execution scheduler strategy for parallel tests.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum SchedulerMode {
@@ -70,6 +74,7 @@ pub fn resolve_scheduler_mode(
     tests: &[TestFile],
     cache: &TimingCache,
     plan: &ExecutionPlan,
+    requested_workers: usize,
 ) -> SchedulerSelection {
     match requested {
         SchedulerMode::Dynamic => SchedulerSelection {
@@ -81,9 +86,8 @@ pub fn resolve_scheduler_mode(
             reason: "explicit".to_string(),
         },
         SchedulerMode::Auto => {
-            if plan.parallel_buckets.len() <= 1
-                || plan.work_units.len() <= plan.parallel_buckets.len()
-            {
+            let expected_workers = requested_workers.max(1).min(plan.work_units.len());
+            if expected_workers <= 1 || plan.work_units.len() <= expected_workers {
                 return SchedulerSelection {
                     mode: SchedulerMode::Static,
                     reason: "auto: single unit per shard".to_string(),
@@ -108,31 +112,60 @@ pub fn resolve_scheduler_mode(
                 };
             }
 
+            if plan.parallel_buckets.len() < expected_workers {
+                return SchedulerSelection {
+                    mode: SchedulerMode::Dynamic,
+                    reason: format!(
+                        "auto: {}/{expected_workers} requested shards populated",
+                        plan.parallel_buckets.len()
+                    ),
+                };
+            }
+
             let total_est: f64 = plan.parallel_buckets.iter().map(|b| b.estimated_secs).sum();
-            let avg_est = total_est / plan.parallel_buckets.len() as f64;
+            let avg_est = total_est / expected_workers as f64;
             let max_est = plan
                 .parallel_buckets
                 .iter()
                 .map(|b| b.estimated_secs)
                 .fold(0.0_f64, f64::max);
+            let min_est = plan
+                .parallel_buckets
+                .iter()
+                .map(|b| b.estimated_secs)
+                .fold(f64::INFINITY, f64::min);
 
-            if avg_est > 0.0 && max_est <= avg_est * AUTO_STATIC_MAX_IMBALANCE {
-                SchedulerSelection {
-                    mode: SchedulerMode::Static,
-                    reason: format!("auto: warm cache {cached}/{total} files, balanced shards"),
-                }
-            } else {
+            if avg_est <= 0.0 || max_est > avg_est * AUTO_STATIC_MAX_IMBALANCE {
                 let ratio = if avg_est > 0.0 {
                     max_est / avg_est
                 } else {
                     0.0
                 };
-                SchedulerSelection {
+                return SchedulerSelection {
                     mode: SchedulerMode::Dynamic,
                     reason: format!(
                         "auto: skewed shard balance ({ratio:.2}x > {AUTO_STATIC_MAX_IMBALANCE:.2}x)"
                     ),
-                }
+                };
+            }
+
+            if min_est <= 0.0 || max_est > min_est * AUTO_STATIC_MAX_SPREAD {
+                let spread = if min_est > 0.0 {
+                    max_est / min_est
+                } else {
+                    f64::INFINITY
+                };
+                return SchedulerSelection {
+                    mode: SchedulerMode::Dynamic,
+                    reason: format!(
+                        "auto: skewed shard spread ({spread:.2}x > {AUTO_STATIC_MAX_SPREAD:.2}x)"
+                    ),
+                };
+            }
+
+            SchedulerSelection {
+                mode: SchedulerMode::Static,
+                reason: format!("auto: warm cache {cached}/{total} files, balanced shards"),
             }
         }
     }
@@ -573,7 +606,7 @@ mod tests {
         }
         let plan = plan_with_loads(&[2.0, 2.0], 5);
 
-        let sel = resolve_scheduler_mode(SchedulerMode::Auto, &tests, &cache, &plan);
+        let sel = resolve_scheduler_mode(SchedulerMode::Auto, &tests, &cache, &plan, 2);
         assert_eq!(sel.mode, SchedulerMode::Dynamic);
         assert!(sel.describe().contains("3/5 parallel files cached"));
     }
@@ -589,7 +622,7 @@ mod tests {
         }
         let plan = plan_with_loads(&[2.2, 2.0], 5);
 
-        let sel = resolve_scheduler_mode(SchedulerMode::Auto, &tests, &cache, &plan);
+        let sel = resolve_scheduler_mode(SchedulerMode::Auto, &tests, &cache, &plan, 2);
         assert_eq!(sel.mode, SchedulerMode::Static);
         assert!(sel.describe().contains("warm cache 4/5 files"));
     }
@@ -605,9 +638,41 @@ mod tests {
         }
         let plan = plan_with_loads(&[4.0, 1.0], 5);
 
-        let sel = resolve_scheduler_mode(SchedulerMode::Auto, &tests, &cache, &plan);
+        let sel = resolve_scheduler_mode(SchedulerMode::Auto, &tests, &cache, &plan, 2);
         assert_eq!(sel.mode, SchedulerMode::Dynamic);
         assert!(sel.describe().contains("skewed shard balance"));
+    }
+
+    #[test]
+    fn resolve_scheduler_mode_should_pick_dynamic_when_fewer_shards_populated_than_requested() {
+        let tests: Vec<TestFile> = (0..10)
+            .map(|i| test_file(&format!("tests/test_{i}.py")))
+            .collect();
+        let mut cache = TimingCache::new();
+        for t in &tests {
+            cache.insert(t.key.clone(), 1.0);
+        }
+        let plan = plan_with_loads(&[7.6; 7], 10);
+
+        let sel = resolve_scheduler_mode(SchedulerMode::Auto, &tests, &cache, &plan, 8);
+        assert_eq!(sel.mode, SchedulerMode::Dynamic);
+        assert!(sel.describe().contains("7/8 requested shards populated"));
+    }
+
+    #[test]
+    fn resolve_scheduler_mode_should_pick_dynamic_when_max_min_spread_exceeds_threshold() {
+        let tests: Vec<TestFile> = (0..10)
+            .map(|i| test_file(&format!("tests/test_{i}.py")))
+            .collect();
+        let mut cache = TimingCache::new();
+        for t in &tests {
+            cache.insert(t.key.clone(), 1.0);
+        }
+        let plan = plan_with_loads(&[11.04, 11.26, 11.37, 12.19, 7.44], 10);
+
+        let sel = resolve_scheduler_mode(SchedulerMode::Auto, &tests, &cache, &plan, 5);
+        assert_eq!(sel.mode, SchedulerMode::Dynamic);
+        assert!(sel.describe().contains("skewed shard spread"));
     }
 
     #[test]
@@ -616,10 +681,10 @@ mod tests {
         let plan = plan_with_loads(&[1.0, 1.0], 4);
 
         let dyn_sel =
-            resolve_scheduler_mode(SchedulerMode::Dynamic, &tests, &TimingCache::new(), &plan);
+            resolve_scheduler_mode(SchedulerMode::Dynamic, &tests, &TimingCache::new(), &plan, 2);
         assert_eq!(dyn_sel.mode, SchedulerMode::Dynamic);
         let static_sel =
-            resolve_scheduler_mode(SchedulerMode::Static, &tests, &TimingCache::new(), &plan);
+            resolve_scheduler_mode(SchedulerMode::Static, &tests, &TimingCache::new(), &plan, 2);
         assert_eq!(static_sel.mode, SchedulerMode::Static);
     }
 

@@ -410,47 +410,44 @@ pub fn build_plan_with_options(
             conftest_dirs: HashSet::new(),
         })
         .collect();
+    let mut claimed_imports: HashSet<&str> = HashSet::new();
 
     for unit in &work_units {
-        let best_idx = states
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| {
-                let score_a = bucket_score(
-                    a.estimated_secs,
-                    &a.imports,
-                    &a.conftest_dirs,
-                    unit,
-                    target_bucket_secs,
-                    balance_budget,
-                );
-                let score_b = bucket_score(
-                    b.estimated_secs,
-                    &b.imports,
-                    &b.conftest_dirs,
-                    unit,
-                    target_bucket_secs,
-                    balance_budget,
-                );
-                score_a
-                    .partial_cmp(&score_b)
-                    .unwrap_or(Ordering::Equal)
-                    .then_with(|| {
-                        a.estimated_secs
-                            .partial_cmp(&b.estimated_secs)
-                            .unwrap_or(Ordering::Equal)
-                    })
-                    .then_with(|| a.files.len().cmp(&b.files.len()))
-            })
-            .map(|(i, _)| i)
-            .unwrap_or(0);
+        let mut best_idx = 0usize;
+        let mut best_score = f64::INFINITY;
+        let mut best_load = f64::INFINITY;
+        let mut best_len = usize::MAX;
+
+        for (idx, state) in states.iter().enumerate() {
+            let score = bucket_score(
+                state.estimated_secs,
+                &state.imports,
+                &state.conftest_dirs,
+                &claimed_imports,
+                unit,
+                target_bucket_secs,
+                balance_budget,
+            );
+            let ord = score
+                .total_cmp(&best_score)
+                .then_with(|| state.estimated_secs.total_cmp(&best_load))
+                .then_with(|| state.files.len().cmp(&best_len));
+            if ord == Ordering::Less {
+                best_idx = idx;
+                best_score = score;
+                best_load = state.estimated_secs;
+                best_len = state.files.len();
+            }
+        }
 
         let state = &mut states[best_idx];
         state.files.push(unit.target.clone());
         state.estimated_secs += unit.estimated_secs;
         for imp in &unit.affinity_imports {
-            state.imports.insert(imp.as_str());
-            *state.import_counts.entry(imp.as_str()).or_insert(0) += 1;
+            let imp_str = imp.as_str();
+            state.imports.insert(imp_str);
+            claimed_imports.insert(imp_str);
+            *state.import_counts.entry(imp_str).or_insert(0) += 1;
         }
         if !unit.conftest_dir.is_empty() {
             state.conftest_dirs.insert(unit.conftest_dir.as_str());
@@ -504,38 +501,79 @@ fn verified_split_nodes<'a>(
     }
 }
 
+/// Weight applied to the fair-share affinity floor and headroom scaling.
+const FAIR_SHARE_BASE_CREDIT: f64 = 0.50;
+const OVER_TARGET_CREDIT_WEIGHT: f64 = 0.20;
+const OVER_BUDGET_CREDIT_WEIGHT: f64 = 0.05;
+const DUPLICATE_IMPORT_PENALTY_WEIGHT: f64 = 0.15;
+
 fn bucket_score(
     current_load: f64,
     bucket_imports: &HashSet<&str>,
     bucket_conftests: &HashSet<&str>,
+    claimed_imports: &HashSet<&str>,
     unit: &WorkUnit,
     target_bucket_secs: f64,
     balance_budget: f64,
 ) -> f64 {
+    // Keep empty buckets at 0.0 with no duplicate-import penalty so requested workers
+    // are always seeded before any bucket is packed past its fair share.
+    if current_load <= 0.0 {
+        return 0.0;
+    }
+
     let mut overlap = 0.0_f64;
+    let mut new_claimed_imports = 0usize;
     if !unit.affinity_imports.is_empty() {
-        let shared = unit
-            .affinity_imports
-            .iter()
-            .filter(|imp| bucket_imports.contains(imp.as_str()))
-            .count();
+        let mut shared = 0usize;
+        for imp in &unit.affinity_imports {
+            let imp_str = imp.as_str();
+            if bucket_imports.contains(imp_str) {
+                shared += 1;
+            } else if claimed_imports.contains(imp_str) {
+                new_claimed_imports += 1;
+            }
+        }
         overlap += shared as f64 / unit.affinity_imports.len() as f64;
     }
     if !unit.conftest_dir.is_empty() && bucket_conftests.contains(unit.conftest_dir.as_str()) {
         overlap += 0.25;
     }
 
+    let projected_load = current_load + unit.estimated_secs;
+    let within_fair_share = projected_load <= target_bucket_secs + 1e-9;
+
     let credit = if overlap > 0.0 {
-        if current_load + unit.estimated_secs <= balance_budget {
-            overlap * target_bucket_secs
+        let weight = if within_fair_share {
+            let headroom =
+                ((target_bucket_secs - current_load) / target_bucket_secs).clamp(0.0, 1.0);
+            target_bucket_secs * (FAIR_SHARE_BASE_CREDIT + (1.0 - FAIR_SHARE_BASE_CREDIT) * headroom)
+        } else if projected_load <= balance_budget {
+            let span = (balance_budget - target_bucket_secs).max(1e-6);
+            let headroom = ((balance_budget - projected_load) / span).clamp(0.0, 1.0);
+            target_bucket_secs * OVER_TARGET_CREDIT_WEIGHT * headroom
         } else {
-            overlap * (target_bucket_secs * 0.10)
+            target_bucket_secs * OVER_BUDGET_CREDIT_WEIGHT
+        };
+        let raw_credit = overlap * weight;
+        if within_fair_share {
+            raw_credit
+        } else {
+            // Once over fair share, never beat an empty bucket's 0.0 score.
+            raw_credit.min(current_load)
         }
     } else {
         0.0
     };
 
-    current_load - credit
+    let duplicate_import_penalty = if new_claimed_imports > 0 {
+        let ratio = new_claimed_imports as f64 / unit.affinity_imports.len() as f64;
+        ratio * target_bucket_secs * DUPLICATE_IMPORT_PENALTY_WEIGHT
+    } else {
+        0.0
+    };
+
+    current_load - credit + duplicate_import_penalty
 }
 
 fn summarize_affinity(
@@ -947,6 +985,77 @@ mod tests {
             "expected auto-tuning to scale past 1 worker for splittable outlier file, got {}",
             sel.jobs
         );
+    }
+
+    #[test]
+    fn build_plan_should_use_all_requested_buckets_on_shared_import_suite() {
+        let mut tests = Vec::new();
+        let mut cache = TimingCache::new();
+        for i in 0..16 {
+            let key = format!("tests/pandas_reports/test_pandas_{i:02}.py");
+            tests.push(make_test(&key, &["bizapp", "pandas"], "tests", false));
+            cache.insert(key, 1.75 + (i as f64) * 0.09);
+        }
+        for i in 0..18 {
+            let key = format!("tests/polars_etl/test_polars_{i:02}.py");
+            tests.push(make_test(&key, &["bizapp", "polars"], "tests", false));
+            cache.insert(key, 0.55 + (i as f64) * 0.02);
+        }
+        for i in 0..12 {
+            let key = format!("tests/ref/test_ref_{i:02}.py");
+            tests.push(make_test(&key, &["bizapp"], "tests", false));
+            cache.insert(key, 0.25);
+        }
+        for i in 0..24 {
+            let key = format!("tests/unit/test_unit_{i:02}.py");
+            tests.push(make_test(&key, &["bizapp"], "tests", false));
+            cache.insert(key, 0.08);
+        }
+
+        let total: f64 = cache.values().sum();
+        let target = total / 8.0;
+        let plan = build_plan(&tests, &cache, 8);
+
+        assert_eq!(plan.parallel_buckets.len(), 8);
+        let max_est = plan
+            .parallel_buckets
+            .iter()
+            .map(|b| b.estimated_secs)
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_est <= target * 1.15,
+            "expected max shard <= {:.2}s (1.15x target {:.2}s), got {:.2}s",
+            target * 1.15,
+            target,
+            max_est
+        );
+    }
+
+    #[test]
+    fn build_plan_should_penalize_duplicating_claimed_heavy_import_into_other_bucket() {
+        let mut b0_imports = HashSet::new();
+        b0_imports.insert("bizapp");
+        b0_imports.insert("pandas");
+        let mut b1_imports = HashSet::new();
+        b1_imports.insert("bizapp");
+        b1_imports.insert("polars");
+        let claimed: HashSet<&str> = ["bizapp", "pandas", "polars"].into_iter().collect();
+        let empty_conftests = HashSet::new();
+
+        let polars_unit = WorkUnit {
+            target: "tests/polars_next.py".to_string(),
+            estimated_secs: 0.5,
+            affinity_imports: vec!["bizapp".to_string(), "polars".to_string()],
+            conftest_dir: String::new(),
+        };
+
+        let score_b0 = bucket_score(2.0, &b0_imports, &empty_conftests, &claimed, &polars_unit, 4.0, 4.6);
+        let score_b1 = bucket_score(2.0, &b1_imports, &empty_conftests, &claimed, &polars_unit, 4.0, 4.6);
+        let score_no_penalty =
+            bucket_score(2.0, &b0_imports, &empty_conftests, &HashSet::new(), &polars_unit, 4.0, 4.6);
+
+        assert!(score_b1 < score_b0);
+        assert!(score_b0 > score_no_penalty);
     }
 
     #[test]
