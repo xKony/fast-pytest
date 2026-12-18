@@ -334,9 +334,6 @@ where
                 Ok(outcome) => {
                     failed_files.extend(outcome.failed_files);
                     if let Some(sr) = outcome.shard {
-                        if sr.aborted {
-                            continue;
-                        }
                         if config.fail_fast && sr.outcome == RunOutcome::Failed {
                             fail_fast_triggered.store(true, Ordering::SeqCst);
                         }
@@ -632,6 +629,10 @@ fn run_persistent_worker(
 
     let elapsed = spawn_start.elapsed();
     let outcome = RunOutcome::aggregate(&unit_outcomes);
+    if aborted {
+        file_durations.clear();
+        test_durations.clear();
+    }
     let startup_overheads = if outcome == RunOutcome::Passed && !aborted {
         vec![startup_secs]
     } else {
@@ -643,12 +644,17 @@ fn run_persistent_worker(
     } else {
         "units"
     };
+    let label = if aborted {
+        format!("worker-{worker_id} ({completed_units} {unit_word}, aborted)")
+    } else {
+        format!("worker-{worker_id} ({completed_units} {unit_word})")
+    };
 
     let coverage_files = worker_cov_file.into_iter().collect();
 
     Ok(WorkerRunOutcome {
         shard: Some(ShardResult {
-            label: format!("worker-{worker_id} ({completed_units} {unit_word})"),
+            label,
             outcome,
             elapsed,
             stdout: combined_stdout,

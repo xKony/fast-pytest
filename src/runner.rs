@@ -329,13 +329,15 @@ where
             for sr in worker_results {
                 outcomes.push(sr.outcome);
                 total_counts.merge(&sr.counts);
-                for (k, v) in sr.file_durations {
-                    *updated_timings.entry(k).or_insert(0.0) += v;
+                if !sr.aborted {
+                    for (k, v) in sr.file_durations {
+                        *updated_timings.entry(k).or_insert(0.0) += v;
+                    }
+                    for (k, v) in sr.test_durations {
+                        *updated_test_timings.entry(k).or_insert(0.0) += v;
+                    }
+                    startup_overheads.extend(sr.startup_overheads);
                 }
-                for (k, v) in sr.test_durations {
-                    *updated_test_timings.entry(k).or_insert(0.0) += v;
-                }
-                startup_overheads.extend(sr.startup_overheads);
                 all_junit_xmls.extend(sr.junit_xmls);
                 all_coverage_files.extend(sr.coverage_files);
             }
@@ -1188,5 +1190,274 @@ exit "$EXIT_CODE"
         let xml_text = fs::read_to_string(&merged_xml).expect("read merged JUnit XML");
         assert!(xml_text.contains("<testsuites name=\"fast-pytest\""));
         assert!(xml_text.contains("tests/test_fail.py"));
+    }
+
+    fn find_test_python() -> PathBuf {
+        let candidates = if cfg!(windows) {
+            ["python", "python3"]
+        } else {
+            ["python3", "python"]
+        };
+        for cand in candidates {
+            if Command::new(cand)
+                .arg("--version")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                return PathBuf::from(cand);
+            }
+        }
+        panic!("python interpreter required to run dynamic worker tests");
+    }
+
+    fn work_unit(target: &str, estimated_secs: f64) -> crate::planner::WorkUnit {
+        crate::planner::WorkUnit {
+            target: target.to_string(),
+            estimated_secs,
+            affinity_imports: Vec::new(),
+            conftest_dir: String::new(),
+        }
+    }
+
+    #[test]
+    fn run_plan_dynamic_fail_fast_should_preserve_completed_units_and_suppress_aborted_timings() {
+        let tmp = TempDir::create().expect("create test temp dir");
+        let python = find_test_python();
+        let stub_pytest = r#"import os
+import time
+
+
+def _write_junit(args, target, failed):
+    junit_path = None
+    for arg in args:
+        if arg.startswith("--junitxml="):
+            junit_path = arg.split("=", 1)[1]
+    if not junit_path:
+        return
+    if failed:
+        body = (
+            f'<testsuite name="pytest" tests="1" failures="1" errors="0" skipped="0" time="0.02">'
+            f'<testcase classname="stub" name="test_boom" file="{target}" time="0.02">'
+            f'<failure message="boom">boom</failure></testcase></testsuite>'
+        )
+    else:
+        body = (
+            f'<testsuite name="pytest" tests="2" failures="0" errors="0" skipped="0" time="0.02">'
+            f'<testcase classname="stub" name="test_one" file="{target}" time="0.01"/>'
+            f'<testcase classname="stub" name="test_two" file="{target}" time="0.01"/></testsuite>'
+        )
+    with open(junit_path, "w", encoding="utf-8") as fh:
+        fh.write(body)
+
+
+def _wait_for_files(paths, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if all(os.path.exists(p) for p in paths):
+            return
+        time.sleep(0.01)
+
+
+def main(args):
+    target = args[-1]
+    if target.endswith("test_pass_first.py"):
+        _wait_for_files(["fail_started.flag"])
+        _write_junit(args, target, failed=False)
+        print("2 passed in 0.02s")
+        with open("pass_done.flag", "w", encoding="utf-8") as fh:
+            fh.write("ok")
+        return 0
+    if target.endswith("test_hang_until_aborted.py"):
+        with open("hang_started.flag", "w", encoding="utf-8") as fh:
+            fh.write("ok")
+        time.sleep(30.0)
+        return 0
+    if target.endswith("test_fail_after_pass.py"):
+        with open("fail_started.flag", "w", encoding="utf-8") as fh:
+            fh.write("ok")
+        _wait_for_files(["pass_done.flag", "hang_started.flag"])
+        _write_junit(args, target, failed=True)
+        print("1 failed in 0.02s")
+        return 1
+    return 0
+"#;
+        fs::write(tmp.path().join("pytest.py"), stub_pytest).expect("write stub pytest.py");
+
+        let merged_xml = tmp.path().join("reports").join("merged.xml");
+        let plan = ExecutionPlan {
+            parallel_buckets: vec![
+                Bucket {
+                    id: 0,
+                    files: vec![
+                        "tests/test_pass_first.py".to_string(),
+                        "tests/test_hang_until_aborted.py".to_string(),
+                    ],
+                    estimated_secs: 40.0,
+                    affinity_groups: vec![],
+                },
+                Bucket {
+                    id: 1,
+                    files: vec!["tests/test_fail_after_pass.py".to_string()],
+                    estimated_secs: 20.0,
+                    affinity_groups: vec![],
+                },
+            ],
+            work_units: vec![
+                work_unit("tests/test_pass_first.py", 30.0),
+                work_unit("tests/test_fail_after_pass.py", 20.0),
+                work_unit("tests/test_hang_until_aborted.py", 10.0),
+            ],
+            serial_files: vec![],
+            split_files: 0,
+            split_test_count: 0,
+        };
+        let config = RunConfig {
+            root: tmp.path().to_path_buf(),
+            pytest_cmd: PytestCmd::new(python, vec!["-m".to_string(), "pytest".to_string()]),
+            extra_args: vec![],
+            record_timings: true,
+            junit_output: Some(merged_xml.clone()),
+            coverage: None,
+            fail_fast: true,
+            scheduler: SchedulerMode::Dynamic,
+        };
+        let cancel = AtomicBool::new(false);
+        let mut reported = Vec::new();
+
+        let summary = run_plan_with_options(&plan, &config, MAX_CMDLINE_LEN, &cancel, |sr| {
+            reported.push((sr.label.clone(), sr.outcome, sr.aborted, sr.counts.passed));
+        })
+        .expect("dynamic fail-fast run");
+
+        assert_eq!(summary.outcome, RunOutcome::Failed);
+        assert_eq!(
+            reported.len(),
+            2,
+            "both the failing worker and the aborted worker with completed units must be reported: {reported:?}"
+        );
+        assert!(
+            reported
+                .iter()
+                .any(|(label, outcome, aborted, passed)| *aborted
+                    && *outcome == RunOutcome::Passed
+                    && *passed == 2
+                    && label.contains("aborted")),
+            "expected aborted worker with 2 passing tests in reported shards: {reported:?}"
+        );
+        assert_eq!(summary.counts.passed, 2);
+        assert_eq!(summary.counts.failed, 1);
+        assert!(
+            summary.updated_timings.is_empty(),
+            "aborted/failed workers must not record file timings: {:?}",
+            summary.updated_timings
+        );
+        assert!(
+            summary.updated_test_timings.is_empty(),
+            "aborted/failed workers must not record test timings: {:?}",
+            summary.updated_test_timings
+        );
+        assert!(
+            summary.startup_overheads.is_empty(),
+            "aborted/failed workers must not record startup overhead: {:?}",
+            summary.startup_overheads
+        );
+
+        let xml_text = fs::read_to_string(&merged_xml).expect("read merged JUnit XML");
+        assert!(
+            xml_text.contains("tests/test_pass_first.py"),
+            "completed unit from aborted worker must be present in merged JUnit XML:\n{xml_text}"
+        );
+        assert!(
+            xml_text.contains("tests/test_fail_after_pass.py"),
+            "failing unit must be present in merged JUnit XML:\n{xml_text}"
+        );
+        assert!(
+            !xml_text.contains("tests/test_hang_until_aborted.py"),
+            "in-flight aborted unit must not appear in merged JUnit XML:\n{xml_text}"
+        );
+    }
+
+    #[test]
+    fn run_plan_dynamic_fail_fast_should_omit_aborted_worker_with_zero_completed_units() {
+        let tmp = TempDir::create().expect("create test temp dir");
+        let python = find_test_python();
+        let stub_pytest = r#"import os
+import time
+
+
+def _wait_for_file(path, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if os.path.exists(path):
+            return
+        time.sleep(0.01)
+
+
+def main(args):
+    target = args[-1]
+    if target.endswith("test_hang_first.py"):
+        with open("hang_started.flag", "w", encoding="utf-8") as fh:
+            fh.write("ok")
+        time.sleep(30.0)
+        return 0
+    if target.endswith("test_fail_fast.py"):
+        _wait_for_file("hang_started.flag")
+        print("1 failed in 0.01s")
+        return 1
+    return 0
+"#;
+        fs::write(tmp.path().join("pytest.py"), stub_pytest).expect("write stub pytest.py");
+
+        let plan = ExecutionPlan {
+            parallel_buckets: vec![
+                Bucket {
+                    id: 0,
+                    files: vec![
+                        "tests/test_hang_first.py".to_string(),
+                        "tests/test_never_run.py".to_string(),
+                    ],
+                    estimated_secs: 40.0,
+                    affinity_groups: vec![],
+                },
+                Bucket {
+                    id: 1,
+                    files: vec!["tests/test_fail_fast.py".to_string()],
+                    estimated_secs: 20.0,
+                    affinity_groups: vec![],
+                },
+            ],
+            work_units: vec![
+                work_unit("tests/test_hang_first.py", 30.0),
+                work_unit("tests/test_fail_fast.py", 20.0),
+                work_unit("tests/test_never_run.py", 10.0),
+            ],
+            serial_files: vec![],
+            split_files: 0,
+            split_test_count: 0,
+        };
+        let config = RunConfig {
+            root: tmp.path().to_path_buf(),
+            pytest_cmd: PytestCmd::new(python, vec!["-m".to_string(), "pytest".to_string()]),
+            extra_args: vec![],
+            record_timings: false,
+            junit_output: None,
+            coverage: None,
+            fail_fast: true,
+            scheduler: SchedulerMode::Dynamic,
+        };
+        let cancel = AtomicBool::new(false);
+        let mut reported_count = 0usize;
+
+        let summary = run_plan_with_options(&plan, &config, MAX_CMDLINE_LEN, &cancel, |_| {
+            reported_count += 1;
+        })
+        .expect("dynamic fail-fast run with 0-unit aborted worker");
+
+        assert_eq!(summary.outcome, RunOutcome::Failed);
+        assert_eq!(reported_count, 1);
+        assert_eq!(summary.counts.passed, 0);
+        assert_eq!(summary.counts.failed, 1);
     }
 }
