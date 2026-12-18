@@ -477,7 +477,10 @@ fn run_persistent_worker(
     let mut file_durations = BTreeMap::new();
     let mut test_durations = BTreeMap::new();
     let mut junit_xmls = Vec::new();
-    let mut coverage_files = Vec::new();
+    let worker_cov_file = config
+        .coverage
+        .as_ref()
+        .map(|_| temp_dir.join(format!("coverage-w{worker_id}")));
     let mut failed_files = HashSet::new();
     let mut completed_units = 0usize;
     let mut aborted = false;
@@ -511,22 +514,25 @@ fn run_persistent_worker(
         let out_path = temp_dir.join(format!("out-w{worker_id}-u{unit_seq}.txt"));
         let err_path = temp_dir.join(format!("err-w{worker_id}-u{unit_seq}.txt"));
         let unit_junit_path = temp_dir.join(format!("junit-w{worker_id}-u{unit_seq}.xml"));
-        let cov_file = config.coverage.as_ref().map(|_| {
-            let path = temp_dir.join(format!("coverage-w{worker_id}-u{unit_seq}"));
-            coverage_files.push(path.clone());
-            path
-        });
 
         let mut pytest_args =
-            Vec::with_capacity(python_cmd.extra_pytest_args.len() + config.extra_args.len() + 2);
+            Vec::with_capacity(python_cmd.extra_pytest_args.len() + config.extra_args.len() + 3);
         pytest_args.extend(python_cmd.extra_pytest_args.iter().cloned());
         if collect_junit {
             pytest_args.push(format!("--junitxml={}", unit_junit_path.display()));
         }
+        if unit_seq > 0 && worker_cov_file.is_some() {
+            pytest_args.push("--cov-append".to_string());
+        }
         pytest_args.extend(config.extra_args.iter().cloned());
         pytest_args.push(unit.target.clone());
 
-        let req_line = encode_run_request(&pytest_args, &out_path, &err_path, cov_file.as_deref());
+        let req_line = encode_run_request(
+            &pytest_args,
+            &out_path,
+            &err_path,
+            worker_cov_file.as_deref(),
+        );
         if let Err(e) = writeln!(stdin, "{req_line}").and_then(|()| stdin.flush()) {
             kill_and_wait(&mut child);
             failed_files.insert(target_file_key(&unit.target).to_string());
@@ -637,6 +643,8 @@ fn run_persistent_worker(
     } else {
         "units"
     };
+
+    let coverage_files = worker_cov_file.into_iter().collect();
 
     Ok(WorkerRunOutcome {
         shard: Some(ShardResult {

@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::runner::PytestCmd;
+use crate::runner::{PytestCmd, MAX_CMDLINE_LEN};
 
 /// Aggregated pytest outcome counts across one or more shards.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -499,6 +499,34 @@ fn build_coverage_cmd(pytest_cmd: &PytestCmd) -> (PathBuf, Vec<String>) {
     (PathBuf::from("coverage"), Vec::new())
 }
 
+/// Split `paths` into contiguous chunks so each `coverage combine` invocation stays
+/// within `max_cmdline_len`.
+fn chunk_paths_for_cmdline<'a>(
+    paths: &'a [&'a PathBuf],
+    base_len: usize,
+    max_cmdline_len: usize,
+) -> Vec<&'a [&'a PathBuf]> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    let mut current_len = base_len;
+
+    for (idx, path) in paths.iter().enumerate() {
+        let arg_cost = path.as_os_str().len() + 3;
+        if idx > start && current_len + arg_cost > max_cmdline_len {
+            chunks.push(&paths[start..idx]);
+            start = idx;
+            current_len = base_len + arg_cost;
+        } else {
+            current_len += arg_cost;
+        }
+    }
+    chunks.push(&paths[start..]);
+    chunks
+}
+
 /// Combine isolated per-shard coverage files into the target `.coverage` file and render
 /// any requested `--cov-report` outputs.
 ///
@@ -509,6 +537,16 @@ pub fn finalize_coverage(
     data_files: &[PathBuf],
     root: &Path,
     pytest_cmd: &PytestCmd,
+) -> Result<bool, String> {
+    finalize_coverage_with_budget(cov_cfg, data_files, root, pytest_cmd, MAX_CMDLINE_LEN)
+}
+
+fn finalize_coverage_with_budget(
+    cov_cfg: &CoverageConfig,
+    data_files: &[PathBuf],
+    root: &Path,
+    pytest_cmd: &PytestCmd,
+    max_cmdline_len: usize,
 ) -> Result<bool, String> {
     let existing: Vec<&PathBuf> = data_files.iter().filter(|p| p.is_file()).collect();
     if existing.is_empty() {
@@ -522,41 +560,53 @@ pub fn finalize_coverage(
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join(".coverage"));
 
-    // 1. Combine shard coverage files into the target coverage file.
-    let mut combine = Command::new(&cov_prog);
-    combine.args(&cov_prefix_args);
-    combine.arg("combine");
-    if cov_cfg.append {
-        combine.arg("--append");
-    }
-    if let Some(rc) = &cov_cfg.rcfile {
-        combine.arg(format!("--rcfile={rc}"));
-    }
-    for file in &existing {
-        combine.arg(file);
-    }
-    combine.current_dir(root);
-    combine.env("COVERAGE_FILE", &target_cov_file);
-    combine.env("PYTHONUTF8", "1");
+    // 1. Combine shard coverage files into the target coverage file, chunking invocations
+    //    within `max_cmdline_len` so large suites never exceed OS command-line limits.
+    let base_len = cov_prog.as_os_str().len()
+        + cov_prefix_args.iter().map(|a| a.len() + 3).sum::<usize>()
+        + " combine --append ".len()
+        + cov_cfg
+            .rcfile
+            .as_ref()
+            .map_or(0, |rc| "--rcfile=".len() + rc.len() + 3);
+    let chunks = chunk_paths_for_cmdline(&existing, base_len, max_cmdline_len);
 
-    let combine_out = combine.output().map_err(|e| {
-        format!(
-            "failed to run coverage combine via `{}`: {e}",
-            cov_prog.display()
-        )
-    })?;
-    if !combine_out.status.success() {
-        let stderr = String::from_utf8_lossy(&combine_out.stderr);
-        let stdout = String::from_utf8_lossy(&combine_out.stdout);
-        return Err(format!(
-            "coverage combine failed: {}{}",
-            stderr.trim(),
-            if stderr.trim().is_empty() {
-                stdout.trim()
-            } else {
-                ""
-            }
-        ));
+    for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
+        let mut combine = Command::new(&cov_prog);
+        combine.args(&cov_prefix_args);
+        combine.arg("combine");
+        if cov_cfg.append || chunk_idx > 0 {
+            combine.arg("--append");
+        }
+        if let Some(rc) = &cov_cfg.rcfile {
+            combine.arg(format!("--rcfile={rc}"));
+        }
+        for file in chunk {
+            combine.arg(file);
+        }
+        combine.current_dir(root);
+        combine.env("COVERAGE_FILE", &target_cov_file);
+        combine.env("PYTHONUTF8", "1");
+
+        let combine_out = combine.output().map_err(|e| {
+            format!(
+                "failed to run coverage combine via `{}`: {e}",
+                cov_prog.display()
+            )
+        })?;
+        if !combine_out.status.success() {
+            let stderr = String::from_utf8_lossy(&combine_out.stderr);
+            let stdout = String::from_utf8_lossy(&combine_out.stdout);
+            return Err(format!(
+                "coverage combine failed: {}{}",
+                stderr.trim(),
+                if stderr.trim().is_empty() {
+                    stdout.trim()
+                } else {
+                    ""
+                }
+            ));
+        }
     }
 
     // 2. Render requested reports (and enforce --cov-fail-under if set).
@@ -801,5 +851,106 @@ tests/test_b.py .F
         let (cfg2, rest2) = extract_coverage_config(&args2);
         assert!(cfg2.is_none());
         assert_eq!(rest2, args2);
+    }
+
+    #[test]
+    fn chunk_paths_for_cmdline_should_respect_budget_and_preserve_all_paths() {
+        let owned: Vec<PathBuf> = (0..10)
+            .map(|i| PathBuf::from(format!("/tmp/fast-pytest/coverage-w0-u{i:03}")))
+            .collect();
+        let refs: Vec<&PathBuf> = owned.iter().collect();
+
+        // Each path is 34 chars + 3 = 37 chars; base 30 + 2 paths = 104 <= 110, 3 paths = 141 > 110.
+        let chunks = chunk_paths_for_cmdline(&refs, 30, 110);
+        assert_eq!(chunks.len(), 5);
+        assert!(chunks.iter().all(|c| c.len() == 2));
+        let flattened: Vec<&PathBuf> = chunks.into_iter().flat_map(|c| c.iter().copied()).collect();
+        assert_eq!(flattened, refs);
+    }
+
+    #[test]
+    fn finalize_coverage_should_chunk_combine_invocations_and_append_subsequent_chunks() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "fast-pytest-cov-chunk-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let log_file = dir.join("combine-calls.log");
+        let stub = if cfg!(windows) {
+            let script = dir.join("fake_python.cmd");
+            let body = format!(
+                "@echo off\r\necho %*>>\"{}\"\r\nexit /b 0\r\n",
+                log_file.display()
+            );
+            fs::write(&script, body).expect("write fake_python.cmd");
+            script
+        } else {
+            #[cfg(unix)]
+            use std::os::unix::fs::PermissionsExt;
+            let script = dir.join("fake_python.sh");
+            let body = format!(
+                "#!/bin/sh\necho \"$*\" >> \"{}\"\nexit 0\n",
+                log_file.display()
+            );
+            fs::write(&script, body).expect("write fake_python.sh");
+            #[cfg(unix)]
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755))
+                .expect("chmod fake_python.sh");
+            script
+        };
+
+        let mut data_files = Vec::new();
+        for i in 0..8 {
+            let path = dir.join(format!("coverage-shard-{i:02}"));
+            fs::write(&path, b"cov").expect("write dummy cov file");
+            data_files.push(path);
+        }
+
+        let cov_cfg = CoverageConfig {
+            reports: Vec::new(),
+            fail_under: None,
+            append: false,
+            rcfile: None,
+        };
+        let pytest_cmd = PytestCmd::new(&stub, vec!["-m".to_string(), "pytest".to_string()]);
+
+        // Small budget forces multiple `coverage combine` invocations.
+        let ok = finalize_coverage_with_budget(&cov_cfg, &data_files, &dir, &pytest_cmd, 180)
+            .expect("finalize_coverage_with_budget");
+        assert!(ok);
+
+        let log_text = fs::read_to_string(&log_file).expect("read combine-calls.log");
+        let lines: Vec<&str> = log_text.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert!(
+            lines.len() >= 2,
+            "expected multiple chunked combine calls, got:\n{log_text}"
+        );
+        assert!(
+            !lines[0].contains("--append"),
+            "first chunk should not pass --append when cov_cfg.append is false: {}",
+            lines[0]
+        );
+        for line in &lines[1..] {
+            assert!(
+                line.contains("--append"),
+                "subsequent chunks must pass --append: {line}"
+            );
+        }
+        for i in 0..8 {
+            let marker = format!("coverage-shard-{i:02}");
+            assert!(
+                log_text.contains(&marker),
+                "missing {marker} in combine calls:\n{log_text}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -527,9 +527,9 @@ pub fn has_fail_fast_flag(extra_args: &[String]) -> bool {
 /// Conservative command-line length budget so invocations stay safely below Windows'
 /// 8,191-char `.bat`/`.cmd` wrapper limit and 32,767-char `CreateProcessW` limit.
 #[cfg(windows)]
-const MAX_CMDLINE_LEN: usize = 7_000;
+pub(crate) const MAX_CMDLINE_LEN: usize = 7_000;
 #[cfg(not(windows))]
-const MAX_CMDLINE_LEN: usize = 100_000;
+pub(crate) const MAX_CMDLINE_LEN: usize = 100_000;
 
 /// Split `files` into contiguous chunks so each process invocation stays within `max_cmdline_len`.
 fn chunk_files_for_cmdline(
