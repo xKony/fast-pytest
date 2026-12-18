@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::cache::TimingCache;
 use crate::discovery::TestFile;
@@ -160,23 +160,36 @@ const MIN_BATCH_SECS: f64 = 0.75;
 /// dynamic batch, preventing a shared helper package from mixing unrelated heavy imports.
 const MIN_BATCH_IMPORT_JACCARD: f64 = 0.5;
 
+/// Interned pending work unit inside [`WorkQueue`] so affinity scoring uses dense
+/// array indexing instead of repeated string hashing.
+#[derive(Debug)]
+struct PendingEntry {
+    unit: WorkUnit,
+    import_ids: Vec<usize>,
+    conftest_id: Option<usize>,
+}
+
 /// Central LPT + import-affinity work-stealing queue shared across persistent workers.
 ///
-/// Pending work units are kept in longest-processing-time (LPT) order. Whenever a worker
-/// requests its next unit or batch, the queue scores each pending item by its estimated
-/// duration plus an affinity bonus for imports and `conftest.py` directories already warm
-/// in that worker, minus a small penalty for imports exclusively warm in other workers.
+/// Import names and `conftest.py` directories are interned once at construction time so
+/// each dispatch scores pending items with dense `bool` lookups and removes the chosen
+/// entry with `Vec::swap_remove`, avoiding `O(N)` element shifts and string hashing in
+/// the hot loop. Deterministic LPT tie-breaking is preserved explicitly.
 #[derive(Debug)]
 pub struct WorkQueue {
-    pending: Vec<WorkUnit>,
+    pending: Vec<PendingEntry>,
+    cached_max_est: Option<f64>,
     worker_count: usize,
-    worker_imports: Vec<HashSet<String>>,
-    worker_conftests: Vec<HashSet<String>>,
-    claimed_imports: HashMap<String, usize>,
+    num_imports: usize,
+    num_conftests: usize,
+    worker_imports: Vec<Vec<bool>>,
+    worker_conftests: Vec<Vec<bool>>,
+    claimed_imports: Vec<bool>,
 }
 
 impl WorkQueue {
-    /// Create a new work queue for `worker_count` workers, sorting `units` in LPT order.
+    /// Create a new work queue for `worker_count` workers, sorting `units` in LPT order
+    /// and interning affinity metadata for fast runtime scoring.
     pub fn new(mut units: Vec<WorkUnit>, worker_count: usize) -> Self {
         units.sort_by(|a, b| {
             b.estimated_secs
@@ -185,13 +198,41 @@ impl WorkQueue {
                 .then_with(|| a.target.cmp(&b.target))
         });
 
+        let cached_max_est = units.first().map(|u| u.estimated_secs.max(0.05));
+        let mut import_intern: HashMap<String, usize> = HashMap::new();
+        let mut conftest_intern: HashMap<String, usize> = HashMap::new();
+        let mut pending = Vec::with_capacity(units.len());
+
+        for unit in units {
+            let import_ids = unit
+                .affinity_imports
+                .iter()
+                .map(|imp| intern_str(&mut import_intern, imp))
+                .collect();
+            let conftest_id = if unit.conftest_dir.is_empty() {
+                None
+            } else {
+                Some(intern_str(&mut conftest_intern, &unit.conftest_dir))
+            };
+            pending.push(PendingEntry {
+                unit,
+                import_ids,
+                conftest_id,
+            });
+        }
+
+        let num_imports = import_intern.len();
+        let num_conftests = conftest_intern.len();
         let slots = worker_count.max(1);
         Self {
-            pending: units,
+            pending,
+            cached_max_est,
             worker_count: slots,
-            worker_imports: (0..slots).map(|_| HashSet::new()).collect(),
-            worker_conftests: (0..slots).map(|_| HashSet::new()).collect(),
-            claimed_imports: HashMap::new(),
+            num_imports,
+            num_conftests,
+            worker_imports: vec![vec![false; num_imports]; slots],
+            worker_conftests: vec![vec![false; num_conftests]; slots],
+            claimed_imports: vec![false; num_imports],
         }
     }
 
@@ -203,51 +244,83 @@ impl WorkQueue {
 
     /// Pop the highest-priority pending work unit for `worker_id` and record its
     /// imports and `conftest.py` directory as warm in that worker.
+    #[cfg(test)]
     pub fn pop_next(&mut self, worker_id: usize) -> Option<WorkUnit> {
+        self.pop_next_entry(worker_id).map(|entry| entry.unit)
+    }
+
+    fn ensure_worker_slot(&mut self, worker_id: usize) {
+        if worker_id >= self.worker_imports.len() {
+            let num_imports = self.num_imports;
+            let num_conftests = self.num_conftests;
+            self.worker_imports
+                .resize_with(worker_id + 1, || vec![false; num_imports]);
+            self.worker_conftests
+                .resize_with(worker_id + 1, || vec![false; num_conftests]);
+        }
+    }
+
+    fn current_max_est(&mut self) -> f64 {
+        if let Some(max_est) = self.cached_max_est {
+            return max_est;
+        }
+        let max_est = self
+            .pending
+            .iter()
+            .map(|e| e.unit.estimated_secs)
+            .fold(0.0_f64, f64::max)
+            .max(0.05);
+        self.cached_max_est = Some(max_est);
+        max_est
+    }
+
+    fn remove_pending(&mut self, idx: usize) -> PendingEntry {
+        let entry = self.pending.swap_remove(idx);
+        if let Some(max_est) = self.cached_max_est {
+            if entry.unit.estimated_secs >= max_est {
+                self.cached_max_est = None;
+            }
+        }
+        entry
+    }
+
+    fn pop_next_entry(&mut self, worker_id: usize) -> Option<PendingEntry> {
         if self.pending.is_empty() {
             return None;
         }
-        if worker_id >= self.worker_imports.len() {
-            self.worker_imports.resize_with(worker_id + 1, HashSet::new);
-            self.worker_conftests
-                .resize_with(worker_id + 1, HashSet::new);
-        }
+        self.ensure_worker_slot(worker_id);
 
-        // `pending` is maintained in LPT order so index 0 always holds the max estimate.
-        let max_est = self.pending[0].estimated_secs.max(0.05);
+        let max_est = self.current_max_est();
         let my_imports = &self.worker_imports[worker_id];
         let my_conftests = &self.worker_conftests[worker_id];
 
         let mut best_idx = 0usize;
-        let mut best_score = f64::NEG_INFINITY;
+        let mut best_score = score_entry(
+            &self.pending[0],
+            max_est,
+            my_imports,
+            my_conftests,
+            &self.claimed_imports,
+        );
 
-        for (idx, unit) in self.pending.iter().enumerate() {
-            let score = score_unit(
-                unit,
+        for (idx, entry) in self.pending.iter().enumerate().skip(1) {
+            let score = score_entry(
+                entry,
                 max_est,
                 my_imports,
                 my_conftests,
                 &self.claimed_imports,
             );
-            let is_better = match score.total_cmp(&best_score) {
-                Ordering::Greater => true,
-                Ordering::Equal => {
-                    unit.estimated_secs
-                        .total_cmp(&self.pending[best_idx].estimated_secs)
-                        == Ordering::Greater
-                }
-                Ordering::Less => false,
-            };
-            if is_better {
+            if is_better_candidate(&entry.unit, score, &self.pending[best_idx].unit, best_score) {
                 best_score = score;
                 best_idx = idx;
             }
         }
 
-        let unit = self.pending.remove(best_idx);
-        self.record_worker_warmth(worker_id, &unit);
+        let entry = self.remove_pending(best_idx);
+        self.record_worker_warmth(worker_id, &entry);
 
-        Some(unit)
+        Some(entry)
     }
 
     /// Pop an affinity-compatible batch of pending work units for `worker_id` using
@@ -258,59 +331,65 @@ impl WorkQueue {
         if self.pending.is_empty() {
             return Vec::new();
         }
-        let remaining_secs: f64 = self.pending.iter().map(|u| u.estimated_secs).sum();
+        let remaining_secs: f64 = self.pending.iter().map(|e| e.unit.estimated_secs).sum();
         let budget =
             (remaining_secs / (self.worker_count as f64 * BATCH_FACTOR)).max(MIN_BATCH_SECS);
 
-        let Some(seed) = self.pop_next(worker_id) else {
+        let Some(seed) = self.pop_next_entry(worker_id) else {
             return Vec::new();
         };
-        let mut batch_est = seed.estimated_secs;
-        let mut batch = vec![seed];
+        let mut batch_est = seed.unit.estimated_secs;
+        let mut batch = vec![seed.unit];
+        let seed_imports = seed.import_ids;
+        let seed_conftest = seed.conftest_id;
 
         while batch_est < budget && !self.pending.is_empty() {
             let room = budget - batch_est;
-            let Some(next_idx) = self.find_best_batch_candidate(worker_id, &batch[0], room) else {
+            let Some(next_idx) =
+                self.find_best_batch_candidate(worker_id, &seed_imports, seed_conftest, room)
+            else {
                 break;
             };
-            let unit = self.pending.remove(next_idx);
-            batch_est += unit.estimated_secs;
-            self.record_worker_warmth(worker_id, &unit);
-            batch.push(unit);
+            let entry = self.remove_pending(next_idx);
+            batch_est += entry.unit.estimated_secs;
+            self.record_worker_warmth(worker_id, &entry);
+            batch.push(entry.unit);
         }
 
         batch
     }
 
-    fn record_worker_warmth(&mut self, worker_id: usize, unit: &WorkUnit) {
+    fn record_worker_warmth(&mut self, worker_id: usize, entry: &PendingEntry) {
         let my_imports = &mut self.worker_imports[worker_id];
-        for imp in &unit.affinity_imports {
-            if my_imports.insert(imp.clone()) {
-                *self.claimed_imports.entry(imp.clone()).or_insert(0) += 1;
-            }
+        for &imp in &entry.import_ids {
+            my_imports[imp] = true;
+            self.claimed_imports[imp] = true;
         }
-        if !unit.conftest_dir.is_empty() {
-            self.worker_conftests[worker_id].insert(unit.conftest_dir.clone());
+        if let Some(cid) = entry.conftest_id {
+            self.worker_conftests[worker_id][cid] = true;
         }
     }
 
     fn find_best_batch_candidate(
-        &self,
+        &mut self,
         worker_id: usize,
-        seed: &WorkUnit,
+        seed_imports: &[usize],
+        seed_conftest: Option<usize>,
         room: f64,
     ) -> Option<usize> {
-        let max_est = self.pending[0].estimated_secs.max(0.05);
+        let max_est = self.current_max_est();
         let my_imports = &self.worker_imports[worker_id];
         let my_conftests = &self.worker_conftests[worker_id];
-        let mut best: Option<(usize, f64, f64)> = None;
+        let mut best: Option<(usize, f64)> = None;
 
-        for (idx, unit) in self.pending.iter().enumerate() {
-            if unit.estimated_secs > room || !is_batch_compatible(seed, unit) {
+        for (idx, entry) in self.pending.iter().enumerate() {
+            if entry.unit.estimated_secs > room
+                || !is_batch_compatible(seed_imports, seed_conftest, entry)
+            {
                 continue;
             }
-            let score = score_unit(
-                unit,
+            let score = score_entry(
+                entry,
                 max_est,
                 my_imports,
                 my_conftests,
@@ -318,61 +397,96 @@ impl WorkQueue {
             );
             let replace = match best {
                 None => true,
-                Some((_, best_score, best_est)) => match score.total_cmp(&best_score) {
-                    Ordering::Greater => true,
-                    Ordering::Equal => {
-                        unit.estimated_secs.total_cmp(&best_est) == Ordering::Greater
-                    }
-                    Ordering::Less => false,
-                },
+                Some((best_idx, best_score)) => is_better_candidate(
+                    &entry.unit,
+                    score,
+                    &self.pending[best_idx].unit,
+                    best_score,
+                ),
             };
             if replace {
-                best = Some((idx, score, unit.estimated_secs));
+                best = Some((idx, score));
             }
         }
 
-        best.map(|(idx, _, _)| idx)
+        best.map(|(idx, _)| idx)
     }
 }
 
-fn is_batch_compatible(seed: &WorkUnit, candidate: &WorkUnit) -> bool {
-    if seed.affinity_imports.is_empty() && candidate.affinity_imports.is_empty() {
-        return seed.conftest_dir == candidate.conftest_dir;
+fn intern_str(table: &mut HashMap<String, usize>, value: &str) -> usize {
+    if let Some(&id) = table.get(value) {
+        return id;
     }
-    if seed.affinity_imports.is_empty() || candidate.affinity_imports.is_empty() {
+    let id = table.len();
+    table.insert(value.to_string(), id);
+    id
+}
+
+fn is_better_candidate(
+    candidate: &WorkUnit,
+    candidate_score: f64,
+    best: &WorkUnit,
+    best_score: f64,
+) -> bool {
+    match candidate_score.total_cmp(&best_score) {
+        Ordering::Greater => true,
+        Ordering::Equal => candidate
+            .estimated_secs
+            .total_cmp(&best.estimated_secs)
+            .then_with(|| {
+                candidate
+                    .affinity_imports
+                    .len()
+                    .cmp(&best.affinity_imports.len())
+            })
+            .then_with(|| best.target.cmp(&candidate.target))
+            .is_gt(),
+        Ordering::Less => false,
+    }
+}
+
+fn is_batch_compatible(
+    seed_imports: &[usize],
+    seed_conftest: Option<usize>,
+    candidate: &PendingEntry,
+) -> bool {
+    if seed_imports.is_empty() && candidate.import_ids.is_empty() {
+        return seed_conftest == candidate.conftest_id;
+    }
+    if seed_imports.is_empty() || candidate.import_ids.is_empty() {
         return false;
     }
     let shared = candidate
-        .affinity_imports
+        .import_ids
         .iter()
-        .filter(|imp| seed.affinity_imports.contains(imp))
+        .filter(|imp| seed_imports.contains(imp))
         .count();
     if shared == 0 {
         return false;
     }
-    let union = seed.affinity_imports.len() + candidate.affinity_imports.len() - shared;
+    let union = seed_imports.len() + candidate.import_ids.len() - shared;
     (shared as f64 / union as f64) >= MIN_BATCH_IMPORT_JACCARD
 }
 
-fn score_unit(
-    unit: &WorkUnit,
+fn score_entry(
+    entry: &PendingEntry,
     max_est: f64,
-    my_imports: &HashSet<String>,
-    my_conftests: &HashSet<String>,
-    claimed_imports: &HashMap<String, usize>,
+    my_imports: &[bool],
+    my_conftests: &[bool],
+    claimed_imports: &[bool],
 ) -> f64 {
     let mut own_overlap = 0.0_f64;
     let mut other_overlap = 0.0_f64;
 
-    if !unit.affinity_imports.is_empty() {
-        let total = unit.affinity_imports.len() as f64;
+    if !entry.import_ids.is_empty() {
+        let total = entry.import_ids.len() as f64;
         let mut shared_mine = 0usize;
         let mut claimed_other = 0usize;
 
-        for imp in &unit.affinity_imports {
-            if my_imports.contains(imp) {
+        for &imp in &entry.import_ids {
+            if my_imports[imp] {
                 shared_mine += 1;
-            } else if claimed_imports.get(imp).copied().unwrap_or(0) > 0 {
+            } else if claimed_imports[imp] {
                 claimed_other += 1;
             }
         }
@@ -380,11 +494,13 @@ fn score_unit(
         other_overlap += claimed_other as f64 / total;
     }
 
-    if !unit.conftest_dir.is_empty() && my_conftests.contains(&unit.conftest_dir) {
-        own_overlap += 0.25;
+    if let Some(cid) = entry.conftest_id {
+        if my_conftests[cid] {
+            own_overlap += 0.25;
+        }
     }
 
-    unit.estimated_secs + own_overlap * max_est * AFFINITY_BONUS_WEIGHT
+    entry.unit.estimated_secs + own_overlap * max_est * AFFINITY_BONUS_WEIGHT
         - other_overlap * max_est * OTHER_CLAIM_PENALTY
 }
 
@@ -630,5 +746,42 @@ mod tests {
         let batch = queue.pop_batch(0);
         let targets: Vec<&str> = batch.iter().map(|u| u.target.as_str()).collect();
         assert_eq!(targets, vec!["tests/a/test_1.py"]);
+    }
+
+    #[test]
+    fn work_queue_should_preserve_tie_breaking_and_recompute_max_est_after_swap_remove() {
+        let units = vec![
+            unit("tests/c.py", 1.0, &["pkg"], ""),
+            unit("tests/a.py", 1.0, &["pkg"], ""),
+            unit("tests/b.py", 1.0, &["pkg"], ""),
+            unit("tests/z_big.py", 10.0, &["other"], ""),
+        ];
+        let mut queue = WorkQueue::new(units, 2);
+
+        let first = queue.pop_next(0).expect("largest item");
+        assert_eq!(first.target, "tests/z_big.py");
+        assert_eq!(queue.current_max_est(), 1.0);
+
+        let second = queue.pop_next(1).expect("lexicographically first tie");
+        assert_eq!(second.target, "tests/a.py");
+        let third = queue.pop_next(1).expect("lexicographically second tie");
+        assert_eq!(third.target, "tests/b.py");
+        let fourth = queue.pop_next(1).expect("last item");
+        assert_eq!(fourth.target, "tests/c.py");
+        assert_eq!(queue.remaining(), 0);
+    }
+
+    #[test]
+    fn work_queue_should_resize_worker_slots_for_higher_worker_id() {
+        let units = vec![
+            unit("tests/a.py", 1.0, &["pandas"], "tests"),
+            unit("tests/b.py", 0.9, &["pandas"], "tests"),
+        ];
+        let mut queue = WorkQueue::new(units, 1);
+
+        let first = queue.pop_next(3).expect("first unit for worker 3");
+        assert_eq!(first.target, "tests/a.py");
+        let second = queue.pop_next(3).expect("second unit for worker 3");
+        assert_eq!(second.target, "tests/b.py");
     }
 }
