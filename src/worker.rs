@@ -23,6 +23,32 @@ import sys
 import time
 
 
+def _rebind_closed_log_handlers(fallback_err) -> None:
+    logging_mod = sys.modules.get("logging")
+    if logging_mod is None:
+        return
+    stream_handler_cls = getattr(logging_mod, "StreamHandler", None)
+    file_handler_cls = getattr(logging_mod, "FileHandler", ())
+    if stream_handler_cls is None:
+        return
+    loggers = [logging_mod.root]
+    manager = getattr(logging_mod.Logger, "manager", None)
+    if manager is not None:
+        loggers.extend(
+            v
+            for v in manager.loggerDict.values()
+            if isinstance(v, logging_mod.Logger)
+        )
+    for logger in loggers:
+        for handler in getattr(logger, "handlers", ()):
+            if isinstance(handler, stream_handler_cls) and not isinstance(
+                handler, file_handler_cls
+            ):
+                stream = getattr(handler, "stream", None)
+                if stream is not None and getattr(stream, "closed", False):
+                    handler.stream = fallback_err
+
+
 def _main() -> None:
     # Duplicate stdin/stdout for the coordinator protocol before redirecting fd 0/1 so
     # test, plugin, or C-extension output can never corrupt control messages.
@@ -32,14 +58,22 @@ def _main() -> None:
     proto_out = os.fdopen(proto_out_fd, "w", encoding="utf-8", buffering=1)
 
     devnull_fd = os.open(os.devnull, os.O_RDWR)
+    saved_stderr_fd = os.dup(2)
     os.dup2(devnull_fd, 0)
     os.dup2(devnull_fd, 1)
-    devnull_in = open(devnull_fd, "r", encoding="utf-8", closefd=False)
-    devnull_out = open(devnull_fd, "w", encoding="utf-8", closefd=False)
-    sys.stdin = devnull_in
-    sys.stdout = devnull_out
-    sys.__stdin__ = devnull_in
-    sys.__stdout__ = devnull_out
+
+    # Keep sys.stdin/stdout/stderr bound to persistent wrappers around OS fds 0/1/2
+    # (closefd=False) so modules that cache stream references at import time (such as
+    # logging.StreamHandler) never hold a closed file handle across work units.
+    persistent_in = open(0, "r", encoding="utf-8", closefd=False)
+    persistent_out = open(1, "w", encoding="utf-8", errors="replace", closefd=False)
+    persistent_err = open(2, "w", encoding="utf-8", errors="replace", closefd=False)
+    sys.stdin = persistent_in
+    sys.__stdin__ = persistent_in
+    sys.stdout = persistent_out
+    sys.__stdout__ = persistent_out
+    sys.stderr = persistent_err
+    sys.__stderr__ = persistent_err
 
     initial_cwd = os.getcwd()
     if initial_cwd not in sys.path:
@@ -71,21 +105,27 @@ def _main() -> None:
 
         os.chdir(initial_cwd)
 
-        out_f = open(out_path, "w", encoding="utf-8", errors="replace")
-        err_f = open(err_path, "w", encoding="utf-8", errors="replace")
-        saved_stderr_fd = os.dup(2)
-        saved_stderr = sys.stderr
-        saved_dunder_stderr = sys.__stderr__
+        if persistent_out.closed:
+            persistent_out = open(1, "w", encoding="utf-8", errors="replace", closefd=False)
+        if persistent_err.closed:
+            persistent_err = open(2, "w", encoding="utf-8", errors="replace", closefd=False)
+
+        out_fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o666)
+        err_fd = os.open(err_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o666)
 
         t0 = time.monotonic()
         exit_code = 1
         try:
-            os.dup2(out_f.fileno(), 1)
-            os.dup2(err_f.fileno(), 2)
-            sys.stdout = out_f
-            sys.__stdout__ = out_f
-            sys.stderr = err_f
-            sys.__stderr__ = err_f
+            os.dup2(out_fd, 1)
+            os.dup2(err_fd, 2)
+            os.close(out_fd)
+            os.close(err_fd)
+            out_fd = -1
+            err_fd = -1
+            sys.stdout = persistent_out
+            sys.__stdout__ = persistent_out
+            sys.stderr = persistent_err
+            sys.__stderr__ = persistent_err
             try:
                 rc = pytest.main(args)
                 exit_code = int(rc)
@@ -97,26 +137,25 @@ def _main() -> None:
                     else (0 if code is None else 1)
                 )
             except BaseException as exc:
-                err_f.write(f"fast-pytest worker exception: {exc!r}\n")
+                persistent_err.write(f"fast-pytest worker exception: {exc!r}\n")
                 exit_code = 1
         finally:
-            try:
-                sys.stdout.flush()
-            except Exception:
-                pass
-            try:
-                sys.stderr.flush()
-            except Exception:
-                pass
+            for stream in (sys.stdout, sys.stderr, persistent_out, persistent_err):
+                try:
+                    stream.flush()
+                except Exception:
+                    pass
+            if out_fd >= 0:
+                os.close(out_fd)
+            if err_fd >= 0:
+                os.close(err_fd)
             os.dup2(devnull_fd, 1)
             os.dup2(saved_stderr_fd, 2)
-            os.close(saved_stderr_fd)
-            sys.stdout = devnull_out
-            sys.__stdout__ = devnull_out
-            sys.stderr = saved_stderr
-            sys.__stderr__ = saved_dunder_stderr
-            out_f.close()
-            err_f.close()
+            sys.stdout = persistent_out
+            sys.__stdout__ = persistent_out
+            sys.stderr = persistent_err
+            sys.__stderr__ = persistent_err
+            _rebind_closed_log_handlers(persistent_err)
 
         elapsed = time.monotonic() - t0
         proto_out.write(f"DONE {exit_code} {elapsed:.6f}\n")

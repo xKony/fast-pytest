@@ -602,7 +602,27 @@ testpaths = ["tests"]
         write_file(dyn_repo / "shared_mod" / "__init__.py", "")
         write_file(
             dyn_repo / "shared_mod" / "counter.py",
-            """IMPORT_COUNT = 1
+            """import logging
+
+IMPORT_COUNT = 1
+
+# Module-level StreamHandler caches sys.stderr at import time; verify it stays
+# open and usable across multiple work units in a persistent warm worker.
+logging.raiseExceptions = True
+HANDLER = logging.StreamHandler()
+LOGGER = logging.getLogger("shared_mod.counter")
+LOGGER.setLevel(logging.INFO)
+LOGGER.addHandler(HANDLER)
+
+
+def emit_log(msg: str) -> None:
+    assert not HANDLER.stream.closed, "cached StreamHandler stderr was closed"
+    HANDLER.stream.write(f"{msg}\\n")
+    HANDLER.stream.flush()
+    record = LOGGER.makeRecord(
+        LOGGER.name, logging.INFO, __file__, 0, msg, (), None
+    )
+    HANDLER.emit(record)
 """,
         )
         # File 0 is unexpectedly slow (0.9s), while files 1..5 take 0.15s each.
@@ -618,6 +638,7 @@ import shared_mod.counter as counter
 
 def test_straggler():
     assert counter.IMPORT_COUNT == 1
+    counter.emit_log("from test_dyn_0")
     time.sleep(0.9)
     assert os.getpid() > 0
 """,
@@ -632,6 +653,7 @@ import shared_mod.counter as counter
 
 def test_fast_{i}():
     assert counter.IMPORT_COUNT == 1
+    counter.emit_log("from test_dyn_{i}")
     time.sleep(0.15)
     assert os.getpid() > 0
 """,
