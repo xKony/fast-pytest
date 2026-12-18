@@ -137,23 +137,34 @@ pub fn update_startup_overhead(cache: &mut TimingCache, observed_samples: &[f64]
 /// Returns true if pytest `extra_args` contain selection or early-exit flags that
 /// would execute only a subset of tests and therefore poison full-file timing caches.
 pub fn has_partial_run_flags(extra_args: &[String]) -> bool {
-    extra_args.iter().any(|arg| {
-        matches!(
-            arg.as_str(),
-            "-k" | "-m"
-                | "-x"
-                | "--exitfirst"
-                | "--maxfail"
-                | "--lf"
-                | "--last-failed"
-                | "--ff"
-                | "--failed-first"
-                | "--collect-only"
-                | "--co"
-        ) || arg.starts_with("-k")
-            || arg.starts_with("-m")
-            || arg.starts_with("--maxfail=")
-    })
+    let mut iter = extra_args.iter();
+    while let Some(arg) = iter.next() {
+        let s = arg.as_str();
+        match s {
+            "-k" | "-m" | "-x" | "--exitfirst" | "--lf" | "--last-failed" | "--ff"
+            | "--failed-first" | "--collect-only" | "--co" | "--deselect" | "--ignore"
+            | "--ignore-glob" | "--sw" | "--stepwise" | "--sw-skip" | "--stepwise-skip" => {
+                return true;
+            }
+            "--maxfail" => {
+                if iter.next().map(String::as_str) != Some("0") {
+                    return true;
+                }
+            }
+            _ => {
+                if s.starts_with("-k")
+                    || s.starts_with("-m")
+                    || s.starts_with("--deselect=")
+                    || s.starts_with("--ignore=")
+                    || s.starts_with("--ignore-glob=")
+                    || s.strip_prefix("--maxfail=").is_some_and(|val| val != "0")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Load timing cache from JSON file, returning an empty map if missing or unreadable.
@@ -702,7 +713,32 @@ mod tests {
         assert!(has_partial_run_flags(&to_vec(&["--failed-first"])));
         assert!(has_partial_run_flags(&to_vec(&["--collect-only"])));
         assert!(has_partial_run_flags(&to_vec(&["--co"])));
+        assert!(has_partial_run_flags(&to_vec(&[
+            "--deselect",
+            "tests/test_big.py::test_slow"
+        ])));
+        assert!(has_partial_run_flags(&to_vec(&[
+            "--deselect=tests/test_big.py::test_slow"
+        ])));
+        assert!(has_partial_run_flags(&to_vec(&["--ignore", "tests/slow"])));
+        assert!(has_partial_run_flags(&to_vec(&["--ignore=tests/slow"])));
+        assert!(has_partial_run_flags(&to_vec(&[
+            "--ignore-glob",
+            "*_slow.py"
+        ])));
+        assert!(has_partial_run_flags(&to_vec(&["--ignore-glob=*_slow.py"])));
+        assert!(has_partial_run_flags(&to_vec(&["--sw"])));
+        assert!(has_partial_run_flags(&to_vec(&["--stepwise"])));
+        assert!(has_partial_run_flags(&to_vec(&["--sw-skip"])));
+        assert!(has_partial_run_flags(&to_vec(&["--stepwise-skip"])));
+        assert!(has_partial_run_flags(&to_vec(&["--maxfail"])));
+        assert!(has_partial_run_flags(&to_vec(&[
+            "--maxfail=0",
+            "--deselect=tests/test_a.py::test_one"
+        ])));
 
+        assert!(!has_partial_run_flags(&to_vec(&["--maxfail=0"])));
+        assert!(!has_partial_run_flags(&to_vec(&["--maxfail", "0", "-q"])));
         assert!(!has_partial_run_flags(&to_vec(&[
             "-q",
             "--tb=short",
