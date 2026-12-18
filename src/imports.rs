@@ -244,6 +244,19 @@ pub fn affinity_imports_from_targets(targets: &BTreeSet<String>) -> BTreeSet<Str
         .collect()
 }
 
+/// Compute inverse document frequency (IDF) weight for an affinity import across
+/// `total_units` parallel work units so ubiquitous local packages do not dominate
+/// heavy third-party libraries during clustering and batch compatibility checks.
+pub(crate) fn import_idf_weight(doc_freq: usize, total_units: usize) -> f64 {
+    if total_units == 0 {
+        return 0.0;
+    }
+    let df = doc_freq.min(total_units);
+    ((total_units as f64 + 1.0) / (df as f64 + 1.0))
+        .ln()
+        .max(0.0)
+}
+
 /// Iterate over logical Python code lines with comments, string literals, and
 /// triple-quoted strings stripped, joining trailing `\` line continuations.
 pub(crate) fn for_each_logical_code_line(source: &str, mut on_line: impl FnMut(&str)) {
@@ -579,5 +592,19 @@ import alpha, \\
         assert!(is_stdlib("__future__"));
         assert!(is_stdlib("zoneinfo"));
         assert!(!is_stdlib("numpy"));
+    }
+
+    #[test]
+    fn import_idf_weight_should_zero_ubiquitous_and_rank_rarer_imports_higher() {
+        assert_eq!(import_idf_weight(0, 0), 0.0);
+        assert_eq!(import_idf_weight(70, 70), 0.0);
+        assert_eq!(import_idf_weight(75, 70), 0.0);
+
+        let w_ubiquitous = import_idf_weight(65, 70);
+        let w_common = import_idf_weight(18, 70);
+        let w_rare = import_idf_weight(2, 70);
+        assert!(w_ubiquitous > 0.0 && w_ubiquitous < 0.15);
+        assert!(w_common > w_ubiquitous);
+        assert!(w_rare > w_common);
     }
 }

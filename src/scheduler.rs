@@ -3,6 +3,7 @@ use std::collections::HashMap;
 
 use crate::cache::TimingCache;
 use crate::discovery::TestFile;
+use crate::imports::import_idf_weight;
 use crate::planner::{ExecutionPlan, WorkUnit};
 
 /// Minimum percentage of parallel test files with cached timings required for `auto` mode
@@ -199,6 +200,7 @@ const MIN_BATCH_IMPORT_JACCARD: f64 = 0.5;
 struct PendingEntry {
     unit: WorkUnit,
     import_ids: Vec<usize>,
+    total_import_weight: f64,
     conftest_id: Option<usize>,
 }
 
@@ -217,6 +219,7 @@ pub struct WorkQueue {
     warm_worker_count: usize,
     num_imports: usize,
     num_conftests: usize,
+    import_weights: Vec<f64>,
     worker_started: Vec<bool>,
     worker_imports: Vec<Vec<bool>>,
     worker_conftests: Vec<Vec<bool>>,
@@ -235,10 +238,12 @@ impl WorkQueue {
         });
 
         let cached_max_est = units.first().map(|u| u.estimated_secs.max(0.05));
+        let total_units = units.len();
         let mut remaining_secs = 0.0_f64;
         let mut import_intern: HashMap<String, usize> = HashMap::new();
+        let mut import_doc_freq: Vec<usize> = Vec::new();
         let mut conftest_intern: HashMap<String, usize> = HashMap::new();
-        let mut pending = Vec::with_capacity(units.len());
+        let mut pending = Vec::with_capacity(total_units);
 
         for unit in units {
             remaining_secs += unit.estimated_secs;
@@ -249,6 +254,12 @@ impl WorkQueue {
                 .collect();
             import_ids.sort_unstable();
             import_ids.dedup();
+            for &id in &import_ids {
+                if id == import_doc_freq.len() {
+                    import_doc_freq.push(0);
+                }
+                import_doc_freq[id] += 1;
+            }
             let conftest_id = if unit.conftest_dir.is_empty() {
                 None
             } else {
@@ -257,8 +268,17 @@ impl WorkQueue {
             pending.push(PendingEntry {
                 unit,
                 import_ids,
+                total_import_weight: 0.0,
                 conftest_id,
             });
+        }
+
+        let import_weights: Vec<f64> = import_doc_freq
+            .into_iter()
+            .map(|df| import_idf_weight(df, total_units))
+            .collect();
+        for entry in &mut pending {
+            entry.total_import_weight = entry.import_ids.iter().map(|&id| import_weights[id]).sum();
         }
 
         let num_imports = import_intern.len();
@@ -272,6 +292,7 @@ impl WorkQueue {
             warm_worker_count: 0,
             num_imports,
             num_conftests,
+            import_weights,
             worker_started: vec![false; slots],
             worker_imports: vec![vec![false; num_imports]; slots],
             worker_conftests: vec![vec![false; num_conftests]; slots],
@@ -347,6 +368,7 @@ impl WorkQueue {
         let mut best_score = score_entry(
             &self.pending[0],
             max_est,
+            &self.import_weights,
             my_imports,
             my_conftests,
             &self.claimed_imports,
@@ -356,6 +378,7 @@ impl WorkQueue {
             let score = score_entry(
                 entry,
                 max_est,
+                &self.import_weights,
                 my_imports,
                 my_conftests,
                 &self.claimed_imports,
@@ -396,13 +419,18 @@ impl WorkQueue {
         let mut batch_est = seed.unit.estimated_secs;
         let mut batch = vec![seed.unit];
         let seed_imports = seed.import_ids;
+        let seed_weight = seed.total_import_weight;
         let seed_conftest = seed.conftest_id;
 
         while batch_est < budget && !self.pending.is_empty() {
             let room = budget - batch_est;
-            let Some(next_idx) =
-                self.find_best_batch_candidate(worker_id, &seed_imports, seed_conftest, room)
-            else {
+            let Some(next_idx) = self.find_best_batch_candidate(
+                worker_id,
+                &seed_imports,
+                seed_weight,
+                seed_conftest,
+                room,
+            ) else {
                 break;
             };
             let entry = self.remove_pending(next_idx);
@@ -433,6 +461,7 @@ impl WorkQueue {
         &mut self,
         worker_id: usize,
         seed_imports: &[usize],
+        seed_weight: f64,
         seed_conftest: Option<usize>,
         room: f64,
     ) -> Option<usize> {
@@ -443,13 +472,20 @@ impl WorkQueue {
 
         for (idx, entry) in self.pending.iter().enumerate() {
             if entry.unit.estimated_secs > room
-                || !is_batch_compatible(seed_imports, seed_conftest, entry)
+                || !is_batch_compatible(
+                    seed_imports,
+                    seed_weight,
+                    seed_conftest,
+                    entry,
+                    &self.import_weights,
+                )
             {
                 continue;
             }
             let score = score_entry(
                 entry,
                 max_est,
+                &self.import_weights,
                 my_imports,
                 my_conftests,
                 &self.claimed_imports,
@@ -506,35 +542,38 @@ fn is_better_candidate(
 
 fn is_batch_compatible(
     seed_imports: &[usize],
+    seed_weight: f64,
     seed_conftest: Option<usize>,
     candidate: &PendingEntry,
+    import_weights: &[f64],
 ) -> bool {
-    if seed_imports.is_empty() && candidate.import_ids.is_empty() {
+    let cand_weight = candidate.total_import_weight;
+    if seed_weight <= 0.0 && cand_weight <= 0.0 {
         return seed_conftest == candidate.conftest_id;
     }
-    if seed_imports.is_empty() || candidate.import_ids.is_empty() {
+    if seed_weight <= 0.0 || cand_weight <= 0.0 {
         return false;
     }
 
-    // O(1) Jaccard upper bound for MIN_BATCH_IMPORT_JACCARD (0.5):
-    // even if the smaller set is a full subset of the larger, min / max < 0.5 iff 2 * min < max.
-    let (min_len, max_len) = if seed_imports.len() <= candidate.import_ids.len() {
-        (seed_imports.len(), candidate.import_ids.len())
+    // O(1) IDF-weighted Jaccard upper bound: even if the lighter set is a full subset
+    // of the heavier, shared / union <= min_w / max_w.
+    let (min_w, max_w) = if seed_weight <= cand_weight {
+        (seed_weight, cand_weight)
     } else {
-        (candidate.import_ids.len(), seed_imports.len())
+        (cand_weight, seed_weight)
     };
-    if min_len.saturating_mul(2) < max_len {
+    if min_w + 1e-12 < max_w * MIN_BATCH_IMPORT_JACCARD {
         return false;
     }
 
     // Two-pointer intersection over sorted, deduplicated interned import IDs.
-    let mut shared = 0usize;
+    let mut shared_weight = 0.0_f64;
     let mut i = 0usize;
     let mut j = 0usize;
     while i < seed_imports.len() && j < candidate.import_ids.len() {
         match seed_imports[i].cmp(&candidate.import_ids[j]) {
             Ordering::Equal => {
-                shared += 1;
+                shared_weight += import_weights[seed_imports[i]];
                 i += 1;
                 j += 1;
             }
@@ -542,16 +581,17 @@ fn is_batch_compatible(
             Ordering::Greater => j += 1,
         }
     }
-    if shared == 0 {
+    if shared_weight <= 0.0 {
         return false;
     }
-    let union = seed_imports.len() + candidate.import_ids.len() - shared;
-    (shared as f64 / union as f64) >= MIN_BATCH_IMPORT_JACCARD
+    let union_weight = (seed_weight + cand_weight - shared_weight).max(0.0);
+    union_weight > 0.0 && (shared_weight / union_weight) >= MIN_BATCH_IMPORT_JACCARD
 }
 
 fn score_entry(
     entry: &PendingEntry,
     max_est: f64,
+    import_weights: &[f64],
     my_imports: &[bool],
     my_conftests: &[bool],
     claimed_imports: &[bool],
@@ -559,20 +599,23 @@ fn score_entry(
     let mut own_overlap = 0.0_f64;
     let mut other_overlap = 0.0_f64;
 
-    if !entry.import_ids.is_empty() {
-        let total = entry.import_ids.len() as f64;
-        let mut shared_mine = 0usize;
-        let mut claimed_other = 0usize;
+    if entry.total_import_weight > 0.0 {
+        let mut shared_mine = 0.0_f64;
+        let mut claimed_other = 0.0_f64;
 
         for &imp in &entry.import_ids {
+            let weight = import_weights[imp];
+            if weight <= 0.0 {
+                continue;
+            }
             if my_imports[imp] {
-                shared_mine += 1;
+                shared_mine += weight;
             } else if claimed_imports[imp] {
-                claimed_other += 1;
+                claimed_other += weight;
             }
         }
-        own_overlap += shared_mine as f64 / total;
-        other_overlap += claimed_other as f64 / total;
+        own_overlap += shared_mine / entry.total_import_weight;
+        other_overlap += claimed_other / entry.total_import_weight;
     }
 
     if let Some(cid) = entry.conftest_id {
@@ -945,29 +988,66 @@ mod tests {
 
     #[test]
     fn is_batch_compatible_should_enforce_jaccard_bound_and_handle_sorted_deduped_imports() {
-        let make_entry = |import_ids: Vec<usize>, conftest_id: Option<usize>| PendingEntry {
-            unit: unit("tests/cand.py", 0.1, &[], ""),
-            import_ids,
-            conftest_id,
+        let uniform = vec![1.0; 5];
+        let make_entry = |import_ids: Vec<usize>, conftest_id: Option<usize>, weights: &[f64]| {
+            let total_import_weight = import_ids.iter().map(|&id| weights[id]).sum();
+            PendingEntry {
+                unit: unit("tests/cand.py", 0.1, &[], ""),
+                import_ids,
+                total_import_weight,
+                conftest_id,
+            }
         };
 
         // Exact 0.5 boundary: 2 shared / 4 union -> compatible.
         assert!(is_batch_compatible(
             &[1, 3],
+            2.0,
             None,
-            &make_entry(vec![0, 1, 2, 3], None)
+            &make_entry(vec![0, 1, 2, 3], None, &uniform),
+            &uniform,
         ));
-        // Length bound rejects 2 vs 5 immediately (max possible Jaccard 2/5 = 0.4 < 0.5).
+        // Weight bound rejects 2.0 vs 5.0 immediately (max possible Jaccard 2/5 = 0.4 < 0.5).
         assert!(!is_batch_compatible(
             &[1, 3],
+            2.0,
             None,
-            &make_entry(vec![0, 1, 2, 3, 4], None)
+            &make_entry(vec![0, 1, 2, 3, 4], None, &uniform),
+            &uniform,
         ));
         // Equal length with insufficient overlap: 1 shared / 5 union = 0.2 < 0.5.
         assert!(!is_batch_compatible(
             &[0, 1, 2],
+            3.0,
             None,
-            &make_entry(vec![2, 3, 4], None)
+            &make_entry(vec![2, 3, 4], None, &uniform),
+            &uniform,
+        ));
+
+        // Zero-weight ubiquitous imports must NOT dilute a matching heavy import.
+        let skewed = vec![0.0, 1.5, 0.0, 0.0, 0.0];
+        assert!(is_batch_compatible(
+            &[0, 1],
+            1.5,
+            None,
+            &make_entry(vec![0, 1, 2, 3, 4], None, &skewed),
+            &skewed,
+        ));
+        // Pure ubiquitous entry (weight 0.0) must NOT mix with a heavy entry (weight > 0.0).
+        assert!(!is_batch_compatible(
+            &[0, 1],
+            1.5,
+            None,
+            &make_entry(vec![0], None, &skewed),
+            &skewed,
+        ));
+        // Pure ubiquitous entries with the same conftest remain batchable.
+        assert!(is_batch_compatible(
+            &[0],
+            0.0,
+            Some(0),
+            &make_entry(vec![0], Some(0), &skewed),
+            &skewed,
         ));
 
         // WorkQueue::new must sort and deduplicate import IDs regardless of input order.
@@ -982,8 +1062,114 @@ mod tests {
         assert!(queue.pending[0].import_ids[0] < queue.pending[0].import_ids[1]);
         assert!(is_batch_compatible(
             &queue.pending[0].import_ids,
+            queue.pending[0].total_import_weight,
             queue.pending[0].conftest_id,
             &queue.pending[1],
+            &queue.import_weights,
         ));
+    }
+
+    #[test]
+    fn work_queue_pop_batch_should_ignore_ubiquitous_package_when_grouping() {
+        // Mirror {common, pandas}, {common, polars}, and {common} where `common` appears in
+        // almost every file (not just 100%, so its IDF weight is small and nonzero).
+        let mut units = Vec::new();
+        for i in 0..4 {
+            units.push(unit(
+                &format!("tests/pandas/test_p_{i}.py"),
+                0.6,
+                &["common", "pandas"],
+                "tests",
+            ));
+        }
+        for i in 0..4 {
+            units.push(unit(
+                &format!("tests/polars/test_l_{i}.py"),
+                0.6,
+                &["common", "polars"],
+                "tests",
+            ));
+        }
+        for i in 0..8 {
+            units.push(unit(
+                &format!("tests/unit/test_u_{i}.py"),
+                0.25,
+                &["common"],
+                "tests",
+            ));
+        }
+        // Single file without `common` so `common` has df = 16/17 (nonzero IDF weight).
+        units.push(unit("tests/smoke/test_smoke.py", 0.25, &[], ""));
+
+        // Total = 7.05s, 2 workers -> budget = 7.05 / 4 = 1.7625s (fits 2 pandas/polars files).
+        let mut queue = WorkQueue::new(units, 2);
+
+        let w0_batch = queue.pop_batch(0);
+        let w0_targets: Vec<&str> = w0_batch.iter().map(|u| u.target.as_str()).collect();
+        assert_eq!(w0_targets.len(), 2);
+        assert!(
+            w0_targets.iter().all(|t| t.contains("/pandas/")),
+            "expected pure pandas batch without mixing common/polars, got {w0_targets:?}"
+        );
+
+        let w1_batch = queue.pop_batch(1);
+        let w1_targets: Vec<&str> = w1_batch.iter().map(|u| u.target.as_str()).collect();
+        assert_eq!(w1_targets.len(), 2);
+        assert!(
+            w1_targets.iter().all(|t| t.contains("/polars/")),
+            "expected pure polars batch without mixing common/pandas, got {w1_targets:?}"
+        );
+    }
+
+    #[test]
+    fn work_queue_pop_batch_should_keep_pure_common_files_separate_from_heavy_groups() {
+        let mut units = vec![
+            unit(
+                "tests/pandas/test_p_0.py",
+                0.4,
+                &["common", "pandas"],
+                "tests",
+            ),
+            unit("tests/unit/test_u_0.py", 0.2, &["common"], "tests"),
+            unit("tests/unit/test_u_1.py", 0.2, &["common"], "tests"),
+            unit("tests/unit/test_u_2.py", 0.2, &["common"], "tests"),
+            unit("tests/unit/test_u_3.py", 0.2, &["common"], "tests"),
+            unit(
+                "tests/polars/test_l_0.py",
+                0.4,
+                &["common", "polars"],
+                "tests",
+            ),
+        ];
+        // Add one file without `common` so `common` has small nonzero IDF weight (6/7).
+        units.push(unit("tests/smoke/test_smoke.py", 0.1, &[], ""));
+
+        let mut queue = WorkQueue::new(units, 2);
+        let first_batch = queue.pop_batch(0);
+        assert_eq!(
+            first_batch
+                .iter()
+                .map(|u| u.target.as_str())
+                .collect::<Vec<_>>(),
+            vec!["tests/pandas/test_p_0.py"],
+            "pure {{common}} files must not be packed into a heavy pandas batch"
+        );
+
+        let second_batch = queue.pop_batch(1);
+        assert_eq!(
+            second_batch
+                .iter()
+                .map(|u| u.target.as_str())
+                .collect::<Vec<_>>(),
+            vec!["tests/polars/test_l_0.py"],
+            "pure {{common}} files must not be packed into a heavy polars batch"
+        );
+
+        let unit_batch = queue.pop_batch(0);
+        let unit_targets: Vec<&str> = unit_batch.iter().map(|u| u.target.as_str()).collect();
+        assert!(
+            unit_targets.len() >= 2 && unit_targets.iter().all(|t| t.contains("/unit/")),
+            "pure {{common}} files should still batch together, got {unit_targets:?}"
+        );
     }
 }

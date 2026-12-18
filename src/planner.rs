@@ -1,10 +1,11 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::cache::{
     cached_startup_overhead, cached_test_durations_for_file, cached_worker_startup, TimingCache,
 };
 use crate::discovery::TestFile;
+use crate::imports::import_idf_weight;
 
 /// Default multiplier over target bucket duration above which a slow file is split
 /// into individual pytest node IDs.
@@ -446,6 +447,18 @@ pub fn build_plan_with_options(
             .then_with(|| a.target.cmp(&b.target))
     });
 
+    let mut import_doc_freq: HashMap<&str, usize> = HashMap::new();
+    for unit in &work_units {
+        for imp in &unit.affinity_imports {
+            *import_doc_freq.entry(imp.as_str()).or_insert(0) += 1;
+        }
+    }
+    let total_units = work_units.len();
+    let import_weights: HashMap<&str, f64> = import_doc_freq
+        .into_iter()
+        .map(|(imp, df)| (imp, import_idf_weight(df, total_units)))
+        .collect();
+
     struct BucketState<'a> {
         files: Vec<String>,
         estimated_secs: f64,
@@ -477,6 +490,7 @@ pub fn build_plan_with_options(
                 &state.imports,
                 &state.conftest_dirs,
                 &claimed_imports,
+                &import_weights,
                 unit,
                 target_bucket_secs,
                 balance_budget,
@@ -560,11 +574,13 @@ const OVER_TARGET_CREDIT_WEIGHT: f64 = 0.20;
 const OVER_BUDGET_CREDIT_WEIGHT: f64 = 0.05;
 const DUPLICATE_IMPORT_PENALTY_WEIGHT: f64 = 0.15;
 
+#[allow(clippy::too_many_arguments)]
 fn bucket_score(
     current_load: f64,
     bucket_imports: &HashSet<&str>,
     bucket_conftests: &HashSet<&str>,
     claimed_imports: &HashSet<&str>,
+    import_weights: &HashMap<&str, f64>,
     unit: &WorkUnit,
     target_bucket_secs: f64,
     balance_budget: f64,
@@ -576,18 +592,26 @@ fn bucket_score(
     }
 
     let mut overlap = 0.0_f64;
-    let mut new_claimed_imports = 0usize;
+    let mut total_weight = 0.0_f64;
+    let mut new_claimed_weight = 0.0_f64;
     if !unit.affinity_imports.is_empty() {
-        let mut shared = 0usize;
+        let mut shared_weight = 0.0_f64;
         for imp in &unit.affinity_imports {
             let imp_str = imp.as_str();
+            let weight = import_weights.get(imp_str).copied().unwrap_or(0.0);
+            if weight <= 0.0 {
+                continue;
+            }
+            total_weight += weight;
             if bucket_imports.contains(imp_str) {
-                shared += 1;
+                shared_weight += weight;
             } else if claimed_imports.contains(imp_str) {
-                new_claimed_imports += 1;
+                new_claimed_weight += weight;
             }
         }
-        overlap += shared as f64 / unit.affinity_imports.len() as f64;
+        if total_weight > 0.0 {
+            overlap += shared_weight / total_weight;
+        }
     }
     if !unit.conftest_dir.is_empty() && bucket_conftests.contains(unit.conftest_dir.as_str()) {
         overlap += 0.25;
@@ -619,8 +643,8 @@ fn bucket_score(
         0.0
     };
 
-    let duplicate_import_penalty = if new_claimed_imports > 0 {
-        let ratio = new_claimed_imports as f64 / unit.affinity_imports.len() as f64;
+    let duplicate_import_penalty = if new_claimed_weight > 0.0 && total_weight > 0.0 {
+        let ratio = new_claimed_weight / total_weight;
         ratio * target_bucket_secs * DUPLICATE_IMPORT_PENALTY_WEIGHT
     } else {
         0.0
@@ -1093,6 +1117,10 @@ mod tests {
         b1_imports.insert("bizapp");
         b1_imports.insert("polars");
         let claimed: HashSet<&str> = ["bizapp", "pandas", "polars"].into_iter().collect();
+        let import_weights: HashMap<&str, f64> =
+            [("bizapp", 0.0), ("pandas", 1.4), ("polars", 1.3)]
+                .into_iter()
+                .collect();
         let empty_conftests = HashSet::new();
 
         let polars_unit = WorkUnit {
@@ -1102,13 +1130,105 @@ mod tests {
             conftest_dir: String::new(),
         };
 
-        let score_b0 = bucket_score(2.0, &b0_imports, &empty_conftests, &claimed, &polars_unit, 4.0, 4.6);
-        let score_b1 = bucket_score(2.0, &b1_imports, &empty_conftests, &claimed, &polars_unit, 4.0, 4.6);
-        let score_no_penalty =
-            bucket_score(2.0, &b0_imports, &empty_conftests, &HashSet::new(), &polars_unit, 4.0, 4.6);
+        let score_b0 = bucket_score(
+            2.0,
+            &b0_imports,
+            &empty_conftests,
+            &claimed,
+            &import_weights,
+            &polars_unit,
+            4.0,
+            4.6,
+        );
+        let score_b1 = bucket_score(
+            2.0,
+            &b1_imports,
+            &empty_conftests,
+            &claimed,
+            &import_weights,
+            &polars_unit,
+            4.0,
+            4.6,
+        );
+        let score_no_penalty = bucket_score(
+            2.0,
+            &b0_imports,
+            &empty_conftests,
+            &HashSet::new(),
+            &import_weights,
+            &polars_unit,
+            4.0,
+            4.6,
+        );
 
         assert!(score_b1 < score_b0);
         assert!(score_b0 > score_no_penalty);
+        // Ubiquitous bizapp carries weight 0.0, so b0 gets no overlap credit at all.
+        assert!((score_no_penalty - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn build_plan_should_not_merge_distinct_heavy_imports_due_to_ubiquitous_package() {
+        let mut tests = Vec::new();
+        let mut cache = TimingCache::new();
+        // Mirror {common, pandas}, {common, polars}, and {common} where `common` is ubiquitous.
+        for i in 0..4 {
+            let key = format!("tests/pandas/test_p_{i:02}.py");
+            tests.push(make_test(&key, &["common", "pandas"], "tests", false));
+            cache.insert(key, 1.0);
+        }
+        for i in 0..4 {
+            let key = format!("tests/polars/test_l_{i:02}.py");
+            tests.push(make_test(&key, &["common", "polars"], "tests", false));
+            cache.insert(key, 1.0);
+        }
+        for i in 0..8 {
+            let key = format!("tests/unit/test_u_{i:02}.py");
+            tests.push(make_test(&key, &["common"], "tests", false));
+            cache.insert(key, 0.5);
+        }
+        // Add one file without `common` so `common` has small nonzero IDF weight (16/17).
+        tests.push(make_test("tests/smoke/test_smoke.py", &[], "", false));
+        cache.insert("tests/smoke/test_smoke.py".to_string(), 0.2);
+
+        let plan = build_plan(&tests, &cache, 3);
+        assert_eq!(plan.parallel_buckets.len(), 3);
+
+        for bucket in &plan.parallel_buckets {
+            let has_pandas = bucket.files.iter().any(|f| f.contains("/pandas/"));
+            let has_polars = bucket.files.iter().any(|f| f.contains("/polars/"));
+            assert!(
+                !(has_pandas && has_polars),
+                "ubiquitous package caused pandas and polars to merge: {bucket:?}"
+            );
+        }
+
+        let pandas_bucket = plan
+            .parallel_buckets
+            .iter()
+            .find(|b| b.files.iter().any(|f| f.contains("/pandas/")))
+            .expect("pandas bucket");
+        assert_eq!(
+            pandas_bucket
+                .files
+                .iter()
+                .filter(|f| f.contains("/pandas/"))
+                .count(),
+            4
+        );
+        let polars_bucket = plan
+            .parallel_buckets
+            .iter()
+            .find(|b| b.files.iter().any(|f| f.contains("/polars/")))
+            .expect("polars bucket");
+        assert_eq!(
+            polars_bucket
+                .files
+                .iter()
+                .filter(|f| f.contains("/polars/"))
+                .count(),
+            4
+        );
     }
 
     #[test]
