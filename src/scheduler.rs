@@ -212,9 +212,12 @@ struct PendingEntry {
 pub struct WorkQueue {
     pending: Vec<PendingEntry>,
     cached_max_est: Option<f64>,
+    remaining_secs: f64,
     worker_count: usize,
+    warm_worker_count: usize,
     num_imports: usize,
     num_conftests: usize,
+    worker_started: Vec<bool>,
     worker_imports: Vec<Vec<bool>>,
     worker_conftests: Vec<Vec<bool>>,
     claimed_imports: Vec<bool>,
@@ -232,16 +235,20 @@ impl WorkQueue {
         });
 
         let cached_max_est = units.first().map(|u| u.estimated_secs.max(0.05));
+        let mut remaining_secs = 0.0_f64;
         let mut import_intern: HashMap<String, usize> = HashMap::new();
         let mut conftest_intern: HashMap<String, usize> = HashMap::new();
         let mut pending = Vec::with_capacity(units.len());
 
         for unit in units {
-            let import_ids = unit
+            remaining_secs += unit.estimated_secs;
+            let mut import_ids: Vec<usize> = unit
                 .affinity_imports
                 .iter()
                 .map(|imp| intern_str(&mut import_intern, imp))
                 .collect();
+            import_ids.sort_unstable();
+            import_ids.dedup();
             let conftest_id = if unit.conftest_dir.is_empty() {
                 None
             } else {
@@ -260,9 +267,12 @@ impl WorkQueue {
         Self {
             pending,
             cached_max_est,
+            remaining_secs,
             worker_count: slots,
+            warm_worker_count: 0,
             num_imports,
             num_conftests,
+            worker_started: vec![false; slots],
             worker_imports: vec![vec![false; num_imports]; slots],
             worker_conftests: vec![vec![false; num_conftests]; slots],
             claimed_imports: vec![false; num_imports],
@@ -286,6 +296,7 @@ impl WorkQueue {
         if worker_id >= self.worker_imports.len() {
             let num_imports = self.num_imports;
             let num_conftests = self.num_conftests;
+            self.worker_started.resize(worker_id + 1, false);
             self.worker_imports
                 .resize_with(worker_id + 1, || vec![false; num_imports]);
             self.worker_conftests
@@ -309,6 +320,11 @@ impl WorkQueue {
 
     fn remove_pending(&mut self, idx: usize) -> PendingEntry {
         let entry = self.pending.swap_remove(idx);
+        if self.pending.is_empty() {
+            self.remaining_secs = 0.0;
+        } else {
+            self.remaining_secs = (self.remaining_secs - entry.unit.estimated_secs).max(0.0);
+        }
         if let Some(max_est) = self.cached_max_est {
             if entry.unit.estimated_secs >= max_est {
                 self.cached_max_est = None;
@@ -357,16 +373,22 @@ impl WorkQueue {
     }
 
     /// Pop an affinity-compatible batch of pending work units for `worker_id` using
-    /// factoring self-scheduling (`remaining_secs / (worker_count * 2.0)`, floored at
-    /// `MIN_BATCH_SECS`). Large stragglers always dispatch solo while groups of fast,
-    /// affinity-matched files run together in a single `pytest.main()` invocation.
+    /// factoring self-scheduling (`remaining_secs / (worker_count * 2.0)`). The
+    /// `MIN_BATCH_SECS` floor groups tiny cold-start files into fewer `pytest.main()`
+    /// sessions, while capping that floor at `remaining_secs / warm_worker_count` once
+    /// multiple workers are active prevents one worker from starving siblings at the tail.
     pub fn pop_batch(&mut self, worker_id: usize) -> Vec<WorkUnit> {
         if self.pending.is_empty() {
             return Vec::new();
         }
-        let remaining_secs: f64 = self.pending.iter().map(|e| e.unit.estimated_secs).sum();
-        let budget =
-            (remaining_secs / (self.worker_count as f64 * BATCH_FACTOR)).max(MIN_BATCH_SECS);
+        let factoring_budget = self.remaining_secs / (self.worker_count as f64 * BATCH_FACTOR);
+        let floor = if self.warm_worker_count > 1 {
+            let fair_share = self.remaining_secs / self.warm_worker_count as f64;
+            MIN_BATCH_SECS.min(fair_share)
+        } else {
+            MIN_BATCH_SECS
+        };
+        let budget = factoring_budget.max(floor);
 
         let Some(seed) = self.pop_next_entry(worker_id) else {
             return Vec::new();
@@ -393,6 +415,10 @@ impl WorkQueue {
     }
 
     fn record_worker_warmth(&mut self, worker_id: usize, entry: &PendingEntry) {
+        if !self.worker_started[worker_id] {
+            self.worker_started[worker_id] = true;
+            self.warm_worker_count += 1;
+        }
         let my_imports = &mut self.worker_imports[worker_id];
         for &imp in &entry.import_ids {
             my_imports[imp] = true;
@@ -489,11 +515,33 @@ fn is_batch_compatible(
     if seed_imports.is_empty() || candidate.import_ids.is_empty() {
         return false;
     }
-    let shared = candidate
-        .import_ids
-        .iter()
-        .filter(|imp| seed_imports.contains(imp))
-        .count();
+
+    // O(1) Jaccard upper bound for MIN_BATCH_IMPORT_JACCARD (0.5):
+    // even if the smaller set is a full subset of the larger, min / max < 0.5 iff 2 * min < max.
+    let (min_len, max_len) = if seed_imports.len() <= candidate.import_ids.len() {
+        (seed_imports.len(), candidate.import_ids.len())
+    } else {
+        (candidate.import_ids.len(), seed_imports.len())
+    };
+    if min_len.saturating_mul(2) < max_len {
+        return false;
+    }
+
+    // Two-pointer intersection over sorted, deduplicated interned import IDs.
+    let mut shared = 0usize;
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < seed_imports.len() && j < candidate.import_ids.len() {
+        match seed_imports[i].cmp(&candidate.import_ids[j]) {
+            Ordering::Equal => {
+                shared += 1;
+                i += 1;
+                j += 1;
+            }
+            Ordering::Less => i += 1,
+            Ordering::Greater => j += 1,
+        }
+    }
     if shared == 0 {
         return false;
     }
@@ -848,5 +896,94 @@ mod tests {
         assert_eq!(first.target, "tests/a.py");
         let second = queue.pop_next(3).expect("second unit for worker 3");
         assert_eq!(second.target, "tests/b.py");
+    }
+
+    #[test]
+    fn work_queue_pop_batch_should_not_starve_warm_workers_at_tail() {
+        // Seed 4 heavy units so all 4 workers become warm, then 20 tiny 0.05s files (1.0s tail).
+        let mut units: Vec<WorkUnit> = (0..4)
+            .map(|i| unit(&format!("tests/heavy_{i}.py"), 5.0, &[], "tests/unit"))
+            .collect();
+        for i in 0..20 {
+            units.push(unit(
+                &format!("tests/unit/test_{i:02}.py"),
+                0.05,
+                &[],
+                "tests/unit",
+            ));
+        }
+
+        let mut queue = WorkQueue::new(units, 4);
+        for w in 0..4 {
+            let heavy = queue.pop_next(w).expect("heavy seed");
+            assert!(heavy.target.starts_with("tests/heavy_"));
+        }
+        assert!((queue.remaining_secs - 1.0).abs() < 1e-6);
+
+        // With 4 warm workers and 1.0s remaining, no worker scoops 0.75s (15 files) under an
+        // uncapped MIN_BATCH_SECS floor; every warm worker gets a non-empty tapering slice
+        // bounded by its initial 0.25s (5-file) fair share.
+        let mut counts = Vec::new();
+        for w in 0..4 {
+            counts.push(queue.pop_batch(w).len());
+        }
+        assert!(
+            counts.iter().all(|&c| (1..=5).contains(&c)),
+            "expected all 4 warm workers to receive 1..=5 files, got {counts:?}"
+        );
+        assert_eq!(counts, vec![5, 3, 3, 2]);
+
+        // Drain the remaining 7 files and confirm incremental remaining_secs reaches 0.0 exactly.
+        let mut next_worker = 0usize;
+        while queue.remaining() > 0 {
+            let batch = queue.pop_batch(next_worker % 4);
+            assert!(!batch.is_empty());
+            next_worker += 1;
+        }
+        assert_eq!(queue.remaining_secs, 0.0);
+    }
+
+    #[test]
+    fn is_batch_compatible_should_enforce_jaccard_bound_and_handle_sorted_deduped_imports() {
+        let make_entry = |import_ids: Vec<usize>, conftest_id: Option<usize>| PendingEntry {
+            unit: unit("tests/cand.py", 0.1, &[], ""),
+            import_ids,
+            conftest_id,
+        };
+
+        // Exact 0.5 boundary: 2 shared / 4 union -> compatible.
+        assert!(is_batch_compatible(
+            &[1, 3],
+            None,
+            &make_entry(vec![0, 1, 2, 3], None)
+        ));
+        // Length bound rejects 2 vs 5 immediately (max possible Jaccard 2/5 = 0.4 < 0.5).
+        assert!(!is_batch_compatible(
+            &[1, 3],
+            None,
+            &make_entry(vec![0, 1, 2, 3, 4], None)
+        ));
+        // Equal length with insufficient overlap: 1 shared / 5 union = 0.2 < 0.5.
+        assert!(!is_batch_compatible(
+            &[0, 1, 2],
+            None,
+            &make_entry(vec![2, 3, 4], None)
+        ));
+
+        // WorkQueue::new must sort and deduplicate import IDs regardless of input order.
+        let queue = WorkQueue::new(
+            vec![
+                unit("tests/a.py", 1.0, &["zeta", "alpha", "zeta"], ""),
+                unit("tests/b.py", 1.0, &["alpha", "zeta"], ""),
+            ],
+            2,
+        );
+        assert_eq!(queue.pending[0].import_ids.len(), 2);
+        assert!(queue.pending[0].import_ids[0] < queue.pending[0].import_ids[1]);
+        assert!(is_batch_compatible(
+            &queue.pending[0].import_ids,
+            queue.pending[0].conftest_id,
+            &queue.pending[1],
+        ));
     }
 }
