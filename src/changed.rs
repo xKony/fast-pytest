@@ -533,6 +533,11 @@ fn is_filename_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
+/// Advance `idx` past the UTF-8 character starting at `idx` in `src`.
+fn next_char_offset(src: &str, idx: usize) -> usize {
+    idx + src[idx..].chars().next().map_or(1, char::len_utf8)
+}
+
 fn contains_filename_token(src: &str, file_name: &str) -> bool {
     let bytes = src.as_bytes();
     let mut offset = 0;
@@ -545,7 +550,7 @@ fn contains_filename_token(src: &str, file_name: &str) -> bool {
         if start_ok && end_ok {
             return true;
         }
-        offset = start + 1;
+        offset = next_char_offset(src, start);
     }
     false
 }
@@ -561,7 +566,7 @@ fn contains_template_prefix(src: &str, prefix: &str) -> bool {
         if start_ok && next_ok {
             return true;
         }
-        offset = start + 1;
+        offset = next_char_offset(src, start);
     }
     false
 }
@@ -578,7 +583,7 @@ fn contains_dir_token(src: &str, dir_name: &str) -> bool {
         if start_ok && end_ok {
             return true;
         }
-        offset = start + 1;
+        offset = next_char_offset(src, start);
     }
     false
 }
@@ -1015,5 +1020,33 @@ mod tests {
             .map(|t| t.key)
             .collect();
         assert_eq!(selected, vec!["tests/test_golden_glob.py".to_string()]);
+    }
+
+    #[test]
+    fn token_matchers_should_handle_non_ascii_filenames_prefixes_and_dirs_without_panicking() {
+        // Rejected first occurrence forces advancing past a multi-byte UTF-8 character (`ü`).
+        assert!(!contains_filename_token(
+            "load('prefix_über.csv')",
+            "über.csv"
+        ));
+        assert!(contains_filename_token(
+            "load('prefix_über.csv', 'über.csv')",
+            "über.csv"
+        ));
+
+        assert!(!contains_template_prefix("name = 'x_über_foo'", "über_"));
+        assert!(contains_template_prefix(
+            "a = 'x_über_foo'; b = f'über_{region}.csv'",
+            "über_"
+        ));
+
+        assert!(!contains_dir_token(
+            "path = 'données_backup/a.csv'",
+            "données"
+        ));
+        assert!(contains_dir_token(
+            "a = 'données_backup'; b = 'data/données/a.csv'",
+            "données"
+        ));
     }
 }

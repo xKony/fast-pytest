@@ -451,7 +451,7 @@ fn has_non_function_fixture_scope(source: &str) -> bool {
     }
 
     let mut in_triple: Option<u8> = None;
-    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let is_ident_char = |c: char| c.is_alphanumeric() || c == '_';
 
     for raw_line in source.lines() {
         let bytes = raw_line.as_bytes();
@@ -488,9 +488,10 @@ fn has_non_function_fixture_scope(source: &str) -> bool {
             }
 
             // Match `scope = "module" | "class" | "session" | "package"` (single or double quotes).
-            if raw_line[i..].starts_with("scope")
-                && (i == 0 || !is_ident(bytes[i - 1]))
-                && (i + 5 == len || !is_ident(bytes[i + 5]))
+            // Compare on bytes first so `i` and `i + 5` are guaranteed UTF-8 char boundaries.
+            if bytes[i..].starts_with(b"scope")
+                && !raw_line[..i].chars().next_back().is_some_and(is_ident_char)
+                && !raw_line[i + 5..].chars().next().is_some_and(is_ident_char)
             {
                 let after_scope = raw_line[i + 5..].trim_start();
                 if let Some(after_eq) = after_scope.strip_prefix('=') {
@@ -885,5 +886,35 @@ def test_b():
 
         let unittest_ok = "class TestUnit(unittest.TestCase):\n    def test_a(self): pass\n    def test_b(self): pass\n";
         assert!(analyze_test_file_for_splitting(unittest_ok, "tests/t.py", false).1);
+    }
+
+    #[test]
+    fn has_non_function_fixture_scope_should_handle_non_ascii_identifiers_without_panicking() {
+        let safe_non_ascii = r#"
+# mentions scope in a comment
+π = 3.14
+caféscope = "module"
+
+def test_café():
+    assert π > 3
+
+def test_naïve():
+    assert caféscope == "module"
+"#;
+        assert!(!has_non_function_fixture_scope(safe_non_ascii));
+        assert!(analyze_test_file_for_splitting(safe_non_ascii, "tests/test_utf8.py", false).1);
+
+        let scoped_non_ascii = r#"
+π = 3.14
+
+@pytest.fixture(scope="module")
+def shared_café():
+    return π
+
+def test_café(shared_café):
+    assert shared_café > 3
+"#;
+        assert!(has_non_function_fixture_scope(scoped_non_ascii));
+        assert!(!analyze_test_file_for_splitting(scoped_non_ascii, "tests/test_utf8.py", false).1);
     }
 }
