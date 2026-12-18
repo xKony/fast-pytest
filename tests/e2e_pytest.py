@@ -659,12 +659,14 @@ def test_fast_{i}():
 """,
             )
 
-        # Seed a stale cache where all files appear equally fast.
+        # Seed a stale single-line JSON cache where all files appear equally fast,
+        # using separate copies so the dynamic run does not overwrite the static run's cache.
         stale_cache = {f"tests/test_dyn_{i}.py": 0.10 for i in range(6)}
-        write_file(
-            dyn_repo / ".fast-pytest-cache.json",
-            json.dumps(stale_cache),
-        )
+        stale_cache_json = json.dumps(stale_cache)
+        dyn_cache_path = dyn_repo / "stale-dyn-cache.json"
+        static_cache_path = dyn_repo / "stale-static-cache.json"
+        write_file(dyn_cache_path, stale_cache_json)
+        write_file(static_cache_path, stale_cache_json)
 
         t_dyn_start = time.monotonic()
         res_dyn = run_cmd(
@@ -672,7 +674,8 @@ def test_fast_{i}():
                 str(binary),
                 "-j",
                 "2",
-                "--no-cache",
+                "--cache-file",
+                str(dyn_cache_path),
                 "--pytest",
                 pytest_override,
                 "--junitxml",
@@ -686,11 +689,21 @@ def test_fast_{i}():
         dyn_tree = ET.parse(dyn_repo / "reports" / "dyn-junit.xml")
         assert int(dyn_tree.getroot().attrib["tests"]) == 6
 
-        # Classic --static fallback should use static shards (`[PASS] shard-`).
+        # Classic --static fallback should read the seeded stale cache and use static shards.
         res_static_dry = run_cmd(
-            [str(binary), "-j", "2", "--static", "--dry-run"], dyn_repo
+            [
+                str(binary),
+                "-j",
+                "2",
+                "--static",
+                "--cache-file",
+                str(static_cache_path),
+                "--dry-run",
+            ],
+            dyn_repo,
         )
         assert "scheduler: static" in res_static_dry.stdout, res_static_dry.stdout
+        assert "est 0.30s" in res_static_dry.stdout, res_static_dry.stdout
         t_static_start = time.monotonic()
         res_static = run_cmd(
             [
@@ -698,7 +711,8 @@ def test_fast_{i}():
                 "-j",
                 "2",
                 "--static",
-                "--no-cache",
+                "--cache-file",
+                str(static_cache_path),
                 "--pytest",
                 pytest_override,
             ],

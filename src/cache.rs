@@ -208,26 +208,134 @@ pub fn save_cache(path: &Path, cache: &TimingCache) -> Result<(), String> {
     Ok(())
 }
 
+struct FlatJsonParser<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> FlatJsonParser<'a> {
+    fn new(src: &'a str) -> Self {
+        let src = src.strip_prefix('\u{feff}').unwrap_or(src);
+        Self { src, pos: 0 }
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.src[self.pos..]
+    }
+
+    fn skip_ws(&mut self) {
+        let trimmed = self.rest().trim_start_matches([' ', '\t', '\r', '\n']);
+        self.pos = self.src.len() - trimmed.len();
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.src.as_bytes().get(self.pos).copied()
+    }
+
+    fn bump_byte(&mut self) -> Option<u8> {
+        let b = self.peek()?;
+        self.pos += 1;
+        Some(b)
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        if self.bump_byte()? != b'"' {
+            return None;
+        }
+        let mut out = String::new();
+        let mut chars = self.rest().char_indices();
+        while let Some((idx, ch)) = chars.next() {
+            match ch {
+                '"' => {
+                    self.pos += idx + 1;
+                    return Some(out);
+                }
+                '\\' => {
+                    let (_, esc) = chars.next()?;
+                    match esc {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        '/' => out.push('/'),
+                        'b' => out.push('\u{0008}'),
+                        'f' => out.push('\u{000C}'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        'u' => {
+                            let mut hex = [0u8; 4];
+                            for slot in &mut hex {
+                                let (_, h) = chars.next()?;
+                                if !h.is_ascii_hexdigit() {
+                                    return None;
+                                }
+                                *slot = h as u8;
+                            }
+                            let hex_str = std::str::from_utf8(&hex).ok()?;
+                            let code = u32::from_str_radix(hex_str, 16).ok()?;
+                            out.push(char::from_u32(code)?);
+                        }
+                        _ => return None,
+                    }
+                }
+                c if (c as u32) < 0x20 => return None,
+                c => out.push(c),
+            }
+        }
+        None
+    }
+
+    fn parse_number_token(&mut self) -> &'a str {
+        let start = self.pos;
+        while let Some(b) = self.peek() {
+            if matches!(b, b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n') {
+                break;
+            }
+            self.pos += 1;
+        }
+        &self.src[start..self.pos]
+    }
+}
+
 fn parse_flat_json_map(content: &str) -> TimingCache {
     let mut map = BTreeMap::new();
-    for line in content.lines() {
-        let trimmed = line.trim().trim_end_matches(',');
-        if !trimmed.starts_with('"') {
-            continue;
+    let mut parser = FlatJsonParser::new(content);
+    parser.skip_ws();
+    if parser.bump_byte() != Some(b'{') {
+        return map;
+    }
+
+    loop {
+        parser.skip_ws();
+        match parser.peek() {
+            Some(b'}') | None => break,
+            Some(b'"') => {}
+            Some(_) => break,
         }
-        let Some(colon) = trimmed.find("\":") else {
-            continue;
+
+        let Some(key) = parser.parse_string() else {
+            break;
         };
-        let key = trimmed[1..colon]
-            .replace("\\\"", "\"")
-            .replace("\\\\", "\\");
-        let val_str = trimmed[colon + 2..].trim();
+        parser.skip_ws();
+        if parser.bump_byte() != Some(b':') {
+            break;
+        }
+        parser.skip_ws();
+
+        let val_str = parser.parse_number_token();
         if let Ok(secs) = val_str.parse::<f64>() {
             if secs.is_finite() && secs >= 0.0 {
                 map.insert(key, secs);
             }
         }
+
+        parser.skip_ws();
+        match parser.bump_byte() {
+            Some(b',') => continue,
+            Some(b'}') | None => break,
+            Some(_) => break,
+        }
     }
+
     map
 }
 
@@ -453,6 +561,44 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert!((parsed["tests/test_a.py"] - 1.25).abs() < 1e-6);
         assert!((parsed["tests/test_b.py"] - 0.40).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parse_flat_json_map_should_parse_single_line_json() {
+        let json = r#"{"tests/test_a.py": 0.1, "tests/test_b.py":2.5,"tests/test_c.py": 0}"#;
+        let parsed = parse_flat_json_map(json);
+        assert_eq!(parsed.len(), 3);
+        assert!((parsed["tests/test_a.py"] - 0.1).abs() < 1e-6);
+        assert!((parsed["tests/test_b.py"] - 2.5).abs() < 1e-6);
+        assert!((parsed["tests/test_c.py"] - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parse_flat_json_map_should_handle_whitespace_around_colon() {
+        let json = "  { \n \"tests/test_a.py\" \t : \n 1.5 , \"tests/test_b.py\"  :  0.25 } ";
+        let parsed = parse_flat_json_map(json);
+        assert_eq!(parsed.len(), 2);
+        assert!((parsed["tests/test_a.py"] - 1.5).abs() < 1e-6);
+        assert!((parsed["tests/test_b.py"] - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parse_flat_json_map_should_handle_escaped_quotes_and_backslashes_in_keys() {
+        let json = r#"{"a\":b": 1.25, "dir\\path\\": 3.5, "tests/test_caf\u00e9.py": 0.75}"#;
+        let parsed = parse_flat_json_map(json);
+        assert_eq!(parsed.len(), 3);
+        assert!((parsed[r#"a":b"#] - 1.25).abs() < 1e-6);
+        assert!((parsed[r"dir\path\"] - 3.5).abs() < 1e-6);
+        assert!((parsed["tests/test_café.py"] - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parse_flat_json_map_should_skip_negative_and_non_numeric_values() {
+        let json = r#"{"good.py": 1.0, "neg.py": -2.0, "bad.py": null, "also_good.py": 0.5}"#;
+        let parsed = parse_flat_json_map(json);
+        assert_eq!(parsed.len(), 2);
+        assert!((parsed["good.py"] - 1.0).abs() < 1e-6);
+        assert!((parsed["also_good.py"] - 0.5).abs() < 1e-6);
     }
 
     #[test]
