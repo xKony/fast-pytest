@@ -38,6 +38,10 @@ pub struct TestFile {
     pub conftest_dir: String,
     /// True if marked `@pytest.mark.serial` or matched by `--serial-pattern`.
     pub is_serial: bool,
+    /// Statically discovered base pytest node IDs in this file (e.g. `file.py::test_a`).
+    pub test_nodes: BTreeSet<String>,
+    /// True if this file is safe to split into individual test node IDs.
+    pub split_safe: bool,
 }
 
 /// Normalize a relative path to forward slashes so cache keys are cross-platform.
@@ -207,12 +211,15 @@ pub fn discover_test_files_with_config(
         let conftest_dir = find_nearest_conftest(Path::new(&key), &conftest_dirs);
         let is_serial = has_serial_marker(&source)
             || serial_patterns.iter().any(|pat| wildcard_match(pat, &key));
+        let (test_nodes, split_safe) = analyze_test_file_for_splitting(&source, &key, is_serial);
 
         results.push(TestFile {
             key,
             affinity_imports,
             conftest_dir,
             is_serial,
+            test_nodes,
+            split_safe,
         });
     }
 
@@ -260,6 +267,274 @@ pub fn has_serial_marker(source: &str) -> bool {
         }
     });
     found
+}
+
+/// Statically extract base pytest node IDs from Python test source and determine whether
+/// the file is safe to split across workers.
+///
+/// A file is marked unsafe to split when:
+/// - It is already `is_serial`.
+/// - It defines module/class/session/package-scoped fixtures or module/class setup/teardown hooks.
+/// - It defines `pytest_generate_tests` or dynamic code generation (`exec`, `globals()[`, `setattr`).
+/// - A `Test*` class inherits from a custom base class (which may supply inherited test methods)
+///   or defines `__init__`.
+pub fn analyze_test_file_for_splitting(
+    source: &str,
+    file_key: &str,
+    is_serial: bool,
+) -> (BTreeSet<String>, bool) {
+    if is_serial {
+        return (BTreeSet::new(), false);
+    }
+
+    let mut split_safe = !has_non_function_fixture_scope(source);
+    let mut test_nodes = BTreeSet::new();
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum ScopeKind {
+        TestClass(String),
+        Other,
+    }
+
+    let mut scope_stack: Vec<(usize, ScopeKind)> = Vec::new();
+
+    crate::imports::for_each_logical_code_line(source, |raw_line| {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+
+        let indent = leading_indent_width(raw_line);
+        // Closing delimiters from multiline expressions should not pop enclosing scopes.
+        let is_closing_delim = matches!(trimmed.as_bytes()[0], b')' | b']' | b'}');
+        if !is_closing_delim {
+            while let Some(&(top_indent, _)) = scope_stack.last() {
+                if indent <= top_indent {
+                    scope_stack.pop();
+                } else {
+                    break;
+                }
+            }
+        }
+
+        if contains_dynamic_test_hook(trimmed) {
+            split_safe = false;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("class ") {
+            if let Some((class_name, bases)) = parse_class_header(rest) {
+                let in_other = scope_stack
+                    .iter()
+                    .any(|(_, k)| matches!(k, ScopeKind::Other));
+                if !in_other && class_name.starts_with("Test") {
+                    if has_custom_base_class(bases) {
+                        split_safe = false;
+                    }
+                    scope_stack.push((indent, ScopeKind::TestClass(class_name.to_string())));
+                } else {
+                    scope_stack.push((indent, ScopeKind::Other));
+                }
+            }
+            return;
+        }
+
+        let fn_rest = trimmed
+            .strip_prefix("async def ")
+            .or_else(|| trimmed.strip_prefix("def "));
+        if let Some(rest) = fn_rest {
+            if let Some(fn_name) = parse_python_ident(rest) {
+                if is_scoped_lifecycle_hook(fn_name) {
+                    split_safe = false;
+                }
+
+                let in_other = scope_stack
+                    .iter()
+                    .any(|(_, k)| matches!(k, ScopeKind::Other));
+                if !in_other {
+                    if fn_name == "__init__" && !scope_stack.is_empty() {
+                        split_safe = false;
+                    } else if fn_name.starts_with("test_") {
+                        let mut node_id = String::with_capacity(file_key.len() + fn_name.len() + 8);
+                        node_id.push_str(file_key);
+                        for (_, kind) in &scope_stack {
+                            if let ScopeKind::TestClass(cls) = kind {
+                                node_id.push_str("::");
+                                node_id.push_str(cls);
+                            }
+                        }
+                        node_id.push_str("::");
+                        node_id.push_str(fn_name);
+                        test_nodes.insert(node_id);
+                    }
+                }
+            }
+            scope_stack.push((indent, ScopeKind::Other));
+        }
+    });
+
+    (test_nodes, split_safe)
+}
+
+fn leading_indent_width(line: &str) -> usize {
+    let mut width = 0;
+    for b in line.bytes() {
+        match b {
+            b' ' => width += 1,
+            b'\t' => width += 4,
+            _ => break,
+        }
+    }
+    width
+}
+
+fn parse_python_ident(s: &str) -> Option<&str> {
+    let s = s.trim_start();
+    let end = s
+        .bytes()
+        .position(|b| !(b.is_ascii_alphanumeric() || b == b'_'))
+        .unwrap_or(s.len());
+    if end == 0 {
+        None
+    } else {
+        Some(&s[..end])
+    }
+}
+
+fn parse_class_header(rest: &str) -> Option<(&str, &str)> {
+    let name = parse_python_ident(rest)?;
+    let after_name = rest.trim_start()[name.len()..].trim_start();
+    if let Some(in_parens) = after_name.strip_prefix('(') {
+        let bases = in_parens.split(')').next().unwrap_or("");
+        Some((name, bases))
+    } else {
+        Some((name, ""))
+    }
+}
+
+fn has_custom_base_class(bases: &str) -> bool {
+    bases
+        .split(',')
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .any(|b| !matches!(b, "object" | "TestCase" | "unittest.TestCase"))
+}
+
+fn is_scoped_lifecycle_hook(fn_name: &str) -> bool {
+    matches!(
+        fn_name,
+        "setup_module"
+            | "teardown_module"
+            | "setup_class"
+            | "teardown_class"
+            | "setUpModule"
+            | "tearDownModule"
+            | "setUpClass"
+            | "tearDownClass"
+            | "pytest_generate_tests"
+    )
+}
+
+fn contains_dynamic_test_hook(line: &str) -> bool {
+    line.contains("pytest_generate_tests")
+        || line.contains("globals()[")
+        || line.starts_with("exec(")
+        || line.contains(" exec(")
+        || line.starts_with("setattr(")
+        || line.contains(" setattr(")
+}
+
+/// Returns true if `source` contains a non-function fixture scope (`module`, `class`,
+/// `session`, or `package`) in code outside comments and triple-quoted docstrings.
+fn has_non_function_fixture_scope(source: &str) -> bool {
+    if !source.contains("scope") {
+        return false;
+    }
+
+    let mut in_triple: Option<u8> = None;
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+
+    for raw_line in source.lines() {
+        let bytes = raw_line.as_bytes();
+        let len = bytes.len();
+        let mut i = 0;
+
+        while i < len {
+            if let Some(q) = in_triple {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                    continue;
+                }
+                if i + 2 < len && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                    in_triple = None;
+                    i += 3;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+
+            if bytes[i] == b'#' {
+                break;
+            }
+
+            if (bytes[i] == b'"' || bytes[i] == b'\'')
+                && i + 2 < len
+                && bytes[i + 1] == bytes[i]
+                && bytes[i + 2] == bytes[i]
+            {
+                in_triple = Some(bytes[i]);
+                i += 3;
+                continue;
+            }
+
+            // Match `scope = "module" | "class" | "session" | "package"` (single or double quotes).
+            if raw_line[i..].starts_with("scope")
+                && (i == 0 || !is_ident(bytes[i - 1]))
+                && (i + 5 == len || !is_ident(bytes[i + 5]))
+            {
+                let after_scope = raw_line[i + 5..].trim_start();
+                if let Some(after_eq) = after_scope.strip_prefix('=') {
+                    let val = after_eq.trim_start();
+                    if matches_non_function_scope_literal(val) {
+                        return true;
+                    }
+                }
+            }
+
+            // Skip single-line string literals so `"scope='module'"` inside a string doesn't match.
+            if bytes[i] == b'"' || bytes[i] == b'\'' {
+                let q = bytes[i];
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(len);
+                        continue;
+                    }
+                    if bytes[i] == q {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+
+            i += 1;
+        }
+    }
+
+    false
+}
+
+fn matches_non_function_scope_literal(val: &str) -> bool {
+    let Some(quote) = val.bytes().next().filter(|&b| b == b'"' || b == b'\'') else {
+        return false;
+    };
+    let rest = &val[1..];
+    let Some(end) = rest.bytes().position(|b| b == quote) else {
+        return false;
+    };
+    matches!(&rest[..end], "module" | "class" | "session" | "package")
 }
 
 /// Simple `*` and `?` glob matcher for `--serial-pattern` and `norecursedirs`.
@@ -509,5 +784,106 @@ mod tests {
             err.contains("search path does not exist"),
             "unexpected error message: {err}"
         );
+    }
+
+    #[test]
+    fn analyze_test_file_for_splitting_should_extract_functions_async_and_class_methods() {
+        let src = r#"
+import pytest
+
+@pytest.mark.parametrize("x", [1, 2, 3])
+def test_param(x):
+    assert x > 0
+
+async def test_async_case():
+    assert True
+
+class TestMath:
+    def helper(self):
+        return 1
+
+    def test_add(self):
+        def test_nested_ignored():
+            pass
+        assert True
+
+    async def test_sub(self):
+        assert True
+
+class HelperClass:
+    def test_not_collected(self):
+        pass
+"#;
+        let (nodes, safe) = analyze_test_file_for_splitting(src, "tests/test_sample.py", false);
+        assert!(safe);
+        let expected: BTreeSet<String> = [
+            "tests/test_sample.py::test_param",
+            "tests/test_sample.py::test_async_case",
+            "tests/test_sample.py::TestMath::test_add",
+            "tests/test_sample.py::TestMath::test_sub",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(nodes, expected);
+    }
+
+    #[test]
+    fn analyze_test_file_for_splitting_should_disable_split_for_scoped_fixtures_and_hooks() {
+        let module_fixture = r#"
+import pytest
+
+@pytest.fixture(scope="module")
+def shared_db():
+    return object()
+
+def test_one(shared_db): pass
+def test_two(shared_db): pass
+"#;
+        assert!(!analyze_test_file_for_splitting(module_fixture, "tests/t.py", false).1);
+
+        let class_fixture = "@pytest.fixture(scope='class')\ndef cls_fix(): pass\ndef test_a(): pass\ndef test_b(): pass\n";
+        assert!(!analyze_test_file_for_splitting(class_fixture, "tests/t.py", false).1);
+
+        let session_fixture = "@pytest.fixture(scope = \"session\")\ndef sess_fix(): pass\ndef test_a(): pass\ndef test_b(): pass\n";
+        assert!(!analyze_test_file_for_splitting(session_fixture, "tests/t.py", false).1);
+
+        let setup_module = "def setup_module(): pass\ndef test_a(): pass\ndef test_b(): pass\n";
+        assert!(!analyze_test_file_for_splitting(setup_module, "tests/t.py", false).1);
+
+        let func_fixture = "@pytest.fixture(scope=\"function\")\ndef f(): pass\ndef test_a(): pass\ndef test_b(): pass\n";
+        assert!(analyze_test_file_for_splitting(func_fixture, "tests/t.py", false).1);
+    }
+
+    #[test]
+    fn analyze_test_file_for_splitting_should_ignore_scope_strings_in_comments_and_docstrings() {
+        let src = r#"
+"""
+Example: @pytest.fixture(scope="module")
+"""
+# scope="session"
+msg = 'scope="class"'
+
+def test_a():
+    assert msg
+
+def test_b():
+    assert True
+"#;
+        let (nodes, safe) = analyze_test_file_for_splitting(src, "tests/test_doc.py", false);
+        assert!(safe);
+        assert_eq!(nodes.len(), 2);
+    }
+
+    #[test]
+    fn analyze_test_file_for_splitting_should_disable_split_for_serial_and_custom_base_classes() {
+        let simple = "def test_a(): pass\ndef test_b(): pass\n";
+        assert!(!analyze_test_file_for_splitting(simple, "tests/t.py", true).1);
+
+        let inherited = "class TestSub(BaseTestMixin):\n    def test_a(self): pass\n    def test_b(self): pass\n";
+        assert!(!analyze_test_file_for_splitting(inherited, "tests/t.py", false).1);
+
+        let unittest_ok = "class TestUnit(unittest.TestCase):\n    def test_a(self): pass\n    def test_b(self): pass\n";
+        assert!(analyze_test_file_for_splitting(unittest_ok, "tests/t.py", false).1);
     }
 }

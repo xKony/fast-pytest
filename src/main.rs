@@ -14,10 +14,15 @@ use std::process::{Command, ExitCode};
 use std::thread;
 use std::time::Instant;
 
-use cache::{has_partial_run_flags, load_cache, save_cache, update_startup_overhead};
+use cache::{
+    has_partial_run_flags, load_cache, merge_run_timings, save_cache, update_startup_overhead,
+};
 use changed::discover_changed_tests;
 use discovery::discover_test_files;
-use planner::{build_plan, choose_worker_count, JobsSource};
+use planner::{
+    build_plan_with_options, choose_worker_count_with_split, JobsSource, SplitOptions,
+    DEFAULT_SPLIT_THRESHOLD,
+};
 use pytest_config::load_fast_pytest_config;
 use reports::{extract_coverage_config, extract_junitxml_arg};
 use runner::{
@@ -36,6 +41,7 @@ struct CliOptions {
     cache_file: PathBuf,
     use_cache: bool,
     junit_output: Option<PathBuf>,
+    split_options: SplitOptions,
     dry_run: bool,
     verbose: bool,
     extra_pytest_args: Vec<String>,
@@ -100,19 +106,34 @@ fn run() -> Result<ExitCode, String> {
     let cores = thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    let worker_selection = choose_worker_count(
+    let worker_selection = choose_worker_count_with_split(
         &tests,
         &timing_cache,
         opts.explicit_jobs,
         cores,
         cfg!(windows),
+        opts.split_options,
     );
 
-    let plan = build_plan(&tests, &timing_cache, worker_selection.jobs);
+    let plan = build_plan_with_options(
+        &tests,
+        &timing_cache,
+        worker_selection.jobs,
+        opts.split_options,
+    );
     let plan_ms = plan_start.elapsed().as_secs_f64() * 1000.0;
 
+    let split_note = if plan.split_files > 0 {
+        format!(
+            " ({} split into {} tests)",
+            plan.split_files, plan.split_test_count
+        )
+    } else {
+        String::new()
+    };
+
     println!(
-        "fast-pytest: planned {} test file(s) into {} parallel shard(s){} in {:.1} ms",
+        "fast-pytest: planned {} test file(s){split_note} into {} parallel shard(s){} in {:.1} ms",
         tests.len(),
         plan.parallel_buckets.len(),
         if plan.serial_files.is_empty() {
@@ -126,8 +147,13 @@ fn run() -> Result<ExitCode, String> {
     if opts.dry_run || opts.verbose {
         println!("  workers: {}", worker_selection.describe());
         for b in &plan.parallel_buckets {
+            let unit_label = if b.files.iter().any(|f| f.contains("::")) {
+                "items"
+            } else {
+                "files"
+            };
             println!(
-                "  shard-{} ({} files, est {:.2}s, affinity: {}):",
+                "  shard-{} ({} {unit_label}, est {:.2}s, affinity: {}):",
                 b.id,
                 b.files.len(),
                 b.estimated_secs,
@@ -174,11 +200,15 @@ fn run() -> Result<ExitCode, String> {
     let summary = run_plan(&plan, &config, |sr| print_shard_result(sr, verbose))?;
 
     if record_timings
-        && (!summary.updated_timings.is_empty() || !summary.startup_overheads.is_empty())
+        && (!summary.updated_timings.is_empty()
+            || !summary.updated_test_timings.is_empty()
+            || !summary.startup_overheads.is_empty())
     {
-        for (k, v) in summary.updated_timings {
-            timing_cache.insert(k, v);
-        }
+        merge_run_timings(
+            &mut timing_cache,
+            &summary.updated_timings,
+            &summary.updated_test_timings,
+        );
         update_startup_overhead(&mut timing_cache, &summary.startup_overheads);
         if let Err(e) = save_cache(&opts.cache_file, &timing_cache) {
             eprintln!("fast-pytest: warning: {e}");
@@ -330,6 +360,8 @@ where
     let mut cli_pytest_cmd = None;
     let mut cache_file_override: Option<PathBuf> = None;
     let mut cli_no_cache = false;
+    let mut cli_no_split = false;
+    let mut cli_split_threshold: Option<f64> = None;
     let mut junit_output_override: Option<PathBuf> = None;
     let mut dry_run = false;
     let mut verbose = false;
@@ -395,6 +427,13 @@ where
             "--no-cache" if inline_val.is_none() => {
                 cli_no_cache = true;
             }
+            "--no-split" if inline_val.is_none() => {
+                cli_no_split = true;
+            }
+            "--split-threshold" => {
+                let val = take_flag_value("--split-threshold", inline_val, &mut args)?;
+                cli_split_threshold = Some(parse_split_threshold(&val)?);
+            }
             "--junitxml" | "--junit-xml" => {
                 let val = take_flag_value(flag, inline_val, &mut args)?;
                 junit_output_override = Some(PathBuf::from(val));
@@ -455,6 +494,17 @@ where
             .map(|cfg_path| resolve_path(Path::new(&cfg_path), &root)),
     };
 
+    let split_options = SplitOptions {
+        enabled: if cli_no_split {
+            false
+        } else {
+            project_cfg.split_outliers.unwrap_or(true)
+        },
+        threshold: cli_split_threshold
+            .or(project_cfg.split_threshold)
+            .unwrap_or(DEFAULT_SPLIT_THRESHOLD),
+    };
+
     Ok(Some(CliOptions {
         root,
         search_paths,
@@ -466,6 +516,7 @@ where
         cache_file,
         use_cache,
         junit_output,
+        split_options,
         dry_run,
         verbose,
         extra_pytest_args,
@@ -496,6 +547,16 @@ fn parse_jobs_value(val: &str) -> Result<usize, String> {
         return Err("--jobs must be at least 1".to_string());
     }
     Ok(jobs)
+}
+
+fn parse_split_threshold(val: &str) -> Result<f64, String> {
+    let threshold = val
+        .parse::<f64>()
+        .map_err(|_| format!("invalid --split-threshold value: {val}"))?;
+    if !threshold.is_finite() || threshold < 1.0 {
+        return Err("--split-threshold must be >= 1.0".to_string());
+    }
+    Ok(threshold)
 }
 
 fn parse_pytest_cmd(raw: &str) -> Result<PytestCmd, String> {
@@ -587,6 +648,8 @@ OPTIONS:
       --pytest <CMD>         Override pytest command (e.g. \"python -m pytest\" or \"uv run pytest\")
       --cache-file <PATH>    Path to timing cache JSON (default: <root>/.fast-pytest-cache.json)
       --no-cache             Disable reading/writing the timing cache
+      --no-split             Disable splitting slow outlier files into individual test node IDs
+      --split-threshold <F>  Outlier multiplier over target shard time to trigger splitting (default: 1.25)
       --junitxml <PATH>      Write a merged JUnit XML report across all shards
       --dry-run              Print planned shards and exit without running pytest
   -v, --verbose              Show full shard output even on passing shards
@@ -595,7 +658,7 @@ OPTIONS:
 
 NOTES:
   - Project defaults can be configured under [tool.fast-pytest] in pyproject.toml
-    (jobs, serial_patterns, cache_file, no_cache, junitxml, pytest).
+    (jobs, serial_patterns, cache_file, no_cache, junitxml, pytest, split_outliers, split_threshold).
   - Tests decorated with @pytest.mark.serial or matching --serial-pattern run in a dedicated
     serial lane after parallel shards, preventing file-lock collisions (e.g. shared Excel files).
   - Passing --cov after `--` isolates COVERAGE_FILE per shard and combines coverage at the end.

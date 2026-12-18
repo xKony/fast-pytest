@@ -9,7 +9,7 @@ pub struct PytestConfig {
 }
 
 /// Project-level `fast-pytest` settings read from `[tool.fast-pytest]` in `pyproject.toml`.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct FastPytestConfig {
     pub jobs: Option<usize>,
     pub serial_patterns: Vec<String>,
@@ -17,6 +17,8 @@ pub struct FastPytestConfig {
     pub no_cache: Option<bool>,
     pub junitxml: Option<String>,
     pub pytest: Option<String>,
+    pub split_outliers: Option<bool>,
+    pub split_threshold: Option<f64>,
 }
 
 /// Load `[tool.fast-pytest]` settings from `<root>/pyproject.toml`, if present.
@@ -131,6 +133,26 @@ pub fn parse_fast_pytest_config(content: &str) -> Result<FastPytestConfig, Strin
                 if !s.trim().is_empty() {
                     cfg.pytest = Some(s);
                 }
+            }
+            "split_outliers" | "split-outliers" => match val {
+                "true" => cfg.split_outliers = Some(true),
+                "false" => cfg.split_outliers = Some(false),
+                _ => {
+                    return Err(format!(
+                        "invalid [tool.fast-pytest] {key} value in pyproject.toml: {val}"
+                    ));
+                }
+            },
+            "split_threshold" | "split-threshold" => {
+                let parsed = val.parse::<f64>().map_err(|_| {
+                    format!("invalid [tool.fast-pytest] {key} value in pyproject.toml: {val}")
+                })?;
+                if !parsed.is_finite() || parsed < 1.0 {
+                    return Err(format!(
+                        "[tool.fast-pytest] {key} in pyproject.toml must be >= 1.0"
+                    ));
+                }
+                cfg.split_threshold = Some(parsed);
             }
             _ => {}
         }
@@ -482,6 +504,24 @@ pytest = "uv run --no-sync pytest"
         assert_eq!(cfg.no_cache, Some(false));
         assert_eq!(cfg.junitxml.as_deref(), Some("reports/junit.xml"));
         assert_eq!(cfg.pytest.as_deref(), Some("uv run --no-sync pytest"));
+    }
+
+    #[test]
+    fn parse_fast_pytest_config_should_parse_and_validate_split_options() {
+        let toml = r#"
+[tool.fast-pytest]
+split_outliers = false
+split_threshold = 1.5
+"#;
+        let cfg = parse_fast_pytest_config(toml).expect("parse split options");
+        assert_eq!(cfg.split_outliers, Some(false));
+        assert_eq!(cfg.split_threshold, Some(1.5));
+
+        let bad_threshold = "[tool.fast-pytest]\nsplit_threshold = 0.5\n";
+        assert!(parse_fast_pytest_config(bad_threshold).is_err());
+
+        let bad_bool = "[tool.fast-pytest]\nsplit-outliers = maybe\n";
+        assert!(parse_fast_pytest_config(bad_bool).is_err());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::cache::{parse_junit_durations, TimingCache};
+use crate::cache::{parse_junit_durations, target_file_key, TimingCache};
 use crate::planner::{Bucket, ExecutionPlan};
 use crate::reports::{
     finalize_coverage, parse_pytest_summary_counts, write_merged_junit_xml, CoverageConfig,
@@ -206,6 +206,7 @@ pub struct ShardResult {
     pub counts: TestCounts,
     pub aborted: bool,
     pub file_durations: BTreeMap<String, f64>,
+    pub test_durations: BTreeMap<String, f64>,
     pub startup_overheads: Vec<f64>,
     pub junit_xmls: Vec<String>,
     pub coverage_files: Vec<PathBuf>,
@@ -218,6 +219,7 @@ pub struct RunSummary {
     pub outcome: RunOutcome,
     pub counts: TestCounts,
     pub updated_timings: TimingCache,
+    pub updated_test_timings: TimingCache,
     pub startup_overheads: Vec<f64>,
 }
 
@@ -292,6 +294,8 @@ where
     let total_shards = parallel_count + usize::from(!plan.serial_files.is_empty());
     let mut outcomes = Vec::with_capacity(total_shards);
     let mut updated_timings = BTreeMap::new();
+    let mut updated_test_timings = BTreeMap::new();
+    let mut failed_files: HashSet<String> = HashSet::new();
     let mut startup_overheads = Vec::new();
     let mut total_counts = TestCounts::default();
     let mut all_junit_xmls = Vec::new();
@@ -300,11 +304,11 @@ where
     if parallel_count > 0 {
         let mut first_err: Option<String> = None;
         thread::scope(|s| {
-            let (tx, rx) = mpsc::channel::<Result<ShardResult, String>>();
+            let (tx, rx) = mpsc::channel::<(usize, Result<ShardResult, String>)>();
             let temp_path = temp_dir.path();
             let abort_flag = &fail_fast_triggered;
 
-            for bucket in &plan.parallel_buckets {
+            for (bucket_idx, bucket) in plan.parallel_buckets.iter().enumerate() {
                 let tx_clone = tx.clone();
                 s.spawn(move || {
                     let res = run_bucket(
@@ -316,14 +320,19 @@ where
                         cancel,
                         abort_flag,
                     );
-                    let _ = tx_clone.send(res);
+                    let _ = tx_clone.send((bucket_idx, res));
                 });
             }
             drop(tx);
 
-            for res in rx {
+            for (bucket_idx, res) in rx {
                 match res {
                     Ok(sr) => {
+                        if sr.aborted || sr.outcome != RunOutcome::Passed {
+                            for target in &plan.parallel_buckets[bucket_idx].files {
+                                failed_files.insert(target_file_key(target).to_string());
+                            }
+                        }
                         if sr.aborted {
                             continue;
                         }
@@ -333,12 +342,20 @@ where
                         on_shard_finish(&sr);
                         outcomes.push(sr.outcome);
                         total_counts.merge(&sr.counts);
-                        updated_timings.extend(sr.file_durations);
+                        for (k, v) in sr.file_durations {
+                            *updated_timings.entry(k).or_insert(0.0) += v;
+                        }
+                        for (k, v) in sr.test_durations {
+                            *updated_test_timings.entry(k).or_insert(0.0) += v;
+                        }
                         startup_overheads.extend(sr.startup_overheads);
                         all_junit_xmls.extend(sr.junit_xmls);
                         all_coverage_files.extend(sr.coverage_files);
                     }
                     Err(err) => {
+                        for target in &plan.parallel_buckets[bucket_idx].files {
+                            failed_files.insert(target_file_key(target).to_string());
+                        }
                         if first_err.is_none() {
                             first_err = Some(err);
                         }
@@ -373,11 +390,22 @@ where
             on_shard_finish(&res);
             outcomes.push(res.outcome);
             total_counts.merge(&res.counts);
-            updated_timings.extend(res.file_durations);
+            for (k, v) in res.file_durations {
+                *updated_timings.entry(k).or_insert(0.0) += v;
+            }
+            for (k, v) in res.test_durations {
+                *updated_test_timings.entry(k).or_insert(0.0) += v;
+            }
             startup_overheads.extend(res.startup_overheads);
             all_junit_xmls.extend(res.junit_xmls);
             all_coverage_files.extend(res.coverage_files);
         }
+    }
+
+    // Drop any partial timings for files that had a failed or aborted shard.
+    if !failed_files.is_empty() {
+        updated_timings.retain(|k, _| !failed_files.contains(k));
+        updated_test_timings.retain(|k, _| !failed_files.contains(target_file_key(k)));
     }
 
     if let Some(ref junit_out) = config.junit_output {
@@ -402,6 +430,7 @@ where
         outcome,
         counts: total_counts,
         updated_timings,
+        updated_test_timings,
         startup_overheads,
     })
 }
@@ -528,6 +557,7 @@ fn run_shard_process(
     let mut combined_stdout = String::new();
     let mut combined_stderr = String::new();
     let mut file_durations = BTreeMap::new();
+    let mut test_durations = BTreeMap::new();
     let mut startup_overheads = Vec::new();
     let mut junit_xmls = Vec::new();
     let mut coverage_files = Vec::new();
@@ -603,11 +633,14 @@ fn run_shard_process(
             if let Ok(xml) = fs::read_to_string(&chunk_junit_path) {
                 if config.record_timings && chunk_outcome == RunOutcome::Passed {
                     let parsed = parse_junit_durations(&xml, chunk_files);
-                    if !parsed.is_empty() {
-                        let testcase_sum: f64 = parsed.values().sum();
+                    if !parsed.file_durations.is_empty() {
+                        let testcase_sum: f64 = parsed.file_durations.values().sum();
                         startup_overheads.push((chunk_elapsed - testcase_sum).max(0.0));
-                        for (k, v) in parsed {
-                            file_durations.insert(k, v);
+                        for (k, v) in parsed.file_durations {
+                            *file_durations.entry(k).or_insert(0.0) += v;
+                        }
+                        for (k, v) in parsed.test_durations {
+                            *test_durations.entry(k).or_insert(0.0) += v;
                         }
                     }
                 }
@@ -627,6 +660,7 @@ fn run_shard_process(
     let outcome = RunOutcome::aggregate(&outcomes);
     if outcome != RunOutcome::Passed || aborted {
         file_durations.clear();
+        test_durations.clear();
         startup_overheads.clear();
     }
     let counts = parse_pytest_summary_counts(&combined_stdout);
@@ -640,6 +674,7 @@ fn run_shard_process(
         counts,
         aborted,
         file_durations,
+        test_durations,
         startup_overheads,
         junit_xmls,
         coverage_files,
@@ -891,6 +926,8 @@ exit "$EXIT_CODE"
                 },
             ],
             serial_files: vec!["tests/test_serial.py".to_string()],
+            split_files: 0,
+            split_test_count: 0,
         };
         let config = RunConfig {
             root: tmp.path().to_path_buf(),
@@ -1020,6 +1057,8 @@ exit "$EXIT_CODE"
                 affinity_groups: vec![],
             }],
             serial_files: vec!["tests/test_serial.py".to_string()],
+            split_files: 0,
+            split_test_count: 0,
         };
         let config = RunConfig {
             root: tmp.path().to_path_buf(),
@@ -1074,6 +1113,8 @@ exit "$EXIT_CODE"
                 },
             ],
             serial_files: vec!["tests/test_serial.py".to_string()],
+            split_files: 0,
+            split_test_count: 0,
         };
         let config = RunConfig {
             root: tmp.path().to_path_buf(),

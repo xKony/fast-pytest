@@ -176,7 +176,7 @@ def main() -> None:
         setup_sample_repo(repo)
 
         # 1. Parallel run + serial lane + aggregated summary + timing cache + merged JUnit XML
-        print("[1/7] Parallel run, serial lane, summary counts, cache, merged JUnit XML...")
+        print("[1/8] Parallel run, serial lane, summary counts, cache, merged JUnit XML...")
         res = run_cmd(
             [
                 str(binary),
@@ -226,7 +226,7 @@ def main() -> None:
         assert len(root.findall("testsuite")) >= 2
 
         # 2. Forwarded --junitxml after `--` should also merge cleanly
-        print("[2/7] Forwarded --junitxml after `--`...")
+        print("[2/8] Forwarded --junitxml after `--`...")
         res_fwd = run_cmd(
             [
                 str(binary),
@@ -244,7 +244,7 @@ def main() -> None:
         assert int(fwd_tree.getroot().attrib["tests"]) == 8
 
         # 3. [tool.fast-pytest] project config in pyproject.toml
-        print("[3/7] [tool.fast-pytest] config in pyproject.toml...")
+        print("[3/8] [tool.fast-pytest] config in pyproject.toml...")
         write_file(
             repo / "tests" / "test_pattern_serial.py",
             """import os
@@ -283,7 +283,7 @@ cache_file = ".cache/custom-timings.json"
         run_cmd(["git", "checkout", "--", "pyproject.toml"], repo)
 
         # 4. --changed mode (Python import graph + non-Python data file)
-        print("[4/7] --changed mode (Python import + data file)...")
+        print("[4/8] --changed mode (Python import + data file)...")
         write_file(
             repo / "pkg" / "math_ops.py",
             """def add(a: int, b: int) -> int:
@@ -312,7 +312,7 @@ def unused_branch(x: int) -> int:
         run_cmd(["git", "checkout", "--", "data/sample.json"], repo)
 
         # 5. Exit code 5 when no tests collected
-        print("[5/7] Exit code 5 when -k selects nothing...")
+        print("[5/8] Exit code 5 when -k selects nothing...")
         res_empty = run_cmd(
             [
                 str(binary),
@@ -333,7 +333,7 @@ def unused_branch(x: int) -> int:
         assert "NO TESTS COLLECTED" in res_empty.stdout, res_empty.stdout
 
         # 6. Cross-shard fail-fast (-x) cancels slow sibling shard and skips serial lane
-        print("[6/7] Cross-shard fail-fast (-x)...")
+        print("[6/8] Cross-shard fail-fast (-x)...")
         ff_repo = tmp_dir / "failfast-repo"
         ff_repo.mkdir()
         write_file(
@@ -380,7 +380,7 @@ def test_serial_skipped():
             and importlib.util.find_spec("coverage") is not None
         )
         if has_pytest_cov:
-            print("[7/7] Coverage isolation & combining (--cov)...")
+            print("[7/8] Coverage isolation & combining (--cov)...")
             res_cov = run_cmd(
                 [
                     str(binary),
@@ -420,7 +420,173 @@ def test_serial_skipped():
                 f"expected exit code 1 for --cov-fail-under=100, got {res_cov_fail.returncode}"
             )
         else:
-            print("[7/7] Skipping --cov E2E test (pytest-cov not installed in this Python)")
+            print("[7/8] Skipping --cov E2E test (pytest-cov not installed in this Python)")
+
+        # 8. Slow outlier file splitting (per-test cache, parametrized tests,
+        #    class methods, module-fixture & serial safety fallbacks, newly added test fallback)
+        print("[8/8] Slow outlier file splitting & safety guardrails...")
+        split_repo = tmp_dir / "split-repo"
+        split_repo.mkdir()
+        write_file(
+            split_repo / "pyproject.toml",
+            """[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "serial: tests that must run sequentially",
+]
+""",
+        )
+        write_file(
+            split_repo / "tests" / "test_outlier.py",
+            """import time
+import pytest
+
+
+def test_slow_one():
+    time.sleep(0.15)
+    assert True
+
+
+@pytest.mark.parametrize("val", [1, 2, 3])
+def test_slow_param(val):
+    time.sleep(0.06)
+    assert val > 0
+
+
+class TestSlowGroup:
+    def test_method_a(self):
+        time.sleep(0.15)
+        assert True
+
+    def test_method_b(self):
+        time.sleep(0.15)
+        assert True
+""",
+        )
+        write_file(
+            split_repo / "tests" / "test_fast.py",
+            """def test_quick_1():
+    assert 1 + 1 == 2
+
+
+def test_quick_2():
+    assert 2 + 2 == 4
+""",
+        )
+        write_file(
+            split_repo / "tests" / "test_module_fixture.py",
+            """import time
+import pytest
+
+
+@pytest.fixture(scope="module")
+def shared_resource():
+    return {"ready": True}
+
+
+def test_uses_fixture_1(shared_resource):
+    time.sleep(0.15)
+    assert shared_resource["ready"]
+
+
+def test_uses_fixture_2(shared_resource):
+    time.sleep(0.15)
+    assert shared_resource["ready"]
+""",
+        )
+        write_file(
+            split_repo / "tests" / "test_serial_slow.py",
+            """import os
+import pytest
+
+
+@pytest.mark.serial
+def test_serial_1():
+    assert os.environ.get("PYTEST_SHARD_ID") == "serial"
+
+
+@pytest.mark.serial
+def test_serial_2():
+    assert os.environ.get("PYTEST_SHARD_ID") == "serial"
+""",
+        )
+
+        # 8a. Cold run populates per-test timings (6 + 2 + 2 + 2 = 12 passed)
+        res_cold = run_cmd(
+            [str(binary), "-j", "3", "--pytest", pytest_override],
+            split_repo,
+        )
+        assert "PASSED (12 passed)" in res_cold.stdout, res_cold.stdout
+        split_cache = json.loads(
+            (split_repo / ".fast-pytest-cache.json").read_text(encoding="utf-8")
+        )
+        for expected_node in (
+            "tests/test_outlier.py::test_slow_one",
+            "tests/test_outlier.py::test_slow_param",
+            "tests/test_outlier.py::TestSlowGroup::test_method_a",
+            "tests/test_outlier.py::TestSlowGroup::test_method_b",
+        ):
+            assert expected_node in split_cache, (
+                f"missing per-test timing {expected_node}: {split_cache}"
+            )
+
+        # 8b. Warm --dry-run splits test_outlier.py into 4 node IDs, keeps fast,
+        #     module-fixture, and serial files unsplit
+        res_split_dry = run_cmd([str(binary), "-j", "3", "--dry-run"], split_repo)
+        assert "1 split into 4 tests" in res_split_dry.stdout, res_split_dry.stdout
+        assert "tests/test_outlier.py::test_slow_one" in res_split_dry.stdout, (
+            res_split_dry.stdout
+        )
+        assert "tests/test_outlier.py::test_slow_param" in res_split_dry.stdout, (
+            res_split_dry.stdout
+        )
+        assert (
+            "tests/test_outlier.py::TestSlowGroup::test_method_a"
+            in res_split_dry.stdout
+        ), res_split_dry.stdout
+        assert "tests/test_module_fixture.py::" not in res_split_dry.stdout, (
+            res_split_dry.stdout
+        )
+        assert "tests/test_fast.py::" not in res_split_dry.stdout, res_split_dry.stdout
+        assert "tests/test_serial_slow.py::" not in res_split_dry.stdout, (
+            res_split_dry.stdout
+        )
+
+        # 8c. --no-split disables splitting
+        res_no_split_dry = run_cmd(
+            [str(binary), "-j", "3", "--no-split", "--dry-run"], split_repo
+        )
+        assert "tests/test_outlier.py::" not in res_no_split_dry.stdout, (
+            res_no_split_dry.stdout
+        )
+
+        # 8d. Warm run executes split shards with exact parity (12 passed, 0 missed/duplicated)
+        res_warm = run_cmd(
+            [str(binary), "-j", "3", "--pytest", pytest_override],
+            split_repo,
+        )
+        assert "1 split into 4 tests" in res_warm.stdout, res_warm.stdout
+        assert "PASSED (12 passed)" in res_warm.stdout, res_warm.stdout
+
+        # 8e. Adding a new test to the outlier file safely falls back to file-level
+        #     so the new test is never skipped, and updates the cache to 13 passed
+        with (split_repo / "tests" / "test_outlier.py").open("a", encoding="utf-8") as fh:
+            fh.write("\ndef test_brand_new():\n    assert True\n")
+        res_added_dry = run_cmd([str(binary), "-j", "3", "--dry-run"], split_repo)
+        assert "tests/test_outlier.py::" not in res_added_dry.stdout, (
+            res_added_dry.stdout
+        )
+        res_added = run_cmd(
+            [str(binary), "-j", "3", "--pytest", pytest_override],
+            split_repo,
+        )
+        assert "PASSED (13 passed)" in res_added.stdout, res_added.stdout
+        refreshed_cache = json.loads(
+            (split_repo / ".fast-pytest-cache.json").read_text(encoding="utf-8")
+        )
+        assert "tests/test_outlier.py::test_brand_new" in refreshed_cache, (
+            refreshed_cache
+        )
 
         print("All E2E tests passed!")
     finally:

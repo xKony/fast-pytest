@@ -1,8 +1,31 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 
-use crate::cache::{cached_startup_overhead, TimingCache};
+use crate::cache::{cached_startup_overhead, cached_test_durations_for_file, TimingCache};
 use crate::discovery::TestFile;
+
+/// Default multiplier over target bucket duration above which a slow file is split
+/// into individual pytest node IDs.
+pub const DEFAULT_SPLIT_THRESHOLD: f64 = 1.25;
+
+/// Minimum estimated file duration (seconds) before splitting is considered worthwhile.
+const MIN_SPLIT_FILE_SECS: f64 = 0.20;
+
+/// Configuration for splitting slow outlier test files into individual pytest node IDs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SplitOptions {
+    pub enabled: bool,
+    pub threshold: f64,
+}
+
+impl Default for SplitOptions {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            threshold: DEFAULT_SPLIT_THRESHOLD,
+        }
+    }
+}
 
 /// How the target parallel worker count was determined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,12 +101,33 @@ pub fn cold_default_jobs(available_cores: usize, is_windows: bool) -> usize {
 /// - Warm runs pick `P` in `1..=min(available_cores, parallel_files)` that minimizes
 ///   predicted wall-clock time `max(t_max, T / P) + startup_overhead(P)`, avoiding extra
 ///   workers with negligible marginal speedup.
+#[cfg(test)]
 pub fn choose_worker_count(
     tests: &[TestFile],
     cache: &TimingCache,
     explicit_jobs: Option<(usize, JobsSource)>,
     available_cores: usize,
     is_windows: bool,
+) -> WorkerSelection {
+    choose_worker_count_with_split(
+        tests,
+        cache,
+        explicit_jobs,
+        available_cores,
+        is_windows,
+        SplitOptions::default(),
+    )
+}
+
+/// Choose the target parallel worker count `P`, accounting for splittable outlier files
+/// when `split_opts.enabled` is true.
+pub fn choose_worker_count_with_split(
+    tests: &[TestFile],
+    cache: &TimingCache,
+    explicit_jobs: Option<(usize, JobsSource)>,
+    available_cores: usize,
+    is_windows: bool,
+    split_opts: SplitOptions,
 ) -> WorkerSelection {
     if let Some((jobs, source)) = explicit_jobs {
         return WorkerSelection {
@@ -124,10 +168,23 @@ pub fn choose_worker_count(
 
     let mut total_est = 0.0_f64;
     let mut t_max = 0.0_f64;
+    let mut max_work_units = 0usize;
     for test in &parallel_tests {
         let est = estimate_file_duration(test, cache);
         total_est += est;
+        if split_opts.enabled && est >= MIN_SPLIT_FILE_SECS {
+            if let Some(nodes) = verified_split_nodes(test, cache) {
+                let slowest_node = nodes
+                    .iter()
+                    .map(|(_, dur)| dur.max(0.01))
+                    .fold(0.0_f64, f64::max);
+                t_max = t_max.max(slowest_node);
+                max_work_units += nodes.len();
+                continue;
+            }
+        }
         t_max = t_max.max(est);
+        max_work_units += 1;
     }
 
     let startup = cached_startup_overhead(cache).unwrap_or(if is_windows {
@@ -141,7 +198,7 @@ pub fn choose_worker_count(
         UNIX_CONTENTION_FACTOR
     };
 
-    let max_workers = available_cores.max(1).min(parallel_tests.len());
+    let max_workers = available_cores.max(1).min(max_work_units.max(1));
     let mut best_p = 1usize;
     let mut best_time = predicted_wall_time(1, total_est, t_max, startup, contention);
 
@@ -192,17 +249,35 @@ pub struct Bucket {
 pub struct ExecutionPlan {
     pub parallel_buckets: Vec<Bucket>,
     pub serial_files: Vec<String>,
+    /// Number of outlier test files split into individual pytest node IDs.
+    pub split_files: usize,
+    /// Total number of individual pytest node IDs produced by splitting.
+    pub split_test_count: usize,
+}
+
+/// Build a balanced, overlap-aware import-affinity execution plan with default splitting options.
+#[cfg(test)]
+pub fn build_plan(tests: &[TestFile], cache: &TimingCache, max_jobs: usize) -> ExecutionPlan {
+    build_plan_with_options(tests, cache, max_jobs, SplitOptions::default())
 }
 
 /// Build a balanced, overlap-aware import-affinity execution plan.
 ///
 /// Strategy:
 /// 1. Pull out `is_serial` files into `serial_files` so shared-file/state tests never collide.
-/// 2. Sort parallel test files by estimated duration descending (LPT), seeding buckets with
-///    heavier-import files first on ties.
-/// 3. Greedily place each file into the bucket minimizing `load - affinity_credit`, rewarding
+/// 2. Identify slow outlier files whose estimated duration exceeds `target_bucket_secs * threshold`
+///    and safely split them into verified individual pytest node IDs when cached per-test timings
+///    match the file's static test definitions.
+/// 3. Sort parallel work units by estimated duration descending (LPT), seeding buckets with
+///    heavier-import units first on ties.
+/// 4. Greedily place each unit into the bucket minimizing `load - affinity_credit`, rewarding
 ///    import and `conftest.py` overlap while keeping buckets within the LPT balance budget.
-pub fn build_plan(tests: &[TestFile], cache: &TimingCache, max_jobs: usize) -> ExecutionPlan {
+pub fn build_plan_with_options(
+    tests: &[TestFile],
+    cache: &TimingCache,
+    max_jobs: usize,
+    split_opts: SplitOptions,
+) -> ExecutionPlan {
     let mut serial_files = Vec::new();
     let mut parallel_tests: Vec<(&TestFile, f64)> = Vec::new();
 
@@ -219,22 +294,70 @@ pub fn build_plan(tests: &[TestFile], cache: &TimingCache, max_jobs: usize) -> E
         return ExecutionPlan {
             parallel_buckets: Vec::new(),
             serial_files,
+            split_files: 0,
+            split_test_count: 0,
         };
     }
 
-    let worker_count = max_jobs.max(1).min(parallel_tests.len());
+    let requested_workers = max_jobs.max(1);
     let total_est: f64 = parallel_tests.iter().map(|(_, est)| *est).sum();
-    let target_bucket_secs = (total_est / worker_count as f64).max(0.1);
+    let split_target_secs = (total_est / requested_workers as f64).max(0.1);
+    let split_cutoff = split_target_secs * split_opts.threshold.max(1.0);
+
+    struct WorkUnit<'a> {
+        target: String,
+        estimated_secs: f64,
+        source_file: &'a TestFile,
+    }
+
+    let mut work_units: Vec<WorkUnit<'_>> = Vec::with_capacity(parallel_tests.len());
+    let mut split_files = 0usize;
+    let mut split_test_count = 0usize;
+
+    for (test, est) in parallel_tests {
+        if split_opts.enabled
+            && requested_workers > 1
+            && est >= MIN_SPLIT_FILE_SECS
+            && est > split_cutoff
+        {
+            if let Some(nodes) = verified_split_nodes(test, cache) {
+                split_files += 1;
+                split_test_count += nodes.len();
+                for (node_id, node_secs) in nodes {
+                    work_units.push(WorkUnit {
+                        target: node_id.to_string(),
+                        estimated_secs: node_secs.max(0.01),
+                        source_file: test,
+                    });
+                }
+                continue;
+            }
+        }
+        work_units.push(WorkUnit {
+            target: test.key.clone(),
+            estimated_secs: est,
+            source_file: test,
+        });
+    }
+
+    let worker_count = requested_workers.min(work_units.len());
+    let unit_total_est: f64 = work_units.iter().map(|u| u.estimated_secs).sum();
+    let target_bucket_secs = (unit_total_est / worker_count as f64).max(0.1);
     let balance_budget = target_bucket_secs * 1.15;
 
-    // LPT order: longest estimated duration first; on ties, place files with more imports
+    // LPT order: longest estimated duration first; on ties, place units with more imports
     // first so they seed buckets before pure-unit files.
-    parallel_tests.sort_by(|(a, est_a), (b, est_b)| {
-        est_b
-            .partial_cmp(est_a)
+    work_units.sort_by(|a, b| {
+        b.estimated_secs
+            .partial_cmp(&a.estimated_secs)
             .unwrap_or(Ordering::Equal)
-            .then_with(|| b.affinity_imports.len().cmp(&a.affinity_imports.len()))
-            .then_with(|| a.key.cmp(&b.key))
+            .then_with(|| {
+                b.source_file
+                    .affinity_imports
+                    .len()
+                    .cmp(&a.source_file.affinity_imports.len())
+            })
+            .then_with(|| a.target.cmp(&b.target))
     });
 
     struct BucketState<'a> {
@@ -255,7 +378,7 @@ pub fn build_plan(tests: &[TestFile], cache: &TimingCache, max_jobs: usize) -> E
         })
         .collect();
 
-    for (test, est) in parallel_tests {
+    for unit in work_units {
         let best_idx = states
             .iter()
             .enumerate()
@@ -264,8 +387,8 @@ pub fn build_plan(tests: &[TestFile], cache: &TimingCache, max_jobs: usize) -> E
                     a.estimated_secs,
                     &a.imports,
                     &a.conftest_dirs,
-                    test,
-                    est,
+                    unit.source_file,
+                    unit.estimated_secs,
                     target_bucket_secs,
                     balance_budget,
                 );
@@ -273,8 +396,8 @@ pub fn build_plan(tests: &[TestFile], cache: &TimingCache, max_jobs: usize) -> E
                     b.estimated_secs,
                     &b.imports,
                     &b.conftest_dirs,
-                    test,
-                    est,
+                    unit.source_file,
+                    unit.estimated_secs,
                     target_bucket_secs,
                     balance_budget,
                 );
@@ -292,14 +415,16 @@ pub fn build_plan(tests: &[TestFile], cache: &TimingCache, max_jobs: usize) -> E
             .unwrap_or(0);
 
         let state = &mut states[best_idx];
-        state.files.push(test.key.clone());
-        state.estimated_secs += est;
-        for imp in &test.affinity_imports {
+        state.files.push(unit.target);
+        state.estimated_secs += unit.estimated_secs;
+        for imp in &unit.source_file.affinity_imports {
             state.imports.insert(imp.as_str());
             *state.import_counts.entry(imp.as_str()).or_insert(0) += 1;
         }
-        if !test.conftest_dir.is_empty() {
-            state.conftest_dirs.insert(test.conftest_dir.as_str());
+        if !unit.source_file.conftest_dir.is_empty() {
+            state
+                .conftest_dirs
+                .insert(unit.source_file.conftest_dir.as_str());
         }
     }
 
@@ -318,6 +443,34 @@ pub fn build_plan(tests: &[TestFile], cache: &TimingCache, max_jobs: usize) -> E
     ExecutionPlan {
         parallel_buckets,
         serial_files,
+        split_files,
+        split_test_count,
+    }
+}
+
+/// Return verified `(node_id, duration_secs)` pairs for `test` if it is split-safe,
+/// has at least 2 statically discovered tests, and its cached per-test node IDs match
+/// the static definitions exactly (ensuring newly added or removed tests trigger a
+/// safe file-level fallback).
+fn verified_split_nodes<'a>(
+    test: &'a TestFile,
+    cache: &'a TimingCache,
+) -> Option<Vec<(&'a str, f64)>> {
+    if test.is_serial || !test.split_safe || test.test_nodes.len() < 2 {
+        return None;
+    }
+    let cached = cached_test_durations_for_file(cache, &test.key);
+    if cached.len() != test.test_nodes.len() {
+        return None;
+    }
+    let exact_match = cached
+        .iter()
+        .zip(test.test_nodes.iter())
+        .all(|((cached_id, _), static_id)| *cached_id == static_id.as_str());
+    if exact_match {
+        Some(cached)
+    } else {
+        None
     }
 }
 
@@ -407,6 +560,8 @@ mod tests {
             affinity_imports: imports.iter().map(|s| (*s).to_string()).collect(),
             conftest_dir: conftest.to_string(),
             is_serial: serial,
+            test_nodes: std::collections::BTreeSet::new(),
+            split_safe: !serial,
         }
     }
 
@@ -619,5 +774,151 @@ mod tests {
         assert!(cfg
             .describe()
             .contains("explicit via [tool.fast-pytest].jobs"));
+    }
+
+    fn make_splittable_test(
+        key: &str,
+        imports: &[&str],
+        nodes: &[&str],
+        split_safe: bool,
+    ) -> TestFile {
+        TestFile {
+            key: key.to_string(),
+            affinity_imports: imports.iter().map(|s| (*s).to_string()).collect(),
+            conftest_dir: String::new(),
+            is_serial: false,
+            test_nodes: nodes.iter().map(|n| format!("{key}::{n}")).collect(),
+            split_safe,
+        }
+    }
+
+    #[test]
+    fn build_plan_should_split_slow_outlier_file_while_keeping_fast_files_grouped() {
+        let tests = vec![
+            make_splittable_test(
+                "tests/test_outlier.py",
+                &["numpy"],
+                &["test_1", "test_2", "test_3", "test_4"],
+                true,
+            ),
+            make_splittable_test("tests/test_fast.py", &[], &["test_a", "test_b"], true),
+        ];
+        let mut cache = TimingCache::new();
+        cache.insert("tests/test_outlier.py".to_string(), 8.0);
+        cache.insert("tests/test_outlier.py::test_1".to_string(), 2.0);
+        cache.insert("tests/test_outlier.py::test_2".to_string(), 2.0);
+        cache.insert("tests/test_outlier.py::test_3".to_string(), 2.0);
+        cache.insert("tests/test_outlier.py::test_4".to_string(), 2.0);
+        cache.insert("tests/test_fast.py".to_string(), 0.4);
+        cache.insert("tests/test_fast.py::test_a".to_string(), 0.2);
+        cache.insert("tests/test_fast.py::test_b".to_string(), 0.2);
+
+        let plan = build_plan(&tests, &cache, 4);
+        assert_eq!(plan.split_files, 1);
+        assert_eq!(plan.split_test_count, 4);
+        assert_eq!(plan.parallel_buckets.len(), 4);
+
+        let all_targets: Vec<&str> = plan
+            .parallel_buckets
+            .iter()
+            .flat_map(|b| b.files.iter().map(String::as_str))
+            .collect();
+        assert!(all_targets.contains(&"tests/test_fast.py"));
+        assert!(!all_targets.contains(&"tests/test_outlier.py"));
+        for n in ["test_1", "test_2", "test_3", "test_4"] {
+            let expected = format!("tests/test_outlier.py::{n}");
+            assert!(
+                all_targets.contains(&expected.as_str()),
+                "missing split node {expected}: {all_targets:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_plan_should_fallback_to_file_level_when_new_test_added() {
+        let tests = vec![make_splittable_test(
+            "tests/test_outlier.py",
+            &[],
+            &["test_1", "test_2", "test_3_new"],
+            true,
+        )];
+        let mut cache = TimingCache::new();
+        cache.insert("tests/test_outlier.py".to_string(), 6.0);
+        cache.insert("tests/test_outlier.py::test_1".to_string(), 3.0);
+        cache.insert("tests/test_outlier.py::test_2".to_string(), 3.0);
+
+        let plan = build_plan(&tests, &cache, 2);
+        assert_eq!(plan.split_files, 0);
+        assert_eq!(plan.parallel_buckets.len(), 1);
+        assert_eq!(
+            plan.parallel_buckets[0].files,
+            vec!["tests/test_outlier.py".to_string()]
+        );
+    }
+
+    #[test]
+    fn build_plan_should_not_split_when_unsafe_or_disabled() {
+        let unsafe_file = vec![make_splittable_test(
+            "tests/test_fixture.py",
+            &[],
+            &["test_1", "test_2"],
+            false,
+        )];
+        let mut cache = TimingCache::new();
+        cache.insert("tests/test_fixture.py".to_string(), 6.0);
+        cache.insert("tests/test_fixture.py::test_1".to_string(), 3.0);
+        cache.insert("tests/test_fixture.py::test_2".to_string(), 3.0);
+
+        let plan_unsafe = build_plan(&unsafe_file, &cache, 2);
+        assert_eq!(plan_unsafe.split_files, 0);
+        assert_eq!(
+            plan_unsafe.parallel_buckets[0].files,
+            vec!["tests/test_fixture.py".to_string()]
+        );
+
+        let safe_file = vec![make_splittable_test(
+            "tests/test_fixture.py",
+            &[],
+            &["test_1", "test_2"],
+            true,
+        )];
+        let plan_disabled = build_plan_with_options(
+            &safe_file,
+            &cache,
+            2,
+            SplitOptions {
+                enabled: false,
+                threshold: DEFAULT_SPLIT_THRESHOLD,
+            },
+        );
+        assert_eq!(plan_disabled.split_files, 0);
+        assert_eq!(
+            plan_disabled.parallel_buckets[0].files,
+            vec!["tests/test_fixture.py".to_string()]
+        );
+    }
+
+    #[test]
+    fn choose_worker_count_should_scale_for_single_splittable_outlier_file() {
+        let tests = vec![make_splittable_test(
+            "tests/test_giant.py",
+            &[],
+            &["test_1", "test_2", "test_3", "test_4", "test_5", "test_6"],
+            true,
+        )];
+        let mut cache = TimingCache::new();
+        cache.insert("tests/test_giant.py".to_string(), 12.0);
+        for i in 1..=6 {
+            cache.insert(format!("tests/test_giant.py::test_{i}"), 2.0);
+        }
+        cache.insert(crate::cache::STARTUP_OVERHEAD_KEY.to_string(), 0.40);
+
+        let sel = choose_worker_count(&tests, &cache, None, 8, false);
+        assert_eq!(sel.source, JobsSource::AutoTuned);
+        assert!(
+            sel.jobs > 1,
+            "expected auto-tuning to scale past 1 worker for splittable outlier file, got {}",
+            sel.jobs
+        );
     }
 }

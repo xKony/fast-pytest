@@ -17,6 +17,81 @@ pub const STARTUP_OVERHEAD_KEY: &str = "__meta__/startup_overhead_secs";
 const MIN_STARTUP_OVERHEAD_SECS: f64 = 0.05;
 const MAX_STARTUP_OVERHEAD_SECS: f64 = 60.0;
 const STARTUP_EMA_ALPHA: f64 = 0.3;
+const TIMING_EMA_ALPHA: f64 = 0.5;
+
+/// Per-file and per-test durations parsed from a shard's JUnit XML output.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ParsedJunitDurations {
+    /// Total duration per normalized test file key (e.g. `"tests/test_a.py"`).
+    pub file_durations: BTreeMap<String, f64>,
+    /// Total duration per base pytest node ID (e.g. `"tests/test_a.py::test_fn"` or
+    /// `"tests/test_a.py::TestClass::test_method"`), with parametrized variants
+    /// (`test_fn[...]`) summed under their base node ID.
+    pub test_durations: BTreeMap<String, f64>,
+}
+
+/// Extract the file path portion of a pytest target (stripping any `::node_id` suffix).
+pub fn target_file_key(target: &str) -> &str {
+    target.split("::").next().unwrap_or(target)
+}
+
+/// Return cached `(node_id, duration_secs)` pairs belonging to `file_key` in sorted order.
+pub fn cached_test_durations_for_file<'a>(
+    cache: &'a TimingCache,
+    file_key: &str,
+) -> Vec<(&'a str, f64)> {
+    let prefix = format!("{file_key}::");
+    cache
+        .range(prefix.clone()..)
+        .take_while(|(k, _)| k.starts_with(&prefix))
+        .filter(|(_, v)| v.is_finite() && **v >= 0.0)
+        .map(|(k, &v)| (k.as_str(), v))
+        .collect()
+}
+
+/// Merge a completed run's observed per-file and per-test durations into `cache`
+/// using EMA smoothing, pruning stale per-test keys for files whose tests were
+/// freshly recorded in this run.
+pub fn merge_run_timings(
+    cache: &mut TimingCache,
+    file_durations: &BTreeMap<String, f64>,
+    test_durations: &BTreeMap<String, f64>,
+) {
+    for (file_key, &secs) in file_durations {
+        if secs.is_finite() && secs >= 0.0 {
+            insert_ema(cache, file_key, secs);
+        }
+    }
+
+    if !test_durations.is_empty() {
+        let updated_files: std::collections::HashSet<&str> =
+            test_durations.keys().map(|k| target_file_key(k)).collect();
+        cache.retain(|k, _| {
+            let Some((file_part, _)) = k.split_once("::") else {
+                return true;
+            };
+            !updated_files.contains(file_part) || test_durations.contains_key(k)
+        });
+
+        for (test_key, &secs) in test_durations {
+            if secs.is_finite() && secs >= 0.0 {
+                insert_ema(cache, test_key, secs);
+            }
+        }
+    }
+}
+
+fn insert_ema(cache: &mut TimingCache, key: &str, observed: f64) {
+    let updated = match cache
+        .get(key)
+        .copied()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+    {
+        Some(prev) => (1.0 - TIMING_EMA_ALPHA) * prev + TIMING_EMA_ALPHA * observed,
+        None => observed,
+    };
+    cache.insert(key.to_string(), updated);
+}
 
 /// Return the cached per-worker startup overhead estimate (in seconds), if present and valid.
 pub fn cached_startup_overhead(cache: &TimingCache) -> Option<f64> {
@@ -156,31 +231,35 @@ fn parse_flat_json_map(content: &str) -> TimingCache {
     map
 }
 
-/// Parse per-file durations from pytest's JUnit XML output.
+/// Parse per-file and per-test durations from pytest's JUnit XML output.
 ///
-/// Maps each `<testcase ... classname="..." time="...">` (or `file="..."`) back to the
-/// matching file key from `shard_files` using pre-indexed lookups.
-pub fn parse_junit_durations(xml: &str, shard_files: &[String]) -> BTreeMap<String, f64> {
-    let mut totals: BTreeMap<String, f64> = BTreeMap::new();
+/// Maps each `<testcase ... classname="..." name="..." time="...">` (or `file="..."`)
+/// back to the matching file key from `shard_targets` (which may contain plain file
+/// paths or split `file.py::node_id` targets) using pre-indexed lookups.
+pub fn parse_junit_durations(xml: &str, shard_targets: &[String]) -> ParsedJunitDurations {
+    let mut parsed = ParsedJunitDurations::default();
 
     // Index normalized file keys for O(depth) exact/suffix-at-'/' lookup.
-    let mut file_index: HashMap<&str, &str> = HashMap::with_capacity(shard_files.len());
+    let mut file_index: HashMap<&str, &str> = HashMap::with_capacity(shard_targets.len());
     // Index exact dotted module paths (e.g. "tests.unit.test_math") -> file key.
-    let mut module_index: HashMap<String, &str> = HashMap::with_capacity(shard_files.len());
+    let mut module_index: HashMap<String, &str> = HashMap::with_capacity(shard_targets.len());
     // Index dot-separated module suffixes (e.g. "unit.test_math", "test_math") -> file key.
     let mut suffix_index: HashMap<String, &str> = HashMap::new();
 
-    for key in shard_files {
-        file_index.insert(key.as_str(), key.as_str());
+    for target in shard_targets {
+        let key = target_file_key(target);
+        if !file_index.insert(key, key).is_none() {
+            continue;
+        }
         let dotted = key.strip_suffix(".py").unwrap_or(key).replace('/', ".");
         let mut rest = dotted.as_str();
         while let Some(dot) = rest.find('.') {
             rest = &rest[dot + 1..];
             if !rest.is_empty() {
-                suffix_index.entry(rest.to_string()).or_insert(key.as_str());
+                suffix_index.entry(rest.to_string()).or_insert(key);
             }
         }
-        module_index.insert(dotted, key.as_str());
+        module_index.insert(dotted, key);
     }
 
     let mut cursor = xml;
@@ -202,19 +281,89 @@ pub fn parse_junit_durations(xml: &str, shard_files: &[String]) -> BTreeMap<Stri
             continue;
         }
 
-        let matched_key = extract_xml_attr(tag, "file")
+        let classname_attr = extract_xml_attr(tag, "classname");
+        let matched = extract_xml_attr(tag, "file")
             .and_then(|raw| match_file_attr(raw, &file_index))
+            .map(|key| {
+                let class_suffix = classname_attr
+                    .and_then(|cn| extract_class_suffix(cn, key))
+                    .unwrap_or("");
+                (key, class_suffix)
+            })
             .or_else(|| {
-                let classname = extract_xml_attr(tag, "classname")?;
+                let classname = classname_attr?;
                 match_classname_attr(classname, &module_index, &suffix_index)
             });
 
-        if let Some(key) = matched_key {
-            *totals.entry(key.to_string()).or_insert(0.0) += secs;
+        if let Some((key, class_suffix)) = matched {
+            *parsed.file_durations.entry(key.to_string()).or_insert(0.0) += secs;
+
+            if let Some(raw_name) = extract_xml_attr(tag, "name") {
+                if let Some(node_id) = build_base_node_id(key, class_suffix, raw_name) {
+                    *parsed.test_durations.entry(node_id).or_insert(0.0) += secs;
+                }
+            }
         }
     }
 
-    totals
+    parsed
+}
+
+fn build_base_node_id(file_key: &str, class_suffix: &str, raw_name: &str) -> Option<String> {
+    // Group parametrized variants like `test_add[1-2]` under their base node ID `test_add`.
+    let base_name = raw_name.split('[').next()?.trim();
+    if base_name.is_empty()
+        || !base_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+
+    if class_suffix.is_empty() {
+        Some(format!("{file_key}::{base_name}"))
+    } else {
+        let mut node =
+            String::with_capacity(file_key.len() + class_suffix.len() + base_name.len() + 4);
+        node.push_str(file_key);
+        for part in class_suffix.split('.') {
+            if !part.is_empty() {
+                node.push_str("::");
+                node.push_str(part);
+            }
+        }
+        node.push_str("::");
+        node.push_str(base_name);
+        Some(node)
+    }
+}
+
+fn extract_class_suffix<'a>(classname: &'a str, file_key: &str) -> Option<&'a str> {
+    let dotted = file_key
+        .strip_suffix(".py")
+        .unwrap_or(file_key)
+        .replace('/', ".");
+    if let Some(rest) = strip_module_prefix(classname, &dotted) {
+        return Some(rest);
+    }
+    let mut suffix = dotted.as_str();
+    while let Some(dot) = suffix.find('.') {
+        suffix = &suffix[dot + 1..];
+        if let Some(rest) = strip_module_prefix(classname, suffix) {
+            return Some(rest);
+        }
+    }
+    None
+}
+
+fn strip_module_prefix<'a>(classname: &'a str, module: &str) -> Option<&'a str> {
+    if classname == module {
+        Some("")
+    } else {
+        classname
+            .strip_prefix(module)
+            .and_then(|rest| rest.strip_prefix('.'))
+    }
 }
 
 fn match_file_attr<'a>(raw: &str, file_index: &HashMap<&str, &'a str>) -> Option<&'a str> {
@@ -236,16 +385,20 @@ fn match_file_attr<'a>(raw: &str, file_index: &HashMap<&str, &'a str>) -> Option
     None
 }
 
-fn match_classname_attr<'a>(
-    classname: &str,
+fn match_classname_attr<'a, 'b>(
+    classname: &'b str,
     module_index: &HashMap<String, &'a str>,
     suffix_index: &HashMap<String, &'a str>,
-) -> Option<&'a str> {
+) -> Option<(&'a str, &'b str)> {
     // 1. Exact dotted module match or dotted prefix (e.g. "tests.unit.test_math.TestOps").
     let mut prefix = classname;
     loop {
         if let Some(&key) = module_index.get(prefix) {
-            return Some(key);
+            let class_suffix = classname
+                .get(prefix.len()..)
+                .and_then(|s| s.strip_prefix('.'))
+                .unwrap_or("");
+            return Some((key, class_suffix));
         }
         match prefix.rfind('.') {
             Some(dot) => prefix = &prefix[..dot],
@@ -257,7 +410,11 @@ fn match_classname_attr<'a>(
     let mut prefix = classname;
     loop {
         if let Some(&key) = suffix_index.get(prefix) {
-            return Some(key);
+            let class_suffix = classname
+                .get(prefix.len()..)
+                .and_then(|s| s.strip_prefix('.'))
+                .unwrap_or("");
+            return Some((key, class_suffix));
         }
         match prefix.rfind('.') {
             Some(dot) => prefix = &prefix[..dot],
@@ -314,8 +471,65 @@ mod tests {
             "tests/api/test_users.py".to_string(),
         ];
         let durations = parse_junit_durations(xml, &files);
-        assert!((durations["tests/unit/test_math.py"] - 1.0).abs() < 1e-6);
-        assert!((durations["tests/api/test_users.py"] - 1.5).abs() < 1e-6);
+        assert!((durations.file_durations["tests/unit/test_math.py"] - 1.0).abs() < 1e-6);
+        assert!((durations.file_durations["tests/api/test_users.py"] - 1.5).abs() < 1e-6);
+        assert!(
+            (durations.test_durations["tests/unit/test_math.py::test_add"] - 0.25).abs() < 1e-6
+        );
+        assert!(
+            (durations.test_durations["tests/unit/test_math.py::TestOps::test_mul"] - 0.75).abs()
+                < 1e-6
+        );
+        assert!((durations.test_durations["tests/api/test_users.py::test_get"] - 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parse_junit_durations_should_group_parametrized_variants_and_handle_node_targets() {
+        let xml = r#"
+<testsuites>
+  <testsuite name="pytest" tests="4">
+    <testcase classname="tests.test_slow" name="test_param[a-1]" time="0.400" />
+    <testcase classname="tests.test_slow" name="test_param[b-2]" time="0.600" />
+    <testcase classname="tests.test_slow.TestGroup" name="test_method[x]" time="0.250" />
+    <testcase classname="tests.test_slow.TestGroup" name="test_method[y]" time="0.750" />
+  </testsuite>
+</testsuites>
+"#;
+        let targets = vec![
+            "tests/test_slow.py::test_param".to_string(),
+            "tests/test_slow.py::TestGroup::test_method".to_string(),
+        ];
+        let parsed = parse_junit_durations(xml, &targets);
+        assert!((parsed.file_durations["tests/test_slow.py"] - 2.0).abs() < 1e-6);
+        assert!((parsed.test_durations["tests/test_slow.py::test_param"] - 1.0).abs() < 1e-6);
+        assert!(
+            (parsed.test_durations["tests/test_slow.py::TestGroup::test_method"] - 1.0).abs()
+                < 1e-6
+        );
+    }
+
+    #[test]
+    fn merge_run_timings_should_ema_smooth_and_prune_stale_test_keys() {
+        let mut cache = TimingCache::new();
+        cache.insert("tests/test_a.py".to_string(), 2.0);
+        cache.insert("tests/test_a.py::test_keep".to_string(), 1.0);
+        cache.insert("tests/test_a.py::test_removed".to_string(), 1.0);
+        cache.insert("tests/test_other.py::test_untouched".to_string(), 0.5);
+
+        let mut files = BTreeMap::new();
+        files.insert("tests/test_a.py".to_string(), 4.0);
+        let mut tests = BTreeMap::new();
+        tests.insert("tests/test_a.py::test_keep".to_string(), 3.0);
+        tests.insert("tests/test_a.py::test_new".to_string(), 1.0);
+
+        merge_run_timings(&mut cache, &files, &tests);
+
+        // EMA (alpha = 0.5): 0.5 * 2.0 + 0.5 * 4.0 = 3.0; 0.5 * 1.0 + 0.5 * 3.0 = 2.0
+        assert!((cache["tests/test_a.py"] - 3.0).abs() < 1e-6);
+        assert!((cache["tests/test_a.py::test_keep"] - 2.0).abs() < 1e-6);
+        assert!((cache["tests/test_a.py::test_new"] - 1.0).abs() < 1e-6);
+        assert!(!cache.contains_key("tests/test_a.py::test_removed"));
+        assert!(cache.contains_key("tests/test_other.py::test_untouched"));
     }
 
     #[test]
@@ -335,9 +549,9 @@ mod tests {
             "tests/unit/test_b.py".to_string(),
         ];
         let durations = parse_junit_durations(xml, &files);
-        assert!(!durations.contains_key("test_a.py"));
-        assert!((durations["tests/test_a.py"] - 1.25).abs() < 1e-6);
-        assert!((durations["tests/unit/test_b.py"] - 0.5).abs() < 1e-6);
+        assert!(!durations.file_durations.contains_key("test_a.py"));
+        assert!((durations.file_durations["tests/test_a.py"] - 1.25).abs() < 1e-6);
+        assert!((durations.file_durations["tests/unit/test_b.py"] - 0.5).abs() < 1e-6);
     }
 
     #[test]

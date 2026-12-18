@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::discovery::{
-    discover_test_files_with_config, find_nearest_conftest, has_serial_marker, is_test_filename,
-    normalize_rel_path, read_python_source, resolve_walk_roots, walk_files, wildcard_match,
-    TestFile,
+    analyze_test_file_for_splitting, discover_test_files_with_config, find_nearest_conftest,
+    has_serial_marker, is_test_filename, normalize_rel_path, read_python_source,
+    resolve_walk_roots, walk_files, wildcard_match, TestFile,
 };
 use crate::imports::{affinity_imports_from_targets, extract_import_targets, ModulePath};
 use crate::pytest_config::load_pytest_config;
@@ -145,11 +145,14 @@ pub fn discover_changed_tests(
             let affinity_imports = affinity_imports_from_targets(&import_targets);
             let is_serial = has_serial_marker(&src)
                 || serial_patterns.iter().any(|pat| wildcard_match(pat, &key));
+            let (test_nodes, split_safe) = analyze_test_file_for_splitting(&src, &key, is_serial);
             discovered_tests.entry(key.clone()).or_insert(TestFile {
                 key,
                 affinity_imports,
                 conftest_dir: String::new(),
                 is_serial,
+                test_nodes,
+                split_safe,
             });
         }
     })?;
@@ -591,6 +594,8 @@ mod tests {
             affinity_imports: BTreeSet::new(),
             conftest_dir: String::new(),
             is_serial: false,
+            test_nodes: BTreeSet::new(),
+            split_safe: true,
         }
     }
 
