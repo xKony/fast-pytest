@@ -20,7 +20,7 @@ On Windows, `pytest-xdist` often feels slower than expected because it spawns N 
 
 - Discovers test files in Rust while respecting `testpaths` and `norecursedirs` in `pytest.ini`, `pyproject.toml`, `tox.ini`, or `setup.cfg`.
 - Groups files by nearest `conftest.py` and third-party imports so heavy-import tests stay together and unit-test workers stay light.
-- Saves per-file durations from JUnit XML to `.fast-pytest-cache.json` and packs future runs with Longest Processing Time (LPT) scheduling.
+- Saves per-file durations and smoothed per-worker startup overhead from JUnit XML to `.fast-pytest-cache.json`, packing future runs with Longest Processing Time (LPT) scheduling and auto-tuning the default worker count when `-j` is not specified.
 - Runs tests marked `@pytest.mark.serial` or matched by `--serial-pattern` sequentially after the parallel shards finish, avoiding file-lock collisions (`WinError 32`) or fixed-port conflicts.
 - Passes `PYTEST_SHARD_ID` and `PYTEST_SHARD_COUNT` to every worker.
 - Supports `--changed` and `--base <REF>`, tracing `git status` / `git diff` through a static dotted + relative Python import graph (plus non-Python fixture/reference files like `.xlsx`, `.csv`, `.json` via exact filenames, f-string/template patterns, helper imports, and directory-glob fallback) to run only affected test files.
@@ -66,7 +66,7 @@ cargo build --release
 ## Usage
 
 ```powershell
-# Run all tests in parallel (default: min(cores, 4) on Windows, min(cores, 8) on Linux/macOS)
+# Run all tests in parallel (default: auto-tuned from timing cache; cold fallback: min(cores, 4) on Windows, min(cores, 8) on Linux/macOS)
 fast-pytest
 
 # Pick the worker count

@@ -1,8 +1,182 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 
-use crate::cache::TimingCache;
+use crate::cache::{cached_startup_overhead, TimingCache};
 use crate::discovery::TestFile;
+
+/// How the target parallel worker count was determined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobsSource {
+    /// Explicitly set via `-j` / `--jobs` on the CLI.
+    Cli,
+    /// Explicitly set via `[tool.fast-pytest].jobs` in `pyproject.toml`.
+    Config,
+    /// Automatically tuned from cached per-file timings and startup overhead.
+    AutoTuned,
+    /// Cold-cache fallback heuristic (not enough cached timings yet).
+    ColdDefault,
+}
+
+/// Resolved target worker count along with diagnostic context for `--dry-run`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WorkerSelection {
+    pub jobs: usize,
+    pub source: JobsSource,
+    pub total_est_secs: Option<f64>,
+    pub startup_overhead_secs: Option<f64>,
+    pub predicted_secs: Option<f64>,
+}
+
+impl WorkerSelection {
+    /// Human-readable explanation of why this worker count was selected.
+    pub fn describe(&self) -> String {
+        match self.source {
+            JobsSource::Cli => format!("{} (explicit via -j/--jobs)", self.jobs),
+            JobsSource::Config => {
+                format!("{} (explicit via [tool.fast-pytest].jobs)", self.jobs)
+            }
+            JobsSource::ColdDefault => {
+                format!("{} (auto: cold-cache default)", self.jobs)
+            }
+            JobsSource::AutoTuned => {
+                let total = self.total_est_secs.unwrap_or(0.0);
+                let startup = self.startup_overhead_secs.unwrap_or(0.0);
+                let pred = self.predicted_secs.unwrap_or(0.0);
+                format!(
+                    "{} (auto: tuned from {:.2}s cached test time, {:.2}s startup overhead; est {:.2}s wall)",
+                    self.jobs, total, startup, pred
+                )
+            }
+        }
+    }
+}
+
+/// Fallback per-worker startup overhead (seconds) when file timings exist in the cache
+/// from an older version that did not yet record `__meta__/startup_overhead_secs`.
+const DEFAULT_WINDOWS_STARTUP_SECS: f64 = 0.60;
+const DEFAULT_UNIX_STARTUP_SECS: f64 = 0.35;
+
+/// Additional fractional startup/contention cost per extra concurrent worker.
+/// Windows process spawning and AV/import-lock contention is heavier than Unix.
+const WINDOWS_CONTENTION_FACTOR: f64 = 0.35;
+const UNIX_CONTENTION_FACTOR: f64 = 0.20;
+
+/// Minimum absolute and relative wall-clock improvement required before adding more workers.
+const MIN_MARGINAL_GAIN_SECS: f64 = 0.15;
+const MIN_MARGINAL_GAIN_RATIO: f64 = 0.05;
+
+/// Legacy cold-cache heuristic when no timing cache is available yet.
+pub fn cold_default_jobs(available_cores: usize, is_windows: bool) -> usize {
+    let cap = if is_windows { 4 } else { 8 };
+    available_cores.max(1).min(cap)
+}
+
+/// Choose the target parallel worker count `P`.
+///
+/// - Explicit overrides (`-j` / `--jobs` or `[tool.fast-pytest].jobs`) always take precedence.
+/// - Cold runs without enough cached timings fall back to `cold_default_jobs`.
+/// - Warm runs pick `P` in `1..=min(available_cores, parallel_files)` that minimizes
+///   predicted wall-clock time `max(t_max, T / P) + startup_overhead(P)`, avoiding extra
+///   workers with negligible marginal speedup.
+pub fn choose_worker_count(
+    tests: &[TestFile],
+    cache: &TimingCache,
+    explicit_jobs: Option<(usize, JobsSource)>,
+    available_cores: usize,
+    is_windows: bool,
+) -> WorkerSelection {
+    if let Some((jobs, source)) = explicit_jobs {
+        return WorkerSelection {
+            jobs: jobs.max(1),
+            source,
+            total_est_secs: None,
+            startup_overhead_secs: None,
+            predicted_secs: None,
+        };
+    }
+
+    let parallel_tests: Vec<&TestFile> = tests.iter().filter(|t| !t.is_serial).collect();
+    if parallel_tests.is_empty() {
+        return WorkerSelection {
+            jobs: 1,
+            source: JobsSource::ColdDefault,
+            total_est_secs: None,
+            startup_overhead_secs: None,
+            predicted_secs: None,
+        };
+    }
+
+    let cached_count = parallel_tests
+        .iter()
+        .filter(|t| cache.contains_key(&t.key))
+        .count();
+
+    // Require at least half of parallel files to have cached timings before auto-tuning.
+    if cached_count * 2 < parallel_tests.len() {
+        return WorkerSelection {
+            jobs: cold_default_jobs(available_cores, is_windows),
+            source: JobsSource::ColdDefault,
+            total_est_secs: None,
+            startup_overhead_secs: None,
+            predicted_secs: None,
+        };
+    }
+
+    let mut total_est = 0.0_f64;
+    let mut t_max = 0.0_f64;
+    for test in &parallel_tests {
+        let est = estimate_file_duration(test, cache);
+        total_est += est;
+        t_max = t_max.max(est);
+    }
+
+    let startup = cached_startup_overhead(cache).unwrap_or(if is_windows {
+        DEFAULT_WINDOWS_STARTUP_SECS
+    } else {
+        DEFAULT_UNIX_STARTUP_SECS
+    });
+    let contention = if is_windows {
+        WINDOWS_CONTENTION_FACTOR
+    } else {
+        UNIX_CONTENTION_FACTOR
+    };
+
+    let max_workers = available_cores.max(1).min(parallel_tests.len());
+    let mut best_p = 1usize;
+    let mut best_time = predicted_wall_time(1, total_est, t_max, startup, contention);
+
+    for p in 2..=max_workers {
+        let pred = predicted_wall_time(p, total_est, t_max, startup, contention);
+        let gain = best_time - pred;
+        if gain >= MIN_MARGINAL_GAIN_SECS
+            && best_time > 0.0
+            && (gain / best_time) >= MIN_MARGINAL_GAIN_RATIO
+        {
+            best_p = p;
+            best_time = pred;
+        }
+    }
+
+    WorkerSelection {
+        jobs: best_p,
+        source: JobsSource::AutoTuned,
+        total_est_secs: Some(total_est),
+        startup_overhead_secs: Some(startup),
+        predicted_secs: Some(best_time),
+    }
+}
+
+fn predicted_wall_time(
+    workers: usize,
+    total_est: f64,
+    t_max: f64,
+    startup_overhead: f64,
+    contention_factor: f64,
+) -> f64 {
+    let parallel_work = t_max.max(total_est / workers as f64);
+    let startup_cost = startup_overhead * (1.0 + contention_factor * (workers - 1) as f64);
+    parallel_work + startup_cost
+}
 
 /// A single parallel shard of test files to execute in one Python process.
 #[derive(Debug, Clone)]
@@ -349,5 +523,101 @@ mod tests {
         let summary = &plan.parallel_buckets[0].affinity_groups;
         assert_eq!(summary.len(), 6);
         assert_eq!(summary.last().map(String::as_str), Some("+2 more"));
+    }
+
+    #[test]
+    fn choose_worker_count_should_pick_single_worker_for_tiny_suite() {
+        let tests: Vec<TestFile> = (0..4)
+            .map(|i| make_test(&format!("tests/test_{i}.py"), &[], "", false))
+            .collect();
+        let mut cache = TimingCache::new();
+        for t in &tests {
+            cache.insert(t.key.clone(), 0.10);
+        }
+        cache.insert(crate::cache::STARTUP_OVERHEAD_KEY.to_string(), 0.60);
+
+        let sel = choose_worker_count(&tests, &cache, None, 16, true);
+        assert_eq!(sel.jobs, 1);
+        assert_eq!(sel.source, JobsSource::AutoTuned);
+        assert!(sel.describe().contains("auto: tuned"));
+    }
+
+    #[test]
+    fn choose_worker_count_should_scale_past_windows_cap_for_large_balanced_suite() {
+        let tests: Vec<TestFile> = (0..40)
+            .map(|i| make_test(&format!("tests/test_{i:02}.py"), &[], "", false))
+            .collect();
+        let mut cache = TimingCache::new();
+        for t in &tests {
+            cache.insert(t.key.clone(), 1.0);
+        }
+        cache.insert(crate::cache::STARTUP_OVERHEAD_KEY.to_string(), 0.60);
+
+        let sel = choose_worker_count(&tests, &cache, None, 16, true);
+        assert_eq!(sel.source, JobsSource::AutoTuned);
+        assert!(
+            sel.jobs > 4 && sel.jobs <= 16,
+            "expected large suite on 16-core Windows to scale past 4 workers, got {}",
+            sel.jobs
+        );
+    }
+
+    #[test]
+    fn choose_worker_count_should_cap_workers_for_critical_path_bound_suite() {
+        let mut tests = vec![make_test("tests/test_slow.py", &[], "", false)];
+        let mut cache = TimingCache::new();
+        cache.insert("tests/test_slow.py".to_string(), 10.0);
+        for i in 0..10 {
+            let key = format!("tests/test_fast_{i}.py");
+            tests.push(make_test(&key, &[], "", false));
+            cache.insert(key, 0.5);
+        }
+        cache.insert(crate::cache::STARTUP_OVERHEAD_KEY.to_string(), 0.50);
+
+        // Total = 15s, t_max = 10s -> 2 workers saturate the critical path; extra workers only add overhead.
+        let sel = choose_worker_count(&tests, &cache, None, 16, true);
+        assert_eq!(sel.source, JobsSource::AutoTuned);
+        assert_eq!(sel.jobs, 2);
+    }
+
+    #[test]
+    fn choose_worker_count_should_fall_back_to_cold_default_without_cache() {
+        let tests: Vec<TestFile> = (0..10)
+            .map(|i| make_test(&format!("tests/test_{i}.py"), &[], "", false))
+            .collect();
+        let empty = TimingCache::new();
+
+        let win = choose_worker_count(&tests, &empty, None, 16, true);
+        assert_eq!(win.jobs, 4);
+        assert_eq!(win.source, JobsSource::ColdDefault);
+        assert!(win.describe().contains("cold-cache default"));
+
+        let unix = choose_worker_count(&tests, &empty, None, 16, false);
+        assert_eq!(unix.jobs, 8);
+        assert_eq!(unix.source, JobsSource::ColdDefault);
+    }
+
+    #[test]
+    fn choose_worker_count_should_respect_explicit_cli_and_config_overrides() {
+        let tests: Vec<TestFile> = (0..4)
+            .map(|i| make_test(&format!("tests/test_{i}.py"), &[], "", false))
+            .collect();
+        let mut cache = TimingCache::new();
+        for t in &tests {
+            cache.insert(t.key.clone(), 0.05);
+        }
+        cache.insert(crate::cache::STARTUP_OVERHEAD_KEY.to_string(), 1.0);
+
+        let cli = choose_worker_count(&tests, &cache, Some((6, JobsSource::Cli)), 16, true);
+        assert_eq!(cli.jobs, 6);
+        assert_eq!(cli.source, JobsSource::Cli);
+        assert!(cli.describe().contains("explicit via -j/--jobs"));
+
+        let cfg = choose_worker_count(&tests, &cache, Some((3, JobsSource::Config)), 16, true);
+        assert_eq!(cfg.jobs, 3);
+        assert_eq!(cfg.source, JobsSource::Config);
+        assert!(cfg
+            .describe()
+            .contains("explicit via [tool.fast-pytest].jobs"));
     }
 }

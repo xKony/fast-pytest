@@ -200,8 +200,19 @@ def main() -> None:
             "tests/test_text.py",
             "tests/test_outcomes.py",
             "tests/test_serial.py",
+            "__meta__/startup_overhead_secs",
         ):
             assert key in timings, f"missing {key} in cache: {timings}"
+        assert timings["__meta__/startup_overhead_secs"] > 0
+
+        # Auto-tuned --dry-run on this tiny suite should select 1 worker and explain why,
+        # while explicit -j 2 should report explicit override.
+        res_auto_dry = run_cmd([str(binary), "--dry-run"], repo)
+        assert "workers: 1 (auto: tuned" in res_auto_dry.stdout, res_auto_dry.stdout
+        res_explicit_dry = run_cmd([str(binary), "-j", "2", "--dry-run"], repo)
+        assert "workers: 2 (explicit via -j/--jobs)" in res_explicit_dry.stdout, (
+            res_explicit_dry.stdout
+        )
 
         junit_path = repo / "reports" / "junit.xml"
         assert junit_path.is_file(), "merged JUnit XML was not written"

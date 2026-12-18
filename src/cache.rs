@@ -6,7 +6,56 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Cached per-file test durations (in seconds), keyed by normalized relative path.
+///
+/// Metadata entries (such as smoothed worker startup overhead) use the `__meta__/` prefix
+/// so the on-disk file stays a backwards-compatible flat JSON object of string -> float.
 pub type TimingCache = BTreeMap<String, f64>;
+
+/// Reserved cache key for the smoothed per-worker Python/pytest startup overhead (seconds).
+pub const STARTUP_OVERHEAD_KEY: &str = "__meta__/startup_overhead_secs";
+
+const MIN_STARTUP_OVERHEAD_SECS: f64 = 0.05;
+const MAX_STARTUP_OVERHEAD_SECS: f64 = 60.0;
+const STARTUP_EMA_ALPHA: f64 = 0.3;
+
+/// Return the cached per-worker startup overhead estimate (in seconds), if present and valid.
+pub fn cached_startup_overhead(cache: &TimingCache) -> Option<f64> {
+    cache
+        .get(STARTUP_OVERHEAD_KEY)
+        .copied()
+        .filter(|v| v.is_finite() && *v > 0.0)
+}
+
+/// Update the smoothed per-worker startup overhead estimate in `cache` from observed
+/// shard samples (each computed as `wall_elapsed - sum(junit_testcase_times)`).
+///
+/// Uses the median of valid samples for outlier resistance, then blends with the previous
+/// cached value using an exponential moving average (EMA).
+pub fn update_startup_overhead(cache: &mut TimingCache, observed_samples: &[f64]) {
+    let mut valid: Vec<f64> = observed_samples
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .collect();
+    if valid.is_empty() {
+        return;
+    }
+
+    valid.sort_by(|a, b| a.total_cmp(b));
+    let mid = valid.len() / 2;
+    let median = if valid.len() % 2 == 1 {
+        valid[mid]
+    } else {
+        (valid[mid - 1] + valid[mid]) * 0.5
+    };
+    let clamped = median.clamp(MIN_STARTUP_OVERHEAD_SECS, MAX_STARTUP_OVERHEAD_SECS);
+
+    let updated = match cached_startup_overhead(cache) {
+        Some(prev) => (1.0 - STARTUP_EMA_ALPHA) * prev + STARTUP_EMA_ALPHA * clamped,
+        None => clamped,
+    };
+    cache.insert(STARTUP_OVERHEAD_KEY.to_string(), updated);
+}
 
 /// Returns true if pytest `extra_args` contain selection or early-exit flags that
 /// would execute only a subset of tests and therefore poison full-file timing caches.
@@ -350,5 +399,29 @@ mod tests {
         assert_eq!(leftover, vec!["timings.json".to_string()]);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn update_startup_overhead_should_use_median_clamp_and_ema_smooth() {
+        let mut cache = TimingCache::new();
+        assert_eq!(cached_startup_overhead(&cache), None);
+
+        // Outlier sample (9.0s) should not dominate the median of [0.4, 0.6, 9.0] = 0.6.
+        update_startup_overhead(&mut cache, &[9.0, 0.4, 0.6, f64::NAN, -1.0]);
+        let first = cached_startup_overhead(&cache).expect("expected initial startup overhead");
+        assert!((first - 0.6).abs() < 1e-6, "got {first}");
+
+        // Second update blends with EMA (0.7 * 0.6 + 0.3 * 1.0 = 0.72).
+        update_startup_overhead(&mut cache, &[1.0, 1.0]);
+        let second = cached_startup_overhead(&cache).expect("expected smoothed startup overhead");
+        assert!((second - 0.72).abs() < 1e-6, "got {second}");
+
+        // Tiny observed values are clamped to the minimum floor (0.05s).
+        let mut tiny_cache = TimingCache::new();
+        update_startup_overhead(&mut tiny_cache, &[0.0]);
+        assert!(
+            (cached_startup_overhead(&tiny_cache).unwrap() - MIN_STARTUP_OVERHEAD_SECS).abs()
+                < 1e-6
+        );
     }
 }

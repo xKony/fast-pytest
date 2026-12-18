@@ -14,10 +14,10 @@ use std::process::{Command, ExitCode};
 use std::thread;
 use std::time::Instant;
 
-use cache::{has_partial_run_flags, load_cache, save_cache};
+use cache::{has_partial_run_flags, load_cache, save_cache, update_startup_overhead};
 use changed::discover_changed_tests;
 use discovery::discover_test_files;
-use planner::build_plan;
+use planner::{build_plan, choose_worker_count, JobsSource};
 use pytest_config::load_fast_pytest_config;
 use reports::{extract_coverage_config, extract_junitxml_arg};
 use runner::{
@@ -28,7 +28,7 @@ use runner::{
 struct CliOptions {
     root: PathBuf,
     search_paths: Vec<PathBuf>,
-    jobs: usize,
+    explicit_jobs: Option<(usize, JobsSource)>,
     changed: bool,
     base_ref: Option<String>,
     serial_patterns: Vec<String>,
@@ -97,7 +97,18 @@ fn run() -> Result<ExitCode, String> {
         Default::default()
     };
 
-    let plan = build_plan(&tests, &timing_cache, opts.jobs);
+    let cores = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let worker_selection = choose_worker_count(
+        &tests,
+        &timing_cache,
+        opts.explicit_jobs,
+        cores,
+        cfg!(windows),
+    );
+
+    let plan = build_plan(&tests, &timing_cache, worker_selection.jobs);
     let plan_ms = plan_start.elapsed().as_secs_f64() * 1000.0;
 
     println!(
@@ -113,6 +124,7 @@ fn run() -> Result<ExitCode, String> {
     );
 
     if opts.dry_run || opts.verbose {
+        println!("  workers: {}", worker_selection.describe());
         for b in &plan.parallel_buckets {
             println!(
                 "  shard-{} ({} files, est {:.2}s, affinity: {}):",
@@ -161,10 +173,13 @@ fn run() -> Result<ExitCode, String> {
     let verbose = opts.verbose;
     let summary = run_plan(&plan, &config, |sr| print_shard_result(sr, verbose))?;
 
-    if record_timings && !summary.updated_timings.is_empty() {
+    if record_timings
+        && (!summary.updated_timings.is_empty() || !summary.startup_overheads.is_empty())
+    {
         for (k, v) in summary.updated_timings {
             timing_cache.insert(k, v);
         }
+        update_startup_overhead(&mut timing_cache, &summary.startup_overheads);
         if let Err(e) = save_cache(&opts.cache_file, &timing_cache) {
             eprintln!("fast-pytest: warning: {e}");
         }
@@ -205,18 +220,6 @@ fn print_shard_result(sr: &ShardResult, verbose: bool) {
         println!("  {}", last_line.trim());
     }
     let _ = io::stdout().flush();
-}
-
-fn default_jobs() -> usize {
-    let cores = thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4);
-    // Cap default workers at 4 on Windows to avoid Python spawn/import thrashing.
-    if cfg!(windows) {
-        cores.min(4)
-    } else {
-        cores.min(8)
-    }
 }
 
 fn find_venv_pytest(venv_dir: &Path) -> Option<PathBuf> {
@@ -416,7 +419,9 @@ where
     let root = resolve_root(&raw_root, cwd)?;
     let project_cfg = load_fast_pytest_config(&root)?;
 
-    let jobs = cli_jobs.or(project_cfg.jobs).unwrap_or_else(default_jobs);
+    let explicit_jobs = cli_jobs
+        .map(|j| (j, JobsSource::Cli))
+        .or_else(|| project_cfg.jobs.map(|j| (j, JobsSource::Config)));
 
     let mut serial_patterns = project_cfg.serial_patterns;
     serial_patterns.extend(cli_serial_patterns);
@@ -453,7 +458,7 @@ where
     Ok(Some(CliOptions {
         root,
         search_paths,
-        jobs,
+        explicit_jobs,
         changed,
         base_ref,
         serial_patterns,
@@ -574,7 +579,7 @@ USAGE:
   fast-pytest [OPTIONS] [PATHS...] [-- <PYTEST_ARGS>...]
 
 OPTIONS:
-  -j, --jobs <N>             Number of parallel pytest workers (default: min(cores, 4) on Windows)
+  -j, --jobs <N>             Number of parallel pytest workers (default: auto-tuned from cache)
       --root <DIR>           Project root directory (default: current directory)
       --changed              Only run tests affected by uncommitted Git changes
       --base <REF>           Implies --changed; also include changes since <REF>...HEAD
@@ -753,7 +758,7 @@ mod tests {
         .unwrap()
         .expect("expected CliOptions");
 
-        assert_eq!(opts.jobs, 6);
+        assert_eq!(opts.explicit_jobs, Some((6, JobsSource::Cli)));
         assert_eq!(opts.root, resolve_path(Path::new("backend"), &tmp.0));
         assert!(opts.changed);
         assert_eq!(opts.base_ref.as_deref(), Some("main"));
@@ -769,7 +774,7 @@ mod tests {
         let compact = parse_args_from(["-j3".to_string()], &tmp.0)
             .unwrap()
             .expect("expected CliOptions for -j3");
-        assert_eq!(compact.jobs, 3);
+        assert_eq!(compact.explicit_jobs, Some((3, JobsSource::Cli)));
 
         for empty_flag in [
             "--root=",
@@ -818,7 +823,7 @@ pytest = "python -m pytest"
         let opts = parse_args_from(["--root".to_string(), "proj".to_string()], &tmp.0)
             .unwrap()
             .expect("expected CliOptions");
-        assert_eq!(opts.jobs, 3);
+        assert_eq!(opts.explicit_jobs, Some((3, JobsSource::Config)));
         assert_eq!(opts.serial_patterns, vec!["*excel*"]);
         assert_eq!(
             opts.cache_file,
@@ -846,7 +851,7 @@ pytest = "python -m pytest"
         )
         .unwrap()
         .expect("expected overridden CliOptions");
-        assert_eq!(opts2.jobs, 5);
+        assert_eq!(opts2.explicit_jobs, Some((5, JobsSource::Cli)));
         assert_eq!(opts2.serial_patterns, vec!["*excel*", "tests/db/*"]);
         assert!(!opts2.use_cache);
         assert_eq!(

@@ -206,6 +206,7 @@ pub struct ShardResult {
     pub counts: TestCounts,
     pub aborted: bool,
     pub file_durations: BTreeMap<String, f64>,
+    pub startup_overheads: Vec<f64>,
     pub junit_xmls: Vec<String>,
     pub coverage_files: Vec<PathBuf>,
 }
@@ -217,6 +218,7 @@ pub struct RunSummary {
     pub outcome: RunOutcome,
     pub counts: TestCounts,
     pub updated_timings: TimingCache,
+    pub startup_overheads: Vec<f64>,
 }
 
 /// RAII temporary directory that cleans itself up on drop (including early error returns).
@@ -290,6 +292,7 @@ where
     let total_shards = parallel_count + usize::from(!plan.serial_files.is_empty());
     let mut outcomes = Vec::with_capacity(total_shards);
     let mut updated_timings = BTreeMap::new();
+    let mut startup_overheads = Vec::new();
     let mut total_counts = TestCounts::default();
     let mut all_junit_xmls = Vec::new();
     let mut all_coverage_files = Vec::new();
@@ -331,6 +334,7 @@ where
                         outcomes.push(sr.outcome);
                         total_counts.merge(&sr.counts);
                         updated_timings.extend(sr.file_durations);
+                        startup_overheads.extend(sr.startup_overheads);
                         all_junit_xmls.extend(sr.junit_xmls);
                         all_coverage_files.extend(sr.coverage_files);
                     }
@@ -370,6 +374,7 @@ where
             outcomes.push(res.outcome);
             total_counts.merge(&res.counts);
             updated_timings.extend(res.file_durations);
+            startup_overheads.extend(res.startup_overheads);
             all_junit_xmls.extend(res.junit_xmls);
             all_coverage_files.extend(res.coverage_files);
         }
@@ -397,6 +402,7 @@ where
         outcome,
         counts: total_counts,
         updated_timings,
+        startup_overheads,
     })
 }
 
@@ -522,6 +528,7 @@ fn run_shard_process(
     let mut combined_stdout = String::new();
     let mut combined_stderr = String::new();
     let mut file_durations = BTreeMap::new();
+    let mut startup_overheads = Vec::new();
     let mut junit_xmls = Vec::new();
     let mut coverage_files = Vec::new();
     let mut aborted = false;
@@ -565,12 +572,14 @@ fn run_shard_process(
         cmd.args(&config.extra_args);
         cmd.args(chunk_files);
 
+        let chunk_start = Instant::now();
         let Some((status, stdout_bytes, stderr_bytes)) =
             run_child_cancellable(&mut cmd, &label, &config.pytest_cmd.program, cancel, abort)?
         else {
             aborted = true;
             break;
         };
+        let chunk_elapsed = chunk_start.elapsed().as_secs_f64();
 
         let chunk_outcome = RunOutcome::from_pytest_exit(status.code().unwrap_or(1));
         outcomes.push(chunk_outcome);
@@ -593,8 +602,13 @@ fn run_shard_process(
         if collect_junit {
             if let Ok(xml) = fs::read_to_string(&chunk_junit_path) {
                 if config.record_timings && chunk_outcome == RunOutcome::Passed {
-                    for (k, v) in parse_junit_durations(&xml, chunk_files) {
-                        file_durations.insert(k, v);
+                    let parsed = parse_junit_durations(&xml, chunk_files);
+                    if !parsed.is_empty() {
+                        let testcase_sum: f64 = parsed.values().sum();
+                        startup_overheads.push((chunk_elapsed - testcase_sum).max(0.0));
+                        for (k, v) in parsed {
+                            file_durations.insert(k, v);
+                        }
                     }
                 }
                 if config.junit_output.is_some() {
@@ -613,6 +627,7 @@ fn run_shard_process(
     let outcome = RunOutcome::aggregate(&outcomes);
     if outcome != RunOutcome::Passed || aborted {
         file_durations.clear();
+        startup_overheads.clear();
     }
     let counts = parse_pytest_summary_counts(&combined_stdout);
 
@@ -625,6 +640,7 @@ fn run_shard_process(
         counts,
         aborted,
         file_durations,
+        startup_overheads,
         junit_xmls,
         coverage_files,
     })
