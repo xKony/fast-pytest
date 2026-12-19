@@ -3,16 +3,16 @@ use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::cache::{parse_junit_durations, target_file_key};
+use crate::cache::{target_file_key, CollectionSample, FlatJsonParser};
 use crate::planner::WorkUnit;
-use crate::process::{append_output, kill_and_wait};
-use crate::reports::parse_pytest_summary_counts;
+use crate::process::{append_output, ManagedChild};
+use crate::reports::{parse_pytest_summary_counts, TestCounts};
 use crate::runner::{has_junitxml_arg, PytestCmd, RunContext, RunOutcome, ShardResult};
 use crate::scheduler::WorkQueue;
 
@@ -50,6 +50,146 @@ def _rebind_closed_log_handlers(fallback_err) -> None:
                     handler.stream = fallback_err
 
 
+def _split_nodeid(nodeid):
+    raw_file, sep, rest = nodeid.partition("::")
+    norm_file = raw_file.replace("\\", "/")
+    if norm_file.startswith("./"):
+        norm_file = norm_file[2:]
+    if not sep:
+        return norm_file, None
+    base = rest.split("[", 1)[0].strip()
+    if not base:
+        return norm_file, None
+    return norm_file, f"{norm_file}::{base}"
+
+
+class _TimingPlugin:
+    def __init__(self, record_timings: bool) -> None:
+        self.entered = False
+        self.record_timings = record_timings
+        self.counts = {
+            "passed": 0,
+            "failed": 0,
+            "errors": 0,
+            "skipped": 0,
+            "xfailed": 0,
+            "xpassed": 0,
+            "deselected": 0,
+            "rerun": 0,
+        }
+        self.file_durations = {}
+        self.test_durations = {}
+        self._collect_start = None
+        self.collection_secs = 0.0
+
+    def pytest_configure(self, config) -> None:
+        self.entered = True
+
+    def pytest_sessionstart(self, session) -> None:
+        self.entered = True
+        self._collect_start = time.monotonic()
+
+    def pytest_collection_finish(self, session) -> None:
+        if self._collect_start is not None:
+            self.collection_secs = max(0.0, time.monotonic() - self._collect_start)
+            self._collect_start = None
+
+    def pytest_collectreport(self, report) -> None:
+        if getattr(report, "failed", False):
+            self.counts["errors"] += 1
+
+    def pytest_deselected(self, items) -> None:
+        self.counts["deselected"] += len(items)
+
+    def pytest_runtest_logreport(self, report) -> None:
+        when = getattr(report, "when", None)
+        outcome = getattr(report, "outcome", None)
+        has_xfail = hasattr(report, "wasxfail")
+
+        if self.record_timings:
+            raw_dur = getattr(report, "duration", 0.0)
+            try:
+                dur = float(raw_dur)
+            except (TypeError, ValueError):
+                dur = 0.0
+            if dur >= 0.0 and dur == dur and dur != float("inf"):
+                file_key, base_node = _split_nodeid(getattr(report, "nodeid", ""))
+                if file_key:
+                    self.file_durations[file_key] = self.file_durations.get(file_key, 0.0) + dur
+                if base_node:
+                    self.test_durations[base_node] = self.test_durations.get(base_node, 0.0) + dur
+
+        if when == "call":
+            if outcome == "rerun":
+                self.counts["rerun"] += 1
+            elif outcome == "passed":
+                self.counts["xpassed" if has_xfail else "passed"] += 1
+            elif outcome == "failed":
+                self.counts["failed"] += 1
+            elif outcome == "skipped":
+                self.counts["xfailed" if has_xfail else "skipped"] += 1
+        elif when == "setup":
+            if outcome == "failed":
+                self.counts["errors"] += 1
+            elif outcome == "skipped":
+                self.counts["xfailed" if has_xfail else "skipped"] += 1
+        elif when == "teardown":
+            if outcome == "failed":
+                self.counts["errors"] += 1
+
+    def pytest_sessionfinish(self, session, exitstatus) -> None:
+        if self._collect_start is not None:
+            self.collection_secs = max(0.0, time.monotonic() - self._collect_start)
+            self._collect_start = None
+
+    def to_payload(self) -> dict:
+        return {
+            "c": self.counts,
+            "f": self.file_durations,
+            "t": self.test_durations,
+            "collect": round(self.collection_secs, 6),
+        }
+
+
+def _invoke_pytest(pytest_mod, args, record_timings: bool, err_stream=None):
+    plugin = _TimingPlugin(record_timings=record_timings)
+    plugin_used = True
+    exit_code = 1
+    try:
+        try:
+            rc = pytest_mod.main(args, plugins=[plugin])
+        except TypeError as exc:
+            if not plugin.entered and "plugins" in str(exc):
+                plugin_used = False
+                rc = pytest_mod.main(args)
+            else:
+                raise
+        exit_code = int(rc)
+    except SystemExit as exc:
+        code = exc.code
+        exit_code = (
+            int(code)
+            if isinstance(code, int)
+            else (0 if code is None else 1)
+        )
+    except BaseException as exc:
+        target_err = err_stream if err_stream is not None else sys.stderr
+        target_err.write(f"fast-pytest worker exception: {exc!r}\n")
+        exit_code = 1
+    return exit_code, (plugin if (plugin_used and plugin.entered) else None)
+
+
+def _open_or_reset_fd(path: str, cached_path, cached_fd: int):
+    if cached_fd >= 0 and cached_path == path:
+        os.lseek(cached_fd, 0, os.SEEK_SET)
+        os.ftruncate(cached_fd, 0)
+        return cached_path, cached_fd
+    if cached_fd >= 0:
+        os.close(cached_fd)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o666)
+    return path, fd
+
+
 def _main() -> None:
     # Duplicate stdin/stdout for the coordinator protocol before redirecting fd 0/1 so
     # test, plugin, or C-extension output can never corrupt control messages.
@@ -85,85 +225,118 @@ def _main() -> None:
     proto_out.write("READY\n")
     proto_out.flush()
 
-    for raw_line in proto_in:
-        line = raw_line.strip()
-        if not line:
-            continue
-        req = json.loads(line)
-        cmd = req.get("cmd")
-        if cmd == "shutdown":
-            break
-        if cmd != "run":
-            continue
+    cached_out_path = None
+    cached_out_fd = -1
+    cached_err_path = None
+    cached_err_fd = -1
 
-        args = req["args"]
-        out_path = req["out_path"]
-        err_path = req["err_path"]
-        cov_file = req.get("cov_file")
+    try:
+        for raw_line in proto_in:
+            line = raw_line.strip()
+            if not line:
+                continue
+            req = json.loads(line)
+            cmd = req.get("cmd")
+            if cmd == "shutdown":
+                break
+            if cmd != "run":
+                continue
 
-        if cov_file is not None:
-            os.environ["COVERAGE_FILE"] = cov_file
+            args = req["args"]
+            out_path = req["out_path"]
+            err_path = req["err_path"]
+            cov_file = req.get("cov_file")
+            record_timings = bool(req.get("record_timings", True))
 
-        os.chdir(initial_cwd)
+            if cov_file is not None:
+                os.environ["COVERAGE_FILE"] = cov_file
 
-        if persistent_out.closed:
-            persistent_out = open(1, "w", encoding="utf-8", errors="replace", closefd=False)
-        if persistent_err.closed:
-            persistent_err = open(2, "w", encoding="utf-8", errors="replace", closefd=False)
+            os.chdir(initial_cwd)
 
-        out_fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o666)
-        err_fd = os.open(err_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o666)
+            if persistent_out.closed:
+                persistent_out = open(1, "w", encoding="utf-8", errors="replace", closefd=False)
+            if persistent_err.closed:
+                persistent_err = open(2, "w", encoding="utf-8", errors="replace", closefd=False)
 
-        t0 = time.monotonic()
-        exit_code = 1
-        try:
-            os.dup2(out_fd, 1)
-            os.dup2(err_fd, 2)
-            os.close(out_fd)
-            os.close(err_fd)
-            out_fd = -1
-            err_fd = -1
-            sys.stdout = persistent_out
-            sys.__stdout__ = persistent_out
-            sys.stderr = persistent_err
-            sys.__stderr__ = persistent_err
+            cached_out_path, cached_out_fd = _open_or_reset_fd(
+                out_path, cached_out_path, cached_out_fd
+            )
+            cached_err_path, cached_err_fd = _open_or_reset_fd(
+                err_path, cached_err_path, cached_err_fd
+            )
+
+            t0 = time.monotonic()
+            exit_code = 1
+            active_plugin = None
             try:
-                rc = pytest.main(args)
-                exit_code = int(rc)
-            except SystemExit as exc:
-                code = exc.code
-                exit_code = (
-                    int(code)
-                    if isinstance(code, int)
-                    else (0 if code is None else 1)
+                os.dup2(cached_out_fd, 1)
+                os.dup2(cached_err_fd, 2)
+                sys.stdout = persistent_out
+                sys.__stdout__ = persistent_out
+                sys.stderr = persistent_err
+                sys.__stderr__ = persistent_err
+                exit_code, active_plugin = _invoke_pytest(
+                    pytest, args, record_timings, err_stream=persistent_err
                 )
-            except BaseException as exc:
-                persistent_err.write(f"fast-pytest worker exception: {exc!r}\n")
-                exit_code = 1
-        finally:
-            for stream in (sys.stdout, sys.stderr, persistent_out, persistent_err):
-                try:
-                    stream.flush()
-                except Exception:
-                    pass
-            if out_fd >= 0:
-                os.close(out_fd)
-            if err_fd >= 0:
-                os.close(err_fd)
-            os.dup2(devnull_fd, 1)
-            os.dup2(saved_stderr_fd, 2)
-            sys.stdout = persistent_out
-            sys.__stdout__ = persistent_out
-            sys.stderr = persistent_err
-            sys.__stderr__ = persistent_err
-            _rebind_closed_log_handlers(persistent_err)
+            finally:
+                for stream in (sys.stdout, sys.stderr, persistent_out, persistent_err):
+                    try:
+                        stream.flush()
+                    except Exception:
+                        pass
+                os.dup2(devnull_fd, 1)
+                os.dup2(saved_stderr_fd, 2)
+                sys.stdout = persistent_out
+                sys.__stdout__ = persistent_out
+                sys.stderr = persistent_err
+                sys.__stderr__ = persistent_err
+                _rebind_closed_log_handlers(persistent_err)
 
-        elapsed = time.monotonic() - t0
-        proto_out.write(f"DONE {exit_code} {elapsed:.6f}\n")
-        proto_out.flush()
+            elapsed = time.monotonic() - t0
+            if active_plugin is not None:
+                payload = json.dumps(active_plugin.to_payload(), separators=(",", ":"))
+                proto_out.write(f"DONE {exit_code} {elapsed:.6f} {payload}\n")
+            else:
+                proto_out.write(f"DONE {exit_code} {elapsed:.6f}\n")
+            proto_out.flush()
+    finally:
+        if cached_out_fd >= 0:
+            os.close(cached_out_fd)
+        if cached_err_fd >= 0:
+            os.close(cached_err_fd)
+
+
+def _run_oneshot(argv) -> int:
+    summary_path = argv[1]
+    idx = 2
+    record_timings = True
+    if idx < len(argv) and argv[idx] == "--no-timings":
+        record_timings = False
+        idx += 1
+    if idx < len(argv) and argv[idx] == "--":
+        idx += 1
+    args = argv[idx:]
+
+    initial_cwd = os.getcwd()
+    if initial_cwd not in sys.path:
+        sys.path.insert(0, initial_cwd)
+
+    import pytest
+
+    exit_code, active_plugin = _invoke_pytest(pytest, args, record_timings)
+    if active_plugin is not None:
+        payload = json.dumps(active_plugin.to_payload(), separators=(",", ":"))
+        try:
+            with open(summary_path, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+        except OSError as exc:
+            sys.stderr.write(f"fast-pytest: failed writing timing summary: {exc}\n")
+    return exit_code
 
 
 if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "--oneshot":
+        sys.exit(_run_oneshot(sys.argv[1:]))
     _main()
 "#;
 
@@ -284,26 +457,52 @@ pub struct WorkerRunOutcome {
     pub failed_files: HashSet<String>,
 }
 
-/// Run `work_units` across `worker_count` persistent warm Python workers pulling from a
-/// shared LPT + import-affinity work-stealing queue.
-pub(crate) fn run_dynamic_pool<F>(
-    work_units: &[WorkUnit],
-    worker_count: usize,
-    python_cmd: &PythonWorkerCmd,
-    ctx: &RunContext<'_>,
-    mut on_worker_finish: F,
-) -> Result<(Vec<ShardResult>, HashSet<String>), String>
-where
-    F: FnMut(&ShardResult),
-{
-    let script_path = ctx.temp_dir.join("fast_pytest_worker.py");
+/// Write the embedded Python worker/timing-plugin script into `temp_dir` and return its path.
+pub(crate) fn write_worker_script(temp_dir: &Path) -> Result<PathBuf, String> {
+    let script_path = temp_dir.join("fast_pytest_worker.py");
     fs::write(&script_path, WORKER_SCRIPT).map_err(|e| {
         format!(
             "failed to write persistent worker script {}: {e}",
             script_path.display()
         )
     })?;
+    Ok(script_path)
+}
 
+/// Accumulate plugin-reported file and test durations restricted to files in `targets`.
+pub(crate) fn record_filtered_durations(
+    targets: &[String],
+    raw_file_durations: BTreeMap<String, f64>,
+    raw_test_durations: BTreeMap<String, f64>,
+    file_durations: &mut BTreeMap<String, f64>,
+    test_durations: &mut BTreeMap<String, f64>,
+) {
+    let target_file_keys: HashSet<&str> = targets.iter().map(|t| target_file_key(t)).collect();
+    for (k, v) in raw_file_durations {
+        if target_file_keys.contains(k.as_str()) {
+            *file_durations.entry(k).or_insert(0.0) += v;
+        }
+    }
+    for (k, v) in raw_test_durations {
+        if target_file_keys.contains(target_file_key(&k)) {
+            *test_durations.entry(k).or_insert(0.0) += v;
+        }
+    }
+}
+
+/// Run `work_units` across `worker_count` persistent warm Python workers pulling from a
+/// shared LPT + import-affinity work-stealing queue.
+pub(crate) fn run_dynamic_pool<F>(
+    work_units: &[WorkUnit],
+    worker_count: usize,
+    python_cmd: &PythonWorkerCmd,
+    script_path: &Path,
+    ctx: &RunContext<'_>,
+    mut on_worker_finish: F,
+) -> Result<(Vec<ShardResult>, HashSet<String>), String>
+where
+    F: FnMut(&ShardResult),
+{
     let queue = Mutex::new(WorkQueue::new(work_units.to_vec(), worker_count));
     let mut results = Vec::with_capacity(worker_count);
     let mut failed_files = HashSet::new();
@@ -312,7 +511,6 @@ where
     thread::scope(|s| {
         let (tx, rx) = mpsc::channel::<Result<WorkerRunOutcome, String>>();
         let queue_ref = &queue;
-        let script_ref = script_path.as_path();
 
         for worker_id in 0..worker_count {
             let tx_clone = tx.clone();
@@ -322,7 +520,7 @@ where
                     worker_count,
                     queue_ref,
                     python_cmd,
-                    script_ref,
+                    script_path,
                     ctx,
                 );
                 let _ = tx_clone.send(res);
@@ -378,8 +576,7 @@ fn run_persistent_worker(
     let cancel = ctx.cancel;
     let abort = ctx.abort;
     let worker_label = format!("worker-{worker_id}");
-    let want_junit = config.record_timings || config.junit_output.is_some();
-    let collect_junit = want_junit && !has_junitxml_arg(&config.extra_args);
+    let inject_junit = config.junit_output.is_some() && !has_junitxml_arg(&config.extra_args);
 
     let spawn_start = Instant::now();
     let mut cmd = Command::new(&python_cmd.program);
@@ -394,22 +591,15 @@ fn run_persistent_worker(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = cmd.spawn().map_err(|e| {
-        format!(
-            "failed to spawn `{}` for {worker_label}: {e}",
-            python_cmd.program.display()
-        )
-    })?;
+    let mut child = ManagedChild::spawn(&mut cmd, &worker_label, &python_cmd.program)?;
 
     let mut stdin = child
-        .stdin
-        .take()
+        .take_stdin()
         .ok_or_else(|| format!("failed to open stdin pipe for {worker_label}"))?;
     let stdout = child
-        .stdout
-        .take()
+        .take_stdout()
         .ok_or_else(|| format!("failed to open stdout pipe for {worker_label}"))?;
-    let mut stderr = child.stderr.take();
+    let mut stderr = child.take_stderr();
 
     let (line_tx, line_rx) = mpsc::channel::<std::io::Result<String>>();
     let _stdout_reader = thread::spawn(move || {
@@ -449,7 +639,7 @@ fn run_persistent_worker(
             });
         }
         ProtocolRead::Line(other) => {
-            kill_and_wait(&mut child);
+            child.kill_and_wait();
             let err_bytes = stderr_handle.join().unwrap_or_default();
             let err_text = String::from_utf8_lossy(&err_bytes);
             return Err(format!(
@@ -473,9 +663,14 @@ fn run_persistent_worker(
     let mut unit_outcomes = Vec::new();
     let mut combined_stdout = String::new();
     let mut combined_stderr = String::new();
+    let mut total_counts = TestCounts::default();
     let mut file_durations = BTreeMap::new();
     let mut test_durations = BTreeMap::new();
+    let mut collection_samples = Vec::new();
+    let mut warmed_imports: HashSet<String> = HashSet::new();
     let mut junit_xmls = Vec::new();
+    let out_path = temp_dir.join(format!("out-w{worker_id}.txt"));
+    let err_path = temp_dir.join(format!("err-w{worker_id}.txt"));
     let worker_cov_file = config
         .coverage
         .as_ref()
@@ -487,11 +682,11 @@ fn run_persistent_worker(
 
     loop {
         if cancel.load(Ordering::SeqCst) {
-            kill_and_wait(&mut child);
+            child.kill_and_wait();
             return Err("interrupted by signal".to_string());
         }
         if abort.load(Ordering::SeqCst) {
-            kill_and_wait(&mut child);
+            child.kill_and_wait();
             aborted = true;
             break;
         }
@@ -510,19 +705,28 @@ fn run_persistent_worker(
             break;
         }
 
+        let mut batch_new_imports: Vec<String> = Vec::new();
+        for unit in &batch {
+            for imp in &unit.affinity_imports {
+                if !warmed_imports.contains(imp.as_str()) {
+                    batch_new_imports.push(imp.clone());
+                }
+            }
+        }
+        batch_new_imports.sort_unstable();
+        batch_new_imports.dedup();
         let batch_targets: Vec<String> = batch.into_iter().map(|u| u.target).collect();
         let current_seq = batch_seq;
         batch_seq += 1;
-        let out_path = temp_dir.join(format!("out-w{worker_id}-u{current_seq}.txt"));
-        let err_path = temp_dir.join(format!("err-w{worker_id}-u{current_seq}.txt"));
-        let unit_junit_path = temp_dir.join(format!("junit-w{worker_id}-u{current_seq}.xml"));
+        let unit_junit_path =
+            inject_junit.then(|| temp_dir.join(format!("junit-w{worker_id}-u{current_seq}.xml")));
 
         let mut pytest_args = Vec::with_capacity(
             python_cmd.extra_pytest_args.len() + config.extra_args.len() + batch_targets.len() + 2,
         );
         pytest_args.extend(python_cmd.extra_pytest_args.iter().cloned());
-        if collect_junit {
-            pytest_args.push(format!("--junitxml={}", unit_junit_path.display()));
+        if let Some(ref junit_path) = unit_junit_path {
+            pytest_args.push(format!("--junitxml={}", junit_path.display()));
         }
         if current_seq > 0 && worker_cov_file.is_some() {
             pytest_args.push("--cov-append".to_string());
@@ -535,9 +739,10 @@ fn run_persistent_worker(
             &out_path,
             &err_path,
             worker_cov_file.as_deref(),
+            config.record_timings,
         );
         if let Err(e) = writeln!(stdin, "{req_line}").and_then(|()| stdin.flush()) {
-            kill_and_wait(&mut child);
+            child.kill_and_wait();
             mark_failed_batch(&mut failed_files, &batch_targets);
             let err_bytes = stderr_handle.join().unwrap_or_default();
             let err_text = String::from_utf8_lossy(&err_bytes);
@@ -572,8 +777,8 @@ fn run_persistent_worker(
             }
         };
 
-        let Some(exit_code) = parse_done_line(&done_line) else {
-            kill_and_wait(&mut child);
+        let Some(done) = parse_done_line(&done_line) else {
+            child.kill_and_wait();
             mark_failed_batch(&mut failed_files, &batch_targets);
             return Err(format!(
                 "malformed protocol response from {worker_label}: {:?}",
@@ -582,36 +787,49 @@ fn run_persistent_worker(
         };
 
         completed_units += batch_targets.len();
-        let unit_outcome = RunOutcome::from_pytest_exit(exit_code);
+        let unit_outcome = RunOutcome::from_pytest_exit(done.exit_code);
         unit_outcomes.push(unit_outcome);
 
-        if let Ok(out_str) = fs::read_to_string(&out_path) {
-            append_output(&mut combined_stdout, &out_str);
-            let _ = fs::remove_file(&out_path);
+        let batch_stdout = fs::read_to_string(&out_path).ok();
+        if let Some(ref out_str) = batch_stdout {
+            append_output(&mut combined_stdout, out_str);
         }
         if let Ok(err_str) = fs::read_to_string(&err_path) {
             append_output(&mut combined_stderr, &err_str);
-            let _ = fs::remove_file(&err_path);
+        }
+
+        let had_plugin_payload = done.counts.is_some();
+        if let Some(counts) = done.counts {
+            total_counts.merge(&counts);
+        } else if let Some(ref out_str) = batch_stdout {
+            total_counts.merge(&parse_pytest_summary_counts(out_str));
         }
 
         if unit_outcome != RunOutcome::Passed {
             mark_failed_batch(&mut failed_files, &batch_targets);
+        } else if config.record_timings {
+            record_filtered_durations(
+                &batch_targets,
+                done.file_durations,
+                done.test_durations,
+                &mut file_durations,
+                &mut test_durations,
+            );
+            if had_plugin_payload {
+                collection_samples.push(CollectionSample {
+                    imports: batch_new_imports.clone(),
+                    secs: done.collection_secs,
+                });
+            }
+        }
+        // Keep sys.modules warmth across batches even if a test failed after collection.
+        for imp in batch_new_imports {
+            warmed_imports.insert(imp);
         }
 
-        if collect_junit {
+        if let Some(unit_junit_path) = unit_junit_path {
             if let Ok(xml) = fs::read_to_string(&unit_junit_path) {
-                if config.record_timings && unit_outcome == RunOutcome::Passed {
-                    let parsed = parse_junit_durations(&xml, &batch_targets);
-                    for (k, v) in parsed.file_durations {
-                        *file_durations.entry(k).or_insert(0.0) += v;
-                    }
-                    for (k, v) in parsed.test_durations {
-                        *test_durations.entry(k).or_insert(0.0) += v;
-                    }
-                }
-                if config.junit_output.is_some() {
-                    junit_xmls.push(xml);
-                }
+                junit_xmls.push(xml);
                 let _ = fs::remove_file(&unit_junit_path);
             }
         }
@@ -626,6 +844,9 @@ fn run_persistent_worker(
         }
     }
 
+    let _ = fs::remove_file(&out_path);
+    let _ = fs::remove_file(&err_path);
+
     if completed_units == 0 {
         return Ok(WorkerRunOutcome {
             shard: None,
@@ -638,13 +859,13 @@ fn run_persistent_worker(
     if aborted {
         file_durations.clear();
         test_durations.clear();
+        collection_samples.clear();
     }
     let worker_startups = if outcome == RunOutcome::Passed && !aborted {
         vec![startup_secs]
     } else {
         Vec::new()
     };
-    let counts = parse_pytest_summary_counts(&combined_stdout);
     let unit_word = if completed_units == 1 {
         "unit"
     } else {
@@ -665,12 +886,13 @@ fn run_persistent_worker(
             elapsed,
             stdout: combined_stdout,
             stderr: combined_stderr,
-            counts,
+            counts: total_counts,
             aborted,
             file_durations,
             test_durations,
             worker_startups,
             startup_overheads: Vec::new(),
+            collection_samples,
             junit_xmls,
             coverage_files,
         }),
@@ -680,24 +902,24 @@ fn run_persistent_worker(
 
 fn recv_protocol_line(
     rx: &mpsc::Receiver<std::io::Result<String>>,
-    child: &mut Child,
+    child: &mut ManagedChild,
     label: &str,
     cancel: &AtomicBool,
     abort: &AtomicBool,
 ) -> Result<ProtocolRead, String> {
     loop {
         if cancel.load(Ordering::SeqCst) {
-            kill_and_wait(child);
+            child.kill_and_wait();
             return Err("interrupted by signal".to_string());
         }
         if abort.load(Ordering::SeqCst) {
-            kill_and_wait(child);
+            child.kill_and_wait();
             return Ok(ProtocolRead::Aborted);
         }
         match rx.recv_timeout(Duration::from_millis(25)) {
             Ok(Ok(line)) => return Ok(ProtocolRead::Line(line)),
             Ok(Err(e)) => {
-                kill_and_wait(child);
+                child.kill_and_wait();
                 return Err(format!("I/O error reading from {label}: {e}"));
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(ProtocolRead::Eof),
@@ -729,12 +951,155 @@ fn format_stderr_suffix(stderr: &str) -> String {
     }
 }
 
-fn parse_done_line(line: &str) -> Option<i32> {
-    let mut parts = line.split_whitespace();
-    if parts.next()? != "DONE" {
+/// Parsed JSON summary produced by `_TimingPlugin.to_payload()`.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct TimingPayload {
+    pub collection_secs: f64,
+    pub counts: Option<TestCounts>,
+    pub file_durations: BTreeMap<String, f64>,
+    pub test_durations: BTreeMap<String, f64>,
+}
+
+/// Parsed response from a persistent worker's `DONE` protocol line.
+#[derive(Debug, Clone, PartialEq)]
+struct DonePayload {
+    exit_code: i32,
+    elapsed_secs: f64,
+    collection_secs: f64,
+    counts: Option<TestCounts>,
+    file_durations: BTreeMap<String, f64>,
+    test_durations: BTreeMap<String, f64>,
+}
+
+fn parse_done_line(line: &str) -> Option<DonePayload> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix("DONE ")?.trim_start();
+    let (code_str, after_code) = match rest.find(char::is_whitespace) {
+        Some(idx) => (&rest[..idx], rest[idx..].trim_start()),
+        None => (rest, ""),
+    };
+    let exit_code = code_str.parse::<i32>().ok()?;
+
+    let (elapsed_str, json_str) = match after_code.find(char::is_whitespace) {
+        Some(idx) => (&after_code[..idx], after_code[idx..].trim_start()),
+        None => (after_code, ""),
+    };
+    let elapsed_secs = elapsed_str
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(0.0);
+
+    let timing = (!json_str.is_empty())
+        .then(|| parse_timing_payload_json(json_str))
+        .flatten()
+        .unwrap_or_default();
+
+    Some(DonePayload {
+        exit_code,
+        elapsed_secs,
+        collection_secs: timing.collection_secs,
+        counts: timing.counts,
+        file_durations: timing.file_durations,
+        test_durations: timing.test_durations,
+    })
+}
+
+pub(crate) fn parse_timing_payload_json(json: &str) -> Option<TimingPayload> {
+    let mut parser = FlatJsonParser::new(json);
+    parser.skip_ws();
+    if parser.bump_byte()? != b'{' {
         return None;
     }
-    parts.next()?.parse::<i32>().ok()
+
+    let mut out = TimingPayload::default();
+    loop {
+        parser.skip_ws();
+        match parser.peek() {
+            Some(b'}') => {
+                parser.bump_byte();
+                return Some(out);
+            }
+            Some(b'"') => {}
+            _ => return None,
+        }
+        let field = parser.parse_string()?;
+        parser.skip_ws();
+        if parser.bump_byte()? != b':' {
+            return None;
+        }
+        parser.skip_ws();
+
+        match field.as_str() {
+            "c" => {
+                out.counts = Some(parse_counts_object(&mut parser)?);
+            }
+            "f" => {
+                out.file_durations = parser.parse_f64_map()?;
+            }
+            "t" => {
+                out.test_durations = parser.parse_f64_map()?;
+            }
+            "collect" => {
+                if let Ok(secs) = parser.parse_number_token().parse::<f64>() {
+                    if secs.is_finite() && secs >= 0.0 {
+                        out.collection_secs = secs;
+                    }
+                }
+            }
+            _ => return None,
+        }
+
+        parser.skip_ws();
+        match parser.bump_byte() {
+            Some(b',') => continue,
+            Some(b'}') => return Some(out),
+            _ => return None,
+        }
+    }
+}
+
+fn parse_counts_object(parser: &mut FlatJsonParser<'_>) -> Option<TestCounts> {
+    parser.skip_ws();
+    if parser.bump_byte()? != b'{' {
+        return None;
+    }
+    let mut counts = TestCounts::default();
+    loop {
+        parser.skip_ws();
+        match parser.peek() {
+            Some(b'}') => {
+                parser.bump_byte();
+                return Some(counts);
+            }
+            Some(b'"') => {}
+            _ => return None,
+        }
+        let key = parser.parse_string()?;
+        parser.skip_ws();
+        if parser.bump_byte()? != b':' {
+            return None;
+        }
+        parser.skip_ws();
+        let val = parser.parse_number_token().parse::<usize>().ok()?;
+        match key.as_str() {
+            "passed" => counts.passed = val,
+            "failed" => counts.failed = val,
+            "errors" => counts.errors = val,
+            "skipped" => counts.skipped = val,
+            "xfailed" => counts.xfailed = val,
+            "xpassed" => counts.xpassed = val,
+            "deselected" => counts.deselected = val,
+            "rerun" => counts.rerun = val,
+            _ => {}
+        }
+        parser.skip_ws();
+        match parser.bump_byte() {
+            Some(b',') => continue,
+            Some(b'}') => return Some(counts),
+            _ => return None,
+        }
+    }
 }
 
 fn encode_run_request(
@@ -742,6 +1107,7 @@ fn encode_run_request(
     out_path: &Path,
     err_path: &Path,
     cov_file: Option<&Path>,
+    record_timings: bool,
 ) -> String {
     let mut json = String::from(r#"{"cmd":"run","args":["#);
     for (i, arg) in args.iter().enumerate() {
@@ -757,6 +1123,9 @@ fn encode_run_request(
     if let Some(cov) = cov_file {
         json.push_str(r#","cov_file":"#);
         push_json_string(&mut json, &cov.to_string_lossy());
+    }
+    if !record_timings {
+        json.push_str(r#","record_timings":false"#);
     }
     json.push('}');
     json
@@ -900,19 +1269,57 @@ mod tests {
             Path::new(r"C:\tmp\out.txt"),
             Path::new(r"C:\tmp\err.txt"),
             Some(Path::new(r"C:\tmp\.cov")),
+            true,
         );
         assert!(req.contains(r#""cmd":"run""#));
         assert!(req.contains(r#"foo\"bar"#));
         assert!(req.contains(r#"C:\\tmp\\out.txt"#));
         assert!(req.contains(r#""cov_file":"C:\\tmp\\.cov""#));
+        assert!(!req.contains("record_timings"));
+
+        let req_no_timings =
+            encode_run_request(&[], Path::new("out.txt"), Path::new("err.txt"), None, false);
+        assert!(req_no_timings.contains(r#""record_timings":false"#));
     }
 
     #[test]
-    fn parse_done_line_should_extract_exit_code() {
-        assert_eq!(parse_done_line("DONE 0 0.123456\n"), Some(0));
-        assert_eq!(parse_done_line("DONE 5 0.010000"), Some(5));
-        assert_eq!(parse_done_line("DONE 1 1.5"), Some(1));
-        assert_eq!(parse_done_line("READY\n"), None);
-        assert_eq!(parse_done_line("DONE abc 0.1"), None);
+    fn parse_done_line_should_extract_exit_code_and_json_payload() {
+        let plain = parse_done_line("DONE 0 0.123456\n").expect("plain DONE");
+        assert_eq!(plain.exit_code, 0);
+        assert!((plain.elapsed_secs - 0.123456).abs() < 1e-6);
+        assert!(plain.counts.is_none());
+
+        assert_eq!(
+            parse_done_line("DONE 5 0.010000").map(|d| d.exit_code),
+            Some(5)
+        );
+        assert_eq!(parse_done_line("DONE 1 1.5").map(|d| d.exit_code), Some(1));
+        assert!(parse_done_line("READY\n").is_none());
+        assert!(parse_done_line("DONE abc 0.1").is_none());
+
+        let with_json = parse_done_line(
+            r#"DONE 0 0.500000 {"c":{"passed":3,"failed":1,"errors":0,"skipped":2,"xfailed":1,"xpassed":0,"deselected":4,"rerun":1},"f":{"tests/a.py":0.25},"t":{"tests/a.py::test_one":0.15,"tests/a.py::test_two":0.10},"collect":0.08}"#,
+        )
+        .expect("DONE with json");
+        assert_eq!(with_json.exit_code, 0);
+        assert!((with_json.collection_secs - 0.08).abs() < 1e-6);
+        assert_eq!(
+            with_json.counts,
+            Some(TestCounts {
+                passed: 3,
+                failed: 1,
+                errors: 0,
+                skipped: 2,
+                xfailed: 1,
+                xpassed: 0,
+                deselected: 4,
+                rerun: 1,
+            })
+        );
+        assert_eq!(with_json.file_durations.get("tests/a.py"), Some(&0.25));
+        assert_eq!(
+            with_json.test_durations.get("tests/a.py::test_one"),
+            Some(&0.15)
+        );
     }
 }

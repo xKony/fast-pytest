@@ -23,10 +23,33 @@ pub const STARTUP_OVERHEAD_KEY: &str = "__meta__/startup_overhead_secs";
 /// time (seconds), measured up to the `READY` handshake with no test imports or collection.
 pub const WORKER_STARTUP_KEY: &str = "__meta__/worker_startup_secs";
 
+/// Reserved cache key prefix for per-library import/collection costs (seconds),
+/// stored as `__meta__/import_cost/<library>`.
+pub const IMPORT_COST_PREFIX: &str = "__meta__/import_cost/";
+
+/// Reserved cache key for the baseline pytest collection overhead (seconds) observed
+/// with no newly imported affinity libraries.
+pub const BASE_COLLECTION_KEY: &str = "__meta__/base_collection_secs";
+
 const MIN_STARTUP_OVERHEAD_SECS: f64 = 0.05;
 const MAX_STARTUP_OVERHEAD_SECS: f64 = 60.0;
 const STARTUP_EMA_ALPHA: f64 = 0.3;
+const IMPORT_COST_EMA_ALPHA: f64 = 0.3;
 const TIMING_EMA_ALPHA: f64 = 0.5;
+const IMPORT_PRIOR_RIDGE: f64 = 0.05;
+const BASE_PRIOR_RIDGE_NO_EMPTY: f64 = 0.5;
+const IMPORT_NEW_RIDGE: f64 = 1e-3;
+const BASE_NEW_RIDGE: f64 = 0.05;
+const IMPORT_FIT_MAX_ITERS: usize = 60;
+const IMPORT_FIT_TOL: f64 = 1e-6;
+
+/// One Python process's newly imported affinity libraries paired with its measured
+/// `_TimingPlugin` collection duration (seconds).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CollectionSample {
+    pub imports: Vec<String>,
+    pub secs: f64,
+}
 
 /// Per-file and per-test durations parsed from a shard's JUnit XML output.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -136,6 +159,161 @@ pub fn update_startup_overhead(cache: &mut TimingCache, observed_samples: &[f64]
 /// interpreter spawn times never overwrite each other.
 pub fn update_worker_startup(cache: &mut TimingCache, observed_samples: &[f64]) {
     update_overhead_metric(cache, WORKER_STARTUP_KEY, observed_samples);
+}
+
+/// Return cached per-library import/collection cost estimates (seconds) stored under
+/// [`IMPORT_COST_PREFIX`].
+pub fn cached_import_costs(cache: &TimingCache) -> BTreeMap<String, f64> {
+    cache
+        .range::<str, _>((
+            std::ops::Bound::Included(IMPORT_COST_PREFIX),
+            std::ops::Bound::Unbounded,
+        ))
+        .take_while(|(k, _)| k.starts_with(IMPORT_COST_PREFIX))
+        .filter_map(|(k, &v)| {
+            if !v.is_finite() || v < 0.0 {
+                return None;
+            }
+            let lib = k.strip_prefix(IMPORT_COST_PREFIX)?;
+            (!lib.is_empty()).then(|| (lib.to_string(), v))
+        })
+        .collect()
+}
+
+/// Return the cached baseline pytest collection overhead (seconds), if present and valid.
+pub fn cached_base_collection(cache: &TimingCache) -> Option<f64> {
+    cache
+        .get(BASE_COLLECTION_KEY)
+        .copied()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+/// Fit and EMA-smooth per-library import/collection costs and baseline collection overhead
+/// from observed `CollectionSample`s using non-negative projected coordinate descent.
+///
+/// Only libraries appearing in `samples` are updated; previously cached libraries absent
+/// from a partial (e.g. `--changed`) run remain untouched.
+pub fn update_import_costs(cache: &mut TimingCache, samples: &[CollectionSample]) {
+    let valid_samples: Vec<(&[String], f64)> = samples
+        .iter()
+        .filter(|s| s.secs.is_finite() && s.secs >= 0.0)
+        .map(|s| {
+            (
+                s.imports.as_slice(),
+                s.secs.clamp(0.0, MAX_STARTUP_OVERHEAD_SECS),
+            )
+        })
+        .collect();
+    if valid_samples.is_empty() {
+        return;
+    }
+
+    let mut lib_set: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for (imports, _) in &valid_samples {
+        for imp in *imports {
+            if !imp.is_empty() {
+                lib_set.insert(imp.as_str());
+            }
+        }
+    }
+    let libs: Vec<&str> = lib_set.into_iter().collect();
+    let lib_index: HashMap<&str, usize> = libs
+        .iter()
+        .enumerate()
+        .map(|(idx, &name)| (name, idx))
+        .collect();
+    let base_idx = libs.len();
+    let num_vars = base_idx + 1;
+
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); num_vars];
+    let mut rows: Vec<(Vec<usize>, f64)> = Vec::with_capacity(valid_samples.len());
+    for (row_idx, (imports, y)) in valid_samples.into_iter().enumerate() {
+        let mut indices: Vec<usize> = imports
+            .iter()
+            .filter_map(|imp| lib_index.get(imp.as_str()).copied())
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        indices.push(base_idx);
+        for &var_idx in &indices {
+            adj[var_idx].push(row_idx);
+        }
+        rows.push((indices, y));
+    }
+
+    let existing_costs = cached_import_costs(cache);
+    let mut priors: Vec<Option<f64>> = Vec::with_capacity(num_vars);
+    let mut lambdas: Vec<f64> = Vec::with_capacity(num_vars);
+    let mut w: Vec<f64> = Vec::with_capacity(num_vars);
+
+    for &lib in &libs {
+        let prior = existing_costs.get(lib).copied();
+        priors.push(prior);
+        lambdas.push(if prior.is_some() {
+            IMPORT_PRIOR_RIDGE
+        } else {
+            IMPORT_NEW_RIDGE
+        });
+        w.push(prior.unwrap_or(0.0));
+    }
+    let has_empty_sample = rows.iter().any(|(indices, _)| indices.len() == 1);
+    let base_prior = cached_base_collection(cache);
+    priors.push(base_prior);
+    // Keep a previously learned baseline collection cost stiff when no import-free sample
+    // is present so a single library changing speed does not shift the global baseline.
+    lambdas.push(match (base_prior, has_empty_sample) {
+        (Some(_), true) => IMPORT_PRIOR_RIDGE,
+        (Some(_), false) => BASE_PRIOR_RIDGE_NO_EMPTY,
+        (None, _) => BASE_NEW_RIDGE,
+    });
+    w.push(base_prior.unwrap_or(0.0));
+
+    let mut residuals: Vec<f64> = rows
+        .iter()
+        .map(|(indices, y)| y - indices.iter().map(|&idx| w[idx]).sum::<f64>())
+        .collect();
+
+    for _ in 0..IMPORT_FIT_MAX_ITERS {
+        let mut max_delta = 0.0_f64;
+        for var_idx in 0..num_vars {
+            if adj[var_idx].is_empty() {
+                continue;
+            }
+            let prior_val = priors[var_idx].unwrap_or(0.0);
+            let lam = lambdas[var_idx];
+            let mut num = lam * prior_val;
+            let mut den = lam;
+            for &row_idx in &adj[var_idx] {
+                num += residuals[row_idx] + w[var_idx];
+                den += 1.0;
+            }
+            let new_w = (num / den).clamp(0.0, MAX_STARTUP_OVERHEAD_SECS);
+            let delta = new_w - w[var_idx];
+            if delta != 0.0 {
+                w[var_idx] = new_w;
+                for &row_idx in &adj[var_idx] {
+                    residuals[row_idx] -= delta;
+                }
+                max_delta = max_delta.max(delta.abs());
+            }
+        }
+        if max_delta < IMPORT_FIT_TOL {
+            break;
+        }
+    }
+
+    for (idx, &lib) in libs.iter().enumerate() {
+        let updated = match priors[idx] {
+            Some(prev) => (1.0 - IMPORT_COST_EMA_ALPHA) * prev + IMPORT_COST_EMA_ALPHA * w[idx],
+            None => w[idx],
+        };
+        cache.insert(format!("{IMPORT_COST_PREFIX}{lib}"), updated);
+    }
+    let updated_base = match priors[base_idx] {
+        Some(prev) => (1.0 - IMPORT_COST_EMA_ALPHA) * prev + IMPORT_COST_EMA_ALPHA * w[base_idx],
+        None => w[base_idx],
+    };
+    cache.insert(BASE_COLLECTION_KEY.to_string(), updated_base);
 }
 
 fn update_overhead_metric(cache: &mut TimingCache, key: &str, observed_samples: &[f64]) {
@@ -251,37 +429,37 @@ pub fn save_cache(path: &Path, cache: &TimingCache) -> Result<(), String> {
     Ok(())
 }
 
-struct FlatJsonParser<'a> {
+pub(crate) struct FlatJsonParser<'a> {
     src: &'a str,
     pos: usize,
 }
 
 impl<'a> FlatJsonParser<'a> {
-    fn new(src: &'a str) -> Self {
+    pub(crate) fn new(src: &'a str) -> Self {
         let src = src.strip_prefix('\u{feff}').unwrap_or(src);
         Self { src, pos: 0 }
     }
 
-    fn rest(&self) -> &'a str {
+    pub(crate) fn rest(&self) -> &'a str {
         &self.src[self.pos..]
     }
 
-    fn skip_ws(&mut self) {
+    pub(crate) fn skip_ws(&mut self) {
         let trimmed = self.rest().trim_start_matches([' ', '\t', '\r', '\n']);
         self.pos = self.src.len() - trimmed.len();
     }
 
-    fn peek(&self) -> Option<u8> {
+    pub(crate) fn peek(&self) -> Option<u8> {
         self.src.as_bytes().get(self.pos).copied()
     }
 
-    fn bump_byte(&mut self) -> Option<u8> {
+    pub(crate) fn bump_byte(&mut self) -> Option<u8> {
         let b = self.peek()?;
         self.pos += 1;
         Some(b)
     }
 
-    fn parse_string(&mut self) -> Option<String> {
+    pub(crate) fn parse_string(&mut self) -> Option<String> {
         if self.bump_byte()? != b'"' {
             return None;
         }
@@ -327,7 +505,7 @@ impl<'a> FlatJsonParser<'a> {
         None
     }
 
-    fn parse_number_token(&mut self) -> &'a str {
+    pub(crate) fn parse_number_token(&mut self) -> &'a str {
         let start = self.pos;
         while let Some(b) = self.peek() {
             if matches!(b, b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n') {
@@ -336,6 +514,43 @@ impl<'a> FlatJsonParser<'a> {
             self.pos += 1;
         }
         &self.src[start..self.pos]
+    }
+
+    pub(crate) fn parse_f64_map(&mut self) -> Option<BTreeMap<String, f64>> {
+        self.skip_ws();
+        if self.bump_byte()? != b'{' {
+            return None;
+        }
+        let mut map = BTreeMap::new();
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                Some(b'}') => {
+                    self.bump_byte();
+                    return Some(map);
+                }
+                Some(b'"') => {}
+                _ => return None,
+            }
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.bump_byte()? != b':' {
+                return None;
+            }
+            self.skip_ws();
+            let val_str = self.parse_number_token();
+            if let Ok(secs) = val_str.parse::<f64>() {
+                if secs.is_finite() && secs >= 0.0 {
+                    map.insert(key, secs);
+                }
+            }
+            self.skip_ws();
+            match self.bump_byte() {
+                Some(b',') => continue,
+                Some(b'}') => return Some(map),
+                _ => return None,
+            }
+        }
     }
 }
 
@@ -855,5 +1070,55 @@ mod tests {
         update_startup_overhead(&mut cache, &[5.0]);
         assert!((cached_worker_startup(&cache).unwrap() - 0.40).abs() < 1e-6);
         assert!((cached_startup_overhead(&cache).unwrap() - 3.88).abs() < 1e-6);
+    }
+
+    #[test]
+    fn update_import_costs_should_recover_per_library_costs_and_ema_smooth() {
+        let mut cache = TimingCache::new();
+        let samples = vec![
+            CollectionSample {
+                imports: vec!["bizapp".to_string(), "pandas".to_string()],
+                secs: 1.00,
+            },
+            CollectionSample {
+                imports: Vec::new(),
+                secs: 0.04,
+            },
+            CollectionSample {
+                imports: vec!["bizapp".to_string(), "polars".to_string()],
+                secs: 1.12,
+            },
+            CollectionSample {
+                imports: vec!["bizapp".to_string(), "openpyxl".to_string()],
+                secs: 0.56,
+            },
+            CollectionSample {
+                imports: vec!["bizapp".to_string()],
+                secs: 0.08,
+            },
+        ];
+
+        update_import_costs(&mut cache, &samples);
+        let costs = cached_import_costs(&cache);
+        let base = cached_base_collection(&cache).expect("base collection secs");
+        assert!((base - 0.04).abs() < 0.02, "base={base}");
+        assert!((costs["bizapp"] - 0.04).abs() < 0.02, "costs={costs:?}");
+        assert!((costs["openpyxl"] - 0.48).abs() < 0.03, "costs={costs:?}");
+        assert!((costs["pandas"] - 0.92).abs() < 0.03, "costs={costs:?}");
+        assert!((costs["polars"] - 1.04).abs() < 0.03, "costs={costs:?}");
+
+        // Partial update only touching `polars` must preserve other cached libraries.
+        let prev_pandas = costs["pandas"];
+        let prev_polars = costs["polars"];
+        update_import_costs(
+            &mut cache,
+            &[CollectionSample {
+                imports: vec!["polars".to_string()],
+                secs: 2.04,
+            }],
+        );
+        let updated = cached_import_costs(&cache);
+        assert!((updated["pandas"] - prev_pandas).abs() < 1e-6);
+        assert!(updated["polars"] > prev_polars + 0.2);
     }
 }

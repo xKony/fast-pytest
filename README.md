@@ -1,5 +1,11 @@
 # fast-pytest
 
+[![CI](https://github.com/xKony/fast-pytest/actions/workflows/ci.yml/badge.svg)](https://github.com/xKony/fast-pytest/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/fast-pytest)](https://pypi.org/project/fast-pytest/)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/xKony/fast-pytest/badge)](https://scorecard.dev/viewer/?uri=github.com/xKony/fast-pytest)
+[![Rust deps: 0](https://img.shields.io/badge/rust%20dependencies-0-brightgreen)](Cargo.lock)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 A small, zero-dependency Rust CLI that runs `pytest` in parallel across separate worker processes.
 
 On Windows, `pytest-xdist` often feels slower than expected because it spawns N workers and has every worker collect the entire test suite, re-importing heavy dependencies N times. `fast-pytest` scans test files in Rust without starting Python, groups files by `conftest.py` and third-party imports, balances shards using cached per-file timings, and invokes plain `pytest` processes that only import what their own shard needs.
@@ -156,6 +162,17 @@ Measured on Windows (Python 3.15):
 | `fast-pytest -j 4` (cold) | 2.59s | 1.7x |
 | `fast-pytest -j 4` (warm cache) | 2.54s | 1.7x |
 | `fast-pytest --changed` (1 module edited) | 1.50s | 2.9x |
+
+## Security & Supply Chain
+
+`fast-pytest` is built for minimal supply-chain risk:
+
+- **Zero third-party Rust dependencies** (`Cargo.lock` contains only `fast-pytest`).
+- **PyPI Trusted Publishing** (OIDC, no stored API tokens) with **PEP 740 / Sigstore provenance attestations**.
+- **Release verification**: SHA-256 checksums (`SHA256SUMS.txt`) and SLSA build provenance attestations (`gh attestation verify fast-pytest-<target>.tar.gz --owner xKony`) for GitHub Release archives.
+- **Hardened CI/CD**: full commit SHA-pinned GitHub Actions, least-privilege token permissions, Dependabot, GitHub Code Scanning, and OpenSSF Scorecard.
+
+See [SECURITY.md](SECURITY.md) for supported versions, verification commands, and private vulnerability reporting.
 
 ## License
 

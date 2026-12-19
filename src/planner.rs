@@ -2,7 +2,8 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::cache::{
-    cached_startup_overhead, cached_test_durations_for_file, cached_worker_startup, TimingCache,
+    cached_base_collection, cached_import_costs, cached_startup_overhead,
+    cached_test_durations_for_file, cached_worker_startup, target_file_key, TimingCache,
 };
 use crate::discovery::TestFile;
 use crate::imports::import_idf_weight;
@@ -13,6 +14,15 @@ pub const DEFAULT_SPLIT_THRESHOLD: f64 = 1.25;
 
 /// Minimum estimated file duration (seconds) before splitting is considered worthwhile.
 const MIN_SPLIT_FILE_SECS: f64 = 0.20;
+
+/// Minimum absolute reduction in critical-path duration (seconds) required to split
+/// a slow outlier file into individual pytest node IDs.
+const MIN_SPLIT_SAVING_SECS: f64 = 0.10;
+
+/// Minimum fractional reduction (`(est - slowest_node) / est`) required to split a
+/// slow outlier file so heavily skewed files do not pay extra import overhead for
+/// negligible wall-clock gain.
+const MIN_SPLIT_SAVING_RATIO: f64 = 0.20;
 
 /// Configuration for splitting slow outlier test files into individual pytest node IDs.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -182,25 +192,33 @@ pub fn choose_worker_count_with_split(
     }
 
     let mut total_est = 0.0_f64;
-    let mut t_max = 0.0_f64;
+    let mut unsplit_t_max = 0.0_f64;
+    let file_ests: Vec<f64> = parallel_tests
+        .iter()
+        .map(|test| {
+            let est = estimate_file_duration(test, cache);
+            total_est += est;
+            unsplit_t_max = unsplit_t_max.max(est);
+            est
+        })
+        .collect();
+
+    let core_cap = available_cores.max(1);
+    let min_cutoff = split_cutoff_secs(total_est, core_cap, split_opts.threshold);
     let mut max_work_units = 0usize;
-    for test in &parallel_tests {
-        let est = estimate_file_duration(test, cache);
-        total_est += est;
-        if split_opts.enabled && est >= MIN_SPLIT_FILE_SECS {
-            if let Some(nodes) = verified_split_nodes(test, cache) {
-                let slowest_node = nodes
-                    .iter()
-                    .map(|(_, dur)| dur.max(0.01))
-                    .fold(0.0_f64, f64::max);
-                t_max = t_max.max(slowest_node);
-                max_work_units += nodes.len();
-                continue;
-            }
-        }
-        t_max = t_max.max(est);
-        max_work_units += 1;
-    }
+    let profiles: Vec<FileProfile<'_>> = parallel_tests
+        .iter()
+        .zip(file_ests)
+        .map(|(&test, est)| {
+            let split = if split_opts.enabled && est > min_cutoff {
+                verified_split_candidate(test, est, cache)
+            } else {
+                None
+            };
+            max_work_units += split.as_ref().map_or(1, |s| s.nodes.len());
+            FileProfile { est, split }
+        })
+        .collect();
 
     let (worker_startup, collection_overhead) = resolve_overhead_model(cache, is_windows);
     let contention = if is_windows {
@@ -209,33 +227,143 @@ pub fn choose_worker_count_with_split(
         UNIX_CONTENTION_FACTOR
     };
 
-    let max_workers = available_cores.max(1).min(max_work_units.max(1));
-    let mut best_p = 1usize;
-    let mut best_time = predicted_wall_time(
-        1,
-        total_est,
-        t_max,
-        worker_startup,
-        collection_overhead,
-        contention,
-    );
+    let import_costs = cached_import_costs(cache);
+    let distinct_imports: HashSet<&str> = parallel_tests
+        .iter()
+        .flat_map(|t| t.affinity_imports.iter().map(String::as_str))
+        .collect();
+    let use_import_cost_model = !distinct_imports.is_empty()
+        && distinct_imports
+            .iter()
+            .all(|imp| import_costs.contains_key(*imp));
 
-    for p in 2..=max_workers {
-        let pred = predicted_wall_time(
-            p,
-            total_est,
-            t_max,
-            worker_startup,
+    let max_workers = core_cap.min(max_work_units.max(1));
+    let mut best_p = 1usize;
+    let (mut best_time, mut best_collection_secs) = if use_import_cost_model {
+        let base_collection = cached_base_collection(cache).unwrap_or(0.0);
+        let unique_import_secs: f64 = distinct_imports
+            .iter()
+            .filter_map(|imp| import_costs.get(*imp))
+            .sum();
+        let initial_collection = unique_import_secs + base_collection;
+        let p1_time = total_est + initial_collection + worker_startup;
+        (p1_time, initial_collection)
+    } else {
+        (
+            predicted_wall_time(
+                1,
+                total_est,
+                unsplit_t_max,
+                worker_startup,
+                collection_overhead,
+                contention,
+            ),
             collection_overhead,
-            contention,
-        );
-        let gain = best_time - pred;
-        if gain >= MIN_MARGINAL_GAIN_SECS
-            && best_time > 0.0
-            && (gain / best_time) >= MIN_MARGINAL_GAIN_RATIO
-        {
-            best_p = p;
-            best_time = pred;
+        )
+    };
+
+    if use_import_cost_model {
+        let base_collection = cached_base_collection(cache).unwrap_or(0.0);
+        let unique_import_secs: f64 = distinct_imports
+            .iter()
+            .filter_map(|imp| import_costs.get(*imp))
+            .sum();
+        let spawn_base = cached_worker_startup(cache).unwrap_or(if is_windows {
+            DEFAULT_WINDOWS_STARTUP_SECS
+        } else {
+            DEFAULT_UNIX_STARTUP_SECS
+        });
+
+        for p in 2..=max_workers {
+            let cutoff = split_cutoff_secs(total_est, p, split_opts.threshold);
+            let mut units_p: Vec<WorkUnit> = Vec::with_capacity(parallel_tests.len());
+            for (&test, profile) in parallel_tests.iter().zip(&profiles) {
+                if let Some(ref split) = profile.split {
+                    if profile.est > cutoff {
+                        for &(node_id, node_secs) in &split.nodes {
+                            units_p.push(WorkUnit {
+                                target: node_id.to_string(),
+                                estimated_secs: node_secs.max(0.01),
+                                affinity_imports: test.affinity_imports.iter().cloned().collect(),
+                                conftest_dir: test.conftest_dir.clone(),
+                            });
+                        }
+                        continue;
+                    }
+                }
+                units_p.push(WorkUnit {
+                    target: test.key.clone(),
+                    estimated_secs: profile.est,
+                    affinity_imports: test.affinity_imports.iter().cloned().collect(),
+                    conftest_dir: test.conftest_dir.clone(),
+                });
+            }
+            if units_p.len() < p {
+                continue;
+            }
+            sort_work_units_lpt(&mut units_p);
+            let import_weights = compute_import_weights(&units_p);
+            let buckets_p = pack_work_units(&units_p, p, &import_weights, &import_costs);
+            let max_projected = buckets_p
+                .iter()
+                .map(Bucket::projected_secs)
+                .fold(0.0_f64, f64::max);
+            let max_import_overhead = buckets_p
+                .iter()
+                .map(|b| b.import_overhead_secs)
+                .fold(0.0_f64, f64::max);
+            let total_bucket_imports: f64 = buckets_p.iter().map(|b| b.import_overhead_secs).sum();
+            let dup_import_secs = (total_bucket_imports - unique_import_secs).max(0.0);
+            let spawn_cost = spawn_base * (1.0 + contention * (p - 1) as f64);
+            let import_contention = dup_import_secs * contention;
+            let pred = max_projected + base_collection + spawn_cost + import_contention;
+            let gain = best_time - pred;
+            if gain >= MIN_MARGINAL_GAIN_SECS
+                && best_time > 0.0
+                && (gain / best_time) >= MIN_MARGINAL_GAIN_RATIO
+            {
+                best_p = p;
+                best_time = pred;
+                best_collection_secs = max_import_overhead + base_collection + import_contention;
+            }
+        }
+    } else {
+        for p in 2..=max_workers {
+            // Apply the exact same cutoff as `build_plan_with_options` so auto-tuning never
+            // counts split units that the planner will leave unsplit at `p`.
+            let cutoff = split_cutoff_secs(total_est, p, split_opts.threshold);
+            let mut t_max_p = 0.0_f64;
+            let mut work_units_p = 0usize;
+            for profile in &profiles {
+                if let Some(ref split) = profile.split {
+                    if profile.est > cutoff {
+                        t_max_p = t_max_p.max(split.slowest_node);
+                        work_units_p += split.nodes.len();
+                        continue;
+                    }
+                }
+                t_max_p = t_max_p.max(profile.est);
+                work_units_p += 1;
+            }
+            if work_units_p < p {
+                continue;
+            }
+            let pred = predicted_wall_time(
+                p,
+                total_est,
+                t_max_p,
+                worker_startup,
+                collection_overhead,
+                contention,
+            );
+            let gain = best_time - pred;
+            if gain >= MIN_MARGINAL_GAIN_SECS
+                && best_time > 0.0
+                && (gain / best_time) >= MIN_MARGINAL_GAIN_RATIO
+            {
+                best_p = p;
+                best_time = pred;
+            }
         }
     }
 
@@ -243,8 +371,16 @@ pub fn choose_worker_count_with_split(
         jobs: best_p,
         source: JobsSource::AutoTuned,
         total_est_secs: Some(total_est),
-        startup_overhead_secs: Some(worker_startup),
-        collection_overhead_secs: Some(collection_overhead),
+        startup_overhead_secs: Some(if use_import_cost_model {
+            cached_worker_startup(cache).unwrap_or(if is_windows {
+                DEFAULT_WINDOWS_STARTUP_SECS
+            } else {
+                DEFAULT_UNIX_STARTUP_SECS
+            })
+        } else {
+            worker_startup
+        }),
+        collection_overhead_secs: Some(best_collection_secs),
         predicted_secs: Some(best_time),
     }
 }
@@ -335,7 +471,17 @@ pub struct Bucket {
     pub id: usize,
     pub files: Vec<String>,
     pub estimated_secs: f64,
+    /// Estimated cold import/collection cost (seconds) of distinct affinity libraries
+    /// loaded by this shard, when cached measurements are available.
+    pub import_overhead_secs: f64,
     pub affinity_groups: Vec<String>,
+}
+
+impl Bucket {
+    /// Total projected shard wall time excluding interpreter spawn overhead.
+    pub fn projected_secs(&self) -> f64 {
+        self.estimated_secs + self.import_overhead_secs
+    }
 }
 
 /// Complete execution plan produced by the Rust planner before spawning Python.
@@ -397,23 +543,18 @@ pub fn build_plan_with_options(
 
     let requested_workers = max_jobs.max(1);
     let total_est: f64 = parallel_tests.iter().map(|(_, est)| *est).sum();
-    let split_target_secs = (total_est / requested_workers as f64).max(0.1);
-    let split_cutoff = split_target_secs * split_opts.threshold.max(1.0);
+    let split_cutoff = split_cutoff_secs(total_est, requested_workers, split_opts.threshold);
 
     let mut work_units: Vec<WorkUnit> = Vec::with_capacity(parallel_tests.len());
     let mut split_files = 0usize;
     let mut split_test_count = 0usize;
 
     for (test, est) in parallel_tests {
-        if split_opts.enabled
-            && requested_workers > 1
-            && est >= MIN_SPLIT_FILE_SECS
-            && est > split_cutoff
-        {
-            if let Some(nodes) = verified_split_nodes(test, cache) {
+        if split_opts.enabled && requested_workers > 1 && est > split_cutoff {
+            if let Some(split) = verified_split_candidate(test, est, cache) {
                 split_files += 1;
-                split_test_count += nodes.len();
-                for (node_id, node_secs) in nodes {
+                split_test_count += split.nodes.len();
+                for (node_id, node_secs) in split.nodes {
                     work_units.push(WorkUnit {
                         target: node_id.to_string(),
                         estimated_secs: node_secs.max(0.01),
@@ -433,35 +574,91 @@ pub fn build_plan_with_options(
     }
 
     let worker_count = requested_workers.min(work_units.len());
-    let unit_total_est: f64 = work_units.iter().map(|u| u.estimated_secs).sum();
-    let target_bucket_secs = (unit_total_est / worker_count as f64).max(0.1);
-    let balance_budget = target_bucket_secs * 1.15;
+    sort_work_units_lpt(&mut work_units);
+    let import_weights = compute_import_weights(&work_units);
+    let import_costs = cached_import_costs(cache);
+    let parallel_buckets =
+        pack_work_units(&work_units, worker_count, &import_weights, &import_costs);
 
+    ExecutionPlan {
+        parallel_buckets,
+        work_units,
+        serial_files,
+        split_files,
+        split_test_count,
+    }
+}
+
+fn sort_work_units_lpt(work_units: &mut [WorkUnit]) {
     // LPT order: longest estimated duration first; on ties, place units with more imports
     // first so they seed buckets before pure-unit files.
     work_units.sort_by(|a, b| {
         b.estimated_secs
-            .partial_cmp(&a.estimated_secs)
-            .unwrap_or(Ordering::Equal)
+            .total_cmp(&a.estimated_secs)
             .then_with(|| b.affinity_imports.len().cmp(&a.affinity_imports.len()))
             .then_with(|| a.target.cmp(&b.target))
     });
+}
 
-    let mut import_doc_freq: HashMap<&str, usize> = HashMap::new();
-    for unit in &work_units {
+fn estimate_target_bucket_secs(
+    work_units: &[WorkUnit],
+    worker_count: usize,
+    import_costs: &BTreeMap<String, f64>,
+) -> f64 {
+    let test_total_est: f64 = work_units.iter().map(|u| u.estimated_secs).sum();
+    if import_costs.is_empty() {
+        return (test_total_est / worker_count as f64).max(0.1);
+    }
+
+    let mut unique_imports: HashSet<&str> = HashSet::new();
+    let mut lib_test_secs: HashMap<&str, f64> = HashMap::new();
+    for unit in work_units {
         for imp in &unit.affinity_imports {
-            *import_doc_freq.entry(imp.as_str()).or_insert(0) += 1;
+            let imp_str = imp.as_str();
+            if import_costs.contains_key(imp_str) {
+                unique_imports.insert(imp_str);
+                *lib_test_secs.entry(imp_str).or_insert(0.0) += unit.estimated_secs;
+            }
         }
     }
-    let total_units = work_units.len();
-    let import_weights: HashMap<&str, f64> = import_doc_freq
-        .into_iter()
-        .map(|(imp, df)| (imp, import_idf_weight(df, total_units)))
-        .collect();
+    let unique_import_secs: f64 = unique_imports
+        .iter()
+        .filter_map(|imp| import_costs.get(*imp))
+        .sum();
+    if unique_import_secs <= 0.0 {
+        return (test_total_est / worker_count as f64).max(0.1);
+    }
+
+    let initial_avg = ((test_total_est + unique_import_secs) / worker_count as f64).max(0.1);
+    let mut est_total_import_secs = 0.0_f64;
+    for (imp, &cost) in import_costs {
+        if cost <= 0.0 {
+            continue;
+        }
+        if let Some(&lib_secs) = lib_test_secs.get(imp.as_str()) {
+            let per_shard_cap = (initial_avg - cost).max(0.1);
+            let min_shards = (lib_secs / per_shard_cap)
+                .ceil()
+                .clamp(1.0, worker_count as f64);
+            est_total_import_secs += min_shards * cost;
+        }
+    }
+    ((test_total_est + est_total_import_secs) / worker_count as f64).max(0.1)
+}
+
+fn pack_work_units(
+    work_units: &[WorkUnit],
+    worker_count: usize,
+    import_weights: &HashMap<&str, f64>,
+    import_costs: &BTreeMap<String, f64>,
+) -> Vec<Bucket> {
+    let target_bucket_secs = estimate_target_bucket_secs(work_units, worker_count, import_costs);
+    let balance_budget = target_bucket_secs * 1.15;
 
     struct BucketState<'a> {
         files: Vec<String>,
         estimated_secs: f64,
+        import_secs: f64,
         imports: HashSet<&'a str>,
         import_counts: BTreeMap<&'a str, usize>,
         conftest_dirs: HashSet<&'a str>,
@@ -471,6 +668,7 @@ pub fn build_plan_with_options(
         .map(|_| BucketState {
             files: Vec::new(),
             estimated_secs: 0.0,
+            import_secs: 0.0,
             imports: HashSet::new(),
             import_counts: BTreeMap::new(),
             conftest_dirs: HashSet::new(),
@@ -478,31 +676,33 @@ pub fn build_plan_with_options(
         .collect();
     let mut claimed_imports: HashSet<&str> = HashSet::new();
 
-    for unit in &work_units {
+    for unit in work_units {
         let mut best_idx = 0usize;
         let mut best_score = f64::INFINITY;
         let mut best_load = f64::INFINITY;
         let mut best_len = usize::MAX;
 
         for (idx, state) in states.iter().enumerate() {
+            let current_load = state.estimated_secs + state.import_secs;
             let score = bucket_score(
-                state.estimated_secs,
+                current_load,
                 &state.imports,
                 &state.conftest_dirs,
                 &claimed_imports,
-                &import_weights,
+                import_weights,
+                import_costs,
                 unit,
                 target_bucket_secs,
                 balance_budget,
             );
             let ord = score
                 .total_cmp(&best_score)
-                .then_with(|| state.estimated_secs.total_cmp(&best_load))
+                .then_with(|| current_load.total_cmp(&best_load))
                 .then_with(|| state.files.len().cmp(&best_len));
             if ord == Ordering::Less {
                 best_idx = idx;
                 best_score = score;
-                best_load = state.estimated_secs;
+                best_load = current_load;
                 best_len = state.files.len();
             }
         }
@@ -512,7 +712,11 @@ pub fn build_plan_with_options(
         state.estimated_secs += unit.estimated_secs;
         for imp in &unit.affinity_imports {
             let imp_str = imp.as_str();
-            state.imports.insert(imp_str);
+            if state.imports.insert(imp_str) {
+                if let Some(&cost) = import_costs.get(imp_str) {
+                    state.import_secs += cost;
+                }
+            }
             claimed_imports.insert(imp_str);
             *state.import_counts.entry(imp_str).or_insert(0) += 1;
         }
@@ -521,7 +725,7 @@ pub fn build_plan_with_options(
         }
     }
 
-    let parallel_buckets: Vec<Bucket> = states
+    states
         .into_iter()
         .filter(|s| !s.files.is_empty())
         .enumerate()
@@ -529,17 +733,94 @@ pub fn build_plan_with_options(
             id,
             files: s.files,
             estimated_secs: s.estimated_secs,
+            import_overhead_secs: s.import_secs,
             affinity_groups: summarize_affinity(&s.import_counts, &s.conftest_dirs),
         })
-        .collect();
+        .collect()
+}
 
-    ExecutionPlan {
-        parallel_buckets,
-        work_units,
-        serial_files,
-        split_files,
-        split_test_count,
+struct SplitCandidate<'a> {
+    slowest_node: f64,
+    nodes: Vec<(&'a str, f64)>,
+}
+
+struct FileProfile<'a> {
+    est: f64,
+    split: Option<SplitCandidate<'a>>,
+}
+
+fn split_cutoff_secs(total_est: f64, requested_workers: usize, threshold: f64) -> f64 {
+    let split_target_secs = (total_est / requested_workers.max(1) as f64).max(0.1);
+    split_target_secs * threshold.max(1.0)
+}
+
+/// Gate splitting on estimated critical-path reduction so heavily skewed files
+/// (e.g. `[10.0s, 0.02s, 0.02s, 0.02s]`) are not split across workers for negligible gain.
+fn worth_splitting_slowest_node(est: f64, nodes: &[(&str, f64)]) -> Option<f64> {
+    let mut raw_total = 0.0_f64;
+    let mut raw_slowest = 0.0_f64;
+    let mut scheduled_slowest = 0.0_f64;
+    for &(_, dur) in nodes {
+        let d = dur.max(0.0);
+        raw_total += d;
+        raw_slowest = raw_slowest.max(d);
+        scheduled_slowest = scheduled_slowest.max(d.max(0.01));
     }
+    // Bound saving by both the file estimate and node sum so stale cache entries do not
+    // fabricate parallelizable headroom.
+    let max_saving = (est - raw_slowest)
+        .max(0.0)
+        .min((raw_total - raw_slowest).max(0.0));
+    let denom = est.max(raw_total);
+    if denom > 0.0
+        && max_saving >= MIN_SPLIT_SAVING_SECS
+        && (max_saving / denom) >= MIN_SPLIT_SAVING_RATIO
+    {
+        Some(scheduled_slowest)
+    } else {
+        None
+    }
+}
+
+fn verified_split_candidate<'a>(
+    test: &'a TestFile,
+    est: f64,
+    cache: &'a TimingCache,
+) -> Option<SplitCandidate<'a>> {
+    if est < MIN_SPLIT_FILE_SECS {
+        return None;
+    }
+    let nodes = verified_split_nodes(test, cache)?;
+    let slowest_node = worth_splitting_slowest_node(est, &nodes)?;
+    Some(SplitCandidate {
+        slowest_node,
+        nodes,
+    })
+}
+
+/// Compute per-import IDF weights across distinct source files so splitting one
+/// heavy-import file into many node IDs does not collapse that library's IDF weight.
+fn compute_import_weights<'a>(work_units: &'a [WorkUnit]) -> HashMap<&'a str, f64> {
+    let mut file_imports: HashMap<&'a str, HashSet<&'a str>> = HashMap::new();
+    for unit in work_units {
+        let seen = file_imports
+            .entry(target_file_key(&unit.target))
+            .or_default();
+        for imp in &unit.affinity_imports {
+            seen.insert(imp.as_str());
+        }
+    }
+    let total_docs = file_imports.len();
+    let mut import_doc_freq: HashMap<&'a str, usize> = HashMap::new();
+    for seen in file_imports.values() {
+        for &imp in seen {
+            *import_doc_freq.entry(imp).or_insert(0) += 1;
+        }
+    }
+    import_doc_freq
+        .into_iter()
+        .map(|(imp, df)| (imp, import_idf_weight(df, total_docs)))
+        .collect()
 }
 
 /// Return verified `(node_id, duration_secs)` pairs for `test` if it is split-safe,
@@ -581,77 +862,100 @@ fn bucket_score(
     bucket_conftests: &HashSet<&str>,
     claimed_imports: &HashSet<&str>,
     import_weights: &HashMap<&str, f64>,
+    import_costs: &BTreeMap<String, f64>,
     unit: &WorkUnit,
     target_bucket_secs: f64,
     balance_budget: f64,
 ) -> f64 {
-    // Keep empty buckets at 0.0 with no duplicate-import penalty so requested workers
-    // are always seeded before any bucket is packed past its fair share.
-    if current_load <= 0.0 {
-        return 0.0;
-    }
-
+    let mut empty_import_secs = 0.0_f64;
+    let mut added_import_secs = 0.0_f64;
     let mut overlap = 0.0_f64;
     let mut total_weight = 0.0_f64;
-    let mut new_claimed_weight = 0.0_f64;
+    let mut new_claimed_unknown_weight = 0.0_f64;
     if !unit.affinity_imports.is_empty() {
         let mut shared_weight = 0.0_f64;
         for imp in &unit.affinity_imports {
             let imp_str = imp.as_str();
-            let weight = import_weights.get(imp_str).copied().unwrap_or(0.0);
-            if weight <= 0.0 {
-                continue;
+            let known_cost = import_costs.get(imp_str).copied();
+            if let Some(cost) = known_cost {
+                empty_import_secs += cost;
             }
-            total_weight += weight;
+            let weight = import_weights.get(imp_str).copied().unwrap_or(0.0);
+            if weight > 0.0 {
+                total_weight += weight;
+            }
             if bucket_imports.contains(imp_str) {
-                shared_weight += weight;
-            } else if claimed_imports.contains(imp_str) {
-                new_claimed_weight += weight;
+                if weight > 0.0 {
+                    shared_weight += weight;
+                }
+            } else if let Some(cost) = known_cost {
+                added_import_secs += cost;
+            } else if weight > 0.0 && claimed_imports.contains(imp_str) {
+                new_claimed_unknown_weight += weight;
             }
         }
         if total_weight > 0.0 {
             overlap += shared_weight / total_weight;
         }
     }
+
+    // Score an empty bucket at its cold import cost (0.0 when no import costs are cached)
+    // so warm buckets can absorb matching imports within fair share without forcing extra
+    // processes to pay duplicate cold imports.
+    if current_load <= 0.0 {
+        return empty_import_secs;
+    }
+
     if !unit.conftest_dir.is_empty() && bucket_conftests.contains(unit.conftest_dir.as_str()) {
         overlap += 0.25;
     }
 
-    let projected_load = current_load + unit.estimated_secs;
+    let projected_load = current_load + unit.estimated_secs + added_import_secs;
     let within_fair_share = projected_load <= target_bucket_secs + 1e-9;
 
     let credit = if overlap > 0.0 {
-        let weight = if within_fair_share {
-            let headroom =
-                ((target_bucket_secs - current_load) / target_bucket_secs).clamp(0.0, 1.0);
-            target_bucket_secs
-                * (FAIR_SHARE_BASE_CREDIT + (1.0 - FAIR_SHARE_BASE_CREDIT) * headroom)
-        } else if projected_load <= balance_budget {
-            let span = (balance_budget - target_bucket_secs).max(1e-6);
-            let headroom = ((balance_budget - projected_load) / span).clamp(0.0, 1.0);
-            target_bucket_secs * OVER_TARGET_CREDIT_WEIGHT * headroom
+        if within_fair_share && empty_import_secs > 0.0 && added_import_secs < empty_import_secs {
+            // Ensure a warm bucket with real saved import cost and headroom beats an empty
+            // bucket (which scores `empty_import_secs`) while keeping lighter warm buckets preferred.
+            overlap * target_bucket_secs
         } else {
-            target_bucket_secs * OVER_BUDGET_CREDIT_WEIGHT
-        };
-        let raw_credit = overlap * weight;
-        if within_fair_share {
-            raw_credit
-        } else {
-            // Once over fair share, never beat an empty bucket's 0.0 score.
-            raw_credit.min(current_load)
+            let weight = if within_fair_share {
+                let headroom =
+                    ((target_bucket_secs - current_load) / target_bucket_secs).clamp(0.0, 1.0);
+                target_bucket_secs
+                    * (FAIR_SHARE_BASE_CREDIT + (1.0 - FAIR_SHARE_BASE_CREDIT) * headroom)
+            } else if projected_load <= balance_budget {
+                let span = (balance_budget - target_bucket_secs).max(1e-6);
+                let headroom = ((balance_budget - projected_load) / span).clamp(0.0, 1.0);
+                target_bucket_secs * OVER_TARGET_CREDIT_WEIGHT * headroom
+            } else {
+                target_bucket_secs * OVER_BUDGET_CREDIT_WEIGHT
+            };
+            let raw_credit = overlap * weight;
+            if within_fair_share {
+                raw_credit
+            } else {
+                // Once over fair share, never beat an empty bucket's cold score.
+                let cap = if empty_import_secs > 0.0 {
+                    (current_load + added_import_secs - empty_import_secs - 1e-6).max(0.0)
+                } else {
+                    current_load
+                };
+                raw_credit.min(cap)
+            }
         }
     } else {
         0.0
     };
 
-    let duplicate_import_penalty = if new_claimed_weight > 0.0 && total_weight > 0.0 {
-        let ratio = new_claimed_weight / total_weight;
+    let duplicate_import_penalty = if new_claimed_unknown_weight > 0.0 && total_weight > 0.0 {
+        let ratio = new_claimed_unknown_weight / total_weight;
         ratio * target_bucket_secs * DUPLICATE_IMPORT_PENALTY_WEIGHT
     } else {
         0.0
     };
 
-    current_load - credit + duplicate_import_penalty
+    current_load + added_import_secs - credit + duplicate_import_penalty
 }
 
 fn summarize_affinity(
@@ -1131,12 +1435,14 @@ mod tests {
             conftest_dir: String::new(),
         };
 
+        let empty_costs = BTreeMap::new();
         let score_b0 = bucket_score(
             2.0,
             &b0_imports,
             &empty_conftests,
             &claimed,
             &import_weights,
+            &empty_costs,
             &polars_unit,
             4.0,
             4.6,
@@ -1147,6 +1453,7 @@ mod tests {
             &empty_conftests,
             &claimed,
             &import_weights,
+            &empty_costs,
             &polars_unit,
             4.0,
             4.6,
@@ -1157,6 +1464,7 @@ mod tests {
             &empty_conftests,
             &HashSet::new(),
             &import_weights,
+            &empty_costs,
             &polars_unit,
             4.0,
             4.6,
@@ -1166,6 +1474,25 @@ mod tests {
         assert!(score_b0 > score_no_penalty);
         // Ubiquitous bizapp carries weight 0.0, so b0 gets no overlap credit at all.
         assert!((score_no_penalty - 2.0).abs() < 1e-9);
+
+        // When measured import cost is known for `polars`, add it directly instead of
+        // layering the flat IDF duplicate penalty on top.
+        let known_costs = BTreeMap::from([("polars".to_string(), 1.04)]);
+        let score_known = bucket_score(
+            2.0,
+            &b0_imports,
+            &empty_conftests,
+            &claimed,
+            &import_weights,
+            &known_costs,
+            &polars_unit,
+            4.0,
+            4.6,
+        );
+        assert!(
+            (score_known - 3.04).abs() < 1e-9,
+            "expected 2.0 + 1.04 = 3.04, got {score_known}"
+        );
     }
 
     #[test]
@@ -1364,6 +1691,253 @@ mod tests {
         assert!(
             (overhead_delta - 0.525).abs() < 1e-6,
             "expected overhead delta 0.525s, got {overhead_delta}"
+        );
+    }
+
+    #[test]
+    fn compute_import_weights_should_count_distinct_files_not_split_nodes() {
+        let mut units = Vec::new();
+        for i in 0..50 {
+            units.push(WorkUnit {
+                target: format!("tests/test_pandas_big.py::test_{i:02}"),
+                estimated_secs: 0.2,
+                affinity_imports: vec!["pandas".to_string()],
+                conftest_dir: String::new(),
+            });
+        }
+        units.push(WorkUnit {
+            target: "tests/test_pandas_small.py".to_string(),
+            estimated_secs: 0.5,
+            affinity_imports: vec!["pandas".to_string()],
+            conftest_dir: String::new(),
+        });
+        for i in 0..3 {
+            units.push(WorkUnit {
+                target: format!("tests/test_helper_{i}.py"),
+                estimated_secs: 0.5,
+                affinity_imports: vec!["helper".to_string()],
+                conftest_dir: String::new(),
+            });
+        }
+        for i in 0..16 {
+            units.push(WorkUnit {
+                target: format!("tests/test_unit_{i}.py"),
+                estimated_secs: 0.1,
+                affinity_imports: Vec::new(),
+                conftest_dir: String::new(),
+            });
+        }
+
+        // 21 distinct files: pandas appears in 2, helper appears in 3.
+        let weights = compute_import_weights(&units);
+        let pandas_w = weights["pandas"];
+        let helper_w = weights["helper"];
+        assert!((pandas_w - import_idf_weight(2, 21)).abs() < 1e-9);
+        assert!(
+            pandas_w > helper_w,
+            "expected pandas weight ({pandas_w}) > helper weight ({helper_w})"
+        );
+    }
+
+    #[test]
+    fn choose_worker_count_should_align_split_cutoff_with_build_plan() {
+        // 4 split-safe files of 2.0s each (8.0s total): at p = 5, cutoff = (8/5) * 1.25 = 2.0,
+        // so strict `est > cutoff` splits 0 files and only 4 buckets can be populated.
+        let tests: Vec<TestFile> = (0..4)
+            .map(|i| {
+                make_splittable_test(
+                    &format!("tests/test_f{i}.py"),
+                    &[],
+                    &["test_1", "test_2", "test_3", "test_4"],
+                    true,
+                )
+            })
+            .collect();
+        let mut cache = TimingCache::new();
+        for i in 0..4 {
+            let key = format!("tests/test_f{i}.py");
+            cache.insert(key.clone(), 2.0);
+            for n in 1..=4 {
+                cache.insert(format!("{key}::test_{n}"), 0.5);
+            }
+        }
+        let opts = SplitOptions {
+            enabled: true,
+            threshold: DEFAULT_SPLIT_THRESHOLD,
+        };
+
+        for is_windows in [false, true] {
+            let sel_5 = choose_worker_count_with_split(&tests, &cache, None, 5, is_windows, opts);
+            assert_eq!(sel_5.jobs, 4, "is_windows={is_windows}: {sel_5:?}");
+            let plan_5 = build_plan_with_options(&tests, &cache, sel_5.jobs, opts);
+            assert_eq!(plan_5.split_files, 0);
+            assert_eq!(plan_5.parallel_buckets.len(), sel_5.jobs);
+
+            let sel_8 = choose_worker_count_with_split(&tests, &cache, None, 8, is_windows, opts);
+            let expected_8 = if is_windows { 6 } else { 8 };
+            assert_eq!(sel_8.jobs, expected_8, "is_windows={is_windows}: {sel_8:?}");
+            let plan_8 = build_plan_with_options(&tests, &cache, sel_8.jobs, opts);
+            assert_eq!(plan_8.split_files, 4);
+            assert_eq!(plan_8.parallel_buckets.len(), sel_8.jobs);
+        }
+    }
+
+    #[test]
+    fn build_plan_should_not_split_heavily_skewed_outlier_file() {
+        let tests = vec![
+            make_splittable_test(
+                "tests/test_skewed.py",
+                &["pandas"],
+                &["test_big", "test_tiny_1", "test_tiny_2", "test_tiny_3"],
+                true,
+            ),
+            make_splittable_test("tests/test_fast.py", &[], &["test_a", "test_b"], true),
+        ];
+        let mut cache = TimingCache::new();
+        cache.insert("tests/test_skewed.py".to_string(), 10.06);
+        cache.insert("tests/test_skewed.py::test_big".to_string(), 10.0);
+        cache.insert("tests/test_skewed.py::test_tiny_1".to_string(), 0.02);
+        cache.insert("tests/test_skewed.py::test_tiny_2".to_string(), 0.02);
+        cache.insert("tests/test_skewed.py::test_tiny_3".to_string(), 0.02);
+        cache.insert("tests/test_fast.py".to_string(), 0.10);
+        cache.insert("tests/test_fast.py::test_a".to_string(), 0.05);
+        cache.insert("tests/test_fast.py::test_b".to_string(), 0.05);
+
+        let plan = build_plan(&tests, &cache, 4);
+        assert_eq!(plan.split_files, 0);
+        assert!(plan
+            .work_units
+            .iter()
+            .any(|u| u.target == "tests/test_skewed.py"));
+
+        // Auto-tuning should likewise treat the skewed file as unsplit (max 2 work units).
+        let sel = choose_worker_count(&tests, &cache, None, 8, false);
+        assert_eq!(sel.jobs, 1);
+
+        // Saving below MIN_SPLIT_SAVING_RATIO (1.0 / 11.0 < 0.20) stays unsplit.
+        let moderate = vec![make_splittable_test(
+            "tests/test_moderate.py",
+            &[],
+            &["test_big", "test_b", "test_c"],
+            true,
+        )];
+        let mut moderate_cache = TimingCache::new();
+        moderate_cache.insert("tests/test_moderate.py".to_string(), 11.0);
+        moderate_cache.insert("tests/test_moderate.py::test_big".to_string(), 10.0);
+        moderate_cache.insert("tests/test_moderate.py::test_b".to_string(), 0.5);
+        moderate_cache.insert("tests/test_moderate.py::test_c".to_string(), 0.5);
+        assert_eq!(build_plan(&moderate, &moderate_cache, 2).split_files, 0);
+
+        // Stale higher file estimate (10.0s) over tiny sibling nodes (0.04s) stays unsplit.
+        let mut stale_cache = TimingCache::new();
+        stale_cache.insert("tests/test_moderate.py".to_string(), 10.0);
+        stale_cache.insert("tests/test_moderate.py::test_big".to_string(), 8.0);
+        stale_cache.insert("tests/test_moderate.py::test_b".to_string(), 0.02);
+        stale_cache.insert("tests/test_moderate.py::test_c".to_string(), 0.02);
+        assert_eq!(build_plan(&moderate, &stale_cache, 2).split_files, 0);
+    }
+
+    #[test]
+    fn worth_splitting_slowest_node_should_allow_balanced_outlier_and_reject_tiny_savings() {
+        let balanced = [
+            ("tests/a.py::t1", 0.20),
+            ("tests/a.py::t2", 0.20),
+            ("tests/a.py::t3", 0.20),
+        ];
+        assert_eq!(worth_splitting_slowest_node(0.60, &balanced), Some(0.20));
+
+        // Absolute saving 0.05s < MIN_SPLIT_SAVING_SECS (0.10s) even though ratio is 0.25.
+        let small_abs = [("tests/b.py::t1", 0.15), ("tests/b.py::t2", 0.05)];
+        assert_eq!(worth_splitting_slowest_node(0.20, &small_abs), None);
+    }
+
+    #[test]
+    fn build_plan_should_isolate_heavy_imports_when_import_costs_are_cached() {
+        let mut tests = Vec::new();
+        let mut cache = TimingCache::new();
+        for i in 0..16 {
+            let key = format!("tests/pandas/test_p_{i:02}.py");
+            tests.push(make_test(&key, &["bizapp", "pandas"], "tests", false));
+            cache.insert(key, 1.0);
+        }
+        for i in 0..18 {
+            let key = format!("tests/polars/test_l_{i:02}.py");
+            tests.push(make_test(&key, &["bizapp", "polars"], "tests", false));
+            cache.insert(key, 0.31);
+        }
+        for i in 0..12 {
+            let key = format!("tests/ref/test_r_{i:02}.py");
+            tests.push(make_test(&key, &["bizapp", "openpyxl"], "tests", false));
+            cache.insert(key, 0.14);
+        }
+        for i in 0..24 {
+            let key = format!("tests/unit/test_u_{i:02}.py");
+            tests.push(make_test(&key, &["bizapp"], "tests", false));
+            cache.insert(key, 0.015);
+        }
+        cache.insert(format!("{}bizapp", crate::cache::IMPORT_COST_PREFIX), 0.01);
+        cache.insert(format!("{}pandas", crate::cache::IMPORT_COST_PREFIX), 0.92);
+        cache.insert(format!("{}polars", crate::cache::IMPORT_COST_PREFIX), 1.04);
+        cache.insert(
+            format!("{}openpyxl", crate::cache::IMPORT_COST_PREFIX),
+            0.50,
+        );
+
+        let plan = build_plan(&tests, &cache, 4);
+        assert_eq!(plan.parallel_buckets.len(), 4);
+
+        // `polars` fits on a single shard; it should not spill into a `pandas` shard.
+        let polars_buckets = plan
+            .parallel_buckets
+            .iter()
+            .filter(|b| b.files.iter().any(|f| f.contains("/polars/")))
+            .count();
+        assert_eq!(
+            polars_buckets, 1,
+            "expected all polars tests in 1 shard: {:?}",
+            plan.parallel_buckets
+        );
+        for b in &plan.parallel_buckets {
+            let has_pandas = b.files.iter().any(|f| f.contains("/pandas/"));
+            let has_polars = b.files.iter().any(|f| f.contains("/polars/"));
+            assert!(
+                !(has_pandas && has_polars),
+                "pandas and polars should not mix when import costs are known: {b:?}"
+            );
+            assert!(b.import_overhead_secs > 0.0);
+        }
+    }
+
+    #[test]
+    fn choose_worker_count_should_account_for_duplicated_import_costs() {
+        let mut tests = Vec::new();
+        let mut cache = TimingCache::new();
+        for i in 0..16 {
+            let key = format!("tests/pandas/test_p_{i:02}.py");
+            tests.push(make_test(&key, &["pandas"], "", false));
+            cache.insert(key, 1.0);
+        }
+        for i in 0..18 {
+            let key = format!("tests/polars/test_l_{i:02}.py");
+            tests.push(make_test(&key, &["polars"], "", false));
+            cache.insert(key, 0.31);
+        }
+        cache.insert(crate::cache::WORKER_STARTUP_KEY.to_string(), 0.47);
+        cache.insert(crate::cache::BASE_COLLECTION_KEY.to_string(), 0.04);
+        cache.insert(format!("{}pandas", crate::cache::IMPORT_COST_PREFIX), 0.92);
+        cache.insert(format!("{}polars", crate::cache::IMPORT_COST_PREFIX), 1.04);
+
+        let sel_with_costs = choose_worker_count(&tests, &cache, None, 16, true);
+        let mut legacy_cache = cache.clone();
+        legacy_cache.retain(|k, _| !k.starts_with(crate::cache::IMPORT_COST_PREFIX));
+        legacy_cache.insert(crate::cache::STARTUP_OVERHEAD_KEY.to_string(), 1.64);
+        let sel_legacy = choose_worker_count(&tests, &legacy_cache, None, 16, true);
+
+        assert!(
+            sel_with_costs.jobs < sel_legacy.jobs,
+            "import-cost-aware tuning ({}) should select fewer workers than legacy constant-overhead model ({})",
+            sel_with_costs.jobs,
+            sel_legacy.jobs
         );
     }
 }
