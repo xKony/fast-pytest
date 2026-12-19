@@ -3,7 +3,7 @@
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -152,10 +152,245 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 /// Captured exit status, stdout bytes, and stderr bytes from a child process.
 pub type ChildOutput = (ExitStatus, Vec<u8>, Vec<u8>);
 
-/// Terminate and reap a child process, ignoring errors if it has already exited.
-pub fn kill_and_wait(child: &mut Child) {
-    let _ = child.kill();
-    let _ = child.wait();
+/// Child process wrapped with an OS process-tree guard so cancelling or aborting
+/// terminates spawned grandchildren (e.g. HTTP servers, browsers, worker pools).
+pub struct ManagedChild {
+    child: Child,
+    tree: process_tree::Guard,
+    reaped: bool,
+}
+
+impl ManagedChild {
+    /// Spawn `cmd` inside its own process group (Unix) or Job Object (Windows).
+    pub fn spawn(cmd: &mut Command, label: &str, program: &Path) -> Result<Self, String> {
+        process_tree::prepare_command(cmd);
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to spawn `{}` for {label}: {e}", program.display()))?;
+        let tree = process_tree::Guard::attach(&child);
+        Ok(Self {
+            child,
+            tree,
+            reaped: false,
+        })
+    }
+
+    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    pub fn take_stderr(&mut self) -> Option<ChildStderr> {
+        self.child.stderr.take()
+    }
+
+    pub fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        let res = self.child.try_wait();
+        if matches!(res, Ok(Some(_))) {
+            self.reaped = true;
+        }
+        res
+    }
+
+    pub fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        let res = self.child.wait();
+        if res.is_ok() {
+            self.reaped = true;
+        }
+        res
+    }
+
+    /// Terminate the child and any surviving descendants, then reap the direct child.
+    pub fn kill_and_wait(&mut self) {
+        if self.reaped {
+            return;
+        }
+        if !self.tree.terminate(&self.child) {
+            let _ = self.child.kill();
+        }
+        let _ = self.child.wait();
+        self.reaped = true;
+    }
+}
+
+#[cfg(windows)]
+mod process_tree {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use std::ptr;
+
+    type Handle = *mut c_void;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    extern "system" {
+        fn CreateJobObjectW(security_attributes: *mut c_void, name: *const u16) -> Handle;
+        fn SetInformationJobObject(
+            job: Handle,
+            info_class: i32,
+            info: *const c_void,
+            info_len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+        fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+
+    pub fn prepare_command(_cmd: &mut std::process::Command) {}
+
+    pub struct Guard {
+        job: Option<Handle>,
+    }
+
+    impl Guard {
+        pub fn attach(child: &Child) -> Self {
+            unsafe {
+                let job = CreateJobObjectW(ptr::null_mut(), ptr::null());
+                if job.is_null() {
+                    return Self { job: None };
+                }
+
+                let mut info = JobObjectExtendedLimitInformation::default();
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let configured = SetInformationJobObject(
+                    job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    ptr::from_ref(&info).cast::<c_void>(),
+                    size_of::<JobObjectExtendedLimitInformation>() as u32,
+                );
+                if configured == 0 {
+                    CloseHandle(job);
+                    return Self { job: None };
+                }
+
+                let assigned = AssignProcessToJobObject(job, child.as_raw_handle().cast());
+                if assigned == 0 {
+                    CloseHandle(job);
+                    return Self { job: None };
+                }
+
+                Self { job: Some(job) }
+            }
+        }
+
+        pub fn terminate(&mut self, _child: &Child) -> bool {
+            let Some(job) = self.job.take() else {
+                return false;
+            };
+            unsafe {
+                let ok = TerminateJobObject(job, 1) != 0;
+                CloseHandle(job);
+                ok
+            }
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(job) = self.job.take() {
+                unsafe {
+                    CloseHandle(job);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+mod process_tree {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command};
+
+    const SIGKILL: i32 = 9;
+
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    pub fn prepare_command(cmd: &mut Command) {
+        // Put the child in its own process group (pgid == child pid) so kill(-pgid)
+        // terminates spawned descendants without affecting fast-pytest itself.
+        cmd.process_group(0);
+    }
+
+    pub struct Guard;
+
+    impl Guard {
+        pub const fn attach(_child: &Child) -> Self {
+            Self
+        }
+
+        pub fn terminate(&mut self, child: &Child) -> bool {
+            let Ok(pid) = i32::try_from(child.id()) else {
+                return false;
+            };
+            if pid <= 0 {
+                return false;
+            }
+            unsafe { kill(-pid, SIGKILL) == 0 }
+        }
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+mod process_tree {
+    use std::process::{Child, Command};
+
+    pub fn prepare_command(_cmd: &mut Command) {}
+
+    pub struct Guard;
+
+    impl Guard {
+        pub const fn attach(_child: &Child) -> Self {
+            Self
+        }
+
+        pub fn terminate(&mut self, _child: &Child) -> bool {
+            false
+        }
+    }
 }
 
 /// Append a captured output chunk to `dest`, inserting a newline separator when needed.
@@ -195,12 +430,10 @@ pub fn run_child_cancellable(
     abort: &AtomicBool,
 ) -> Result<Option<ChildOutput>, String> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to spawn `{}` for {label}: {e}", program.display()))?;
+    let mut child = ManagedChild::spawn(cmd, label, program)?;
 
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
+    let mut stdout_pipe = child.take_stdout();
+    let mut stderr_pipe = child.take_stderr();
 
     // Use detached reader threads rather than `thread::scope` so cancellation returns
     // immediately even if a grandchild process inherited stdout/stderr pipe handles.
@@ -222,11 +455,11 @@ pub fn run_child_cancellable(
     let mut poll_interval = INITIAL_WAIT_POLL;
     let status = loop {
         if cancel.load(Ordering::SeqCst) {
-            kill_and_wait(&mut child);
+            child.kill_and_wait();
             return Err("interrupted by signal".to_string());
         }
         if abort.load(Ordering::SeqCst) {
-            kill_and_wait(&mut child);
+            child.kill_and_wait();
             return Ok(None);
         }
         match child.try_wait() {
@@ -236,7 +469,7 @@ pub fn run_child_cancellable(
                 poll_interval = next_wait_poll(poll_interval);
             }
             Err(e) => {
-                kill_and_wait(&mut child);
+                child.kill_and_wait();
                 return Err(format!("failed waiting on {label}: {e}"));
             }
         }
@@ -250,6 +483,7 @@ pub fn run_child_cancellable(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn temp_dir_create_should_produce_unique_directories_and_clean_up() {
@@ -328,5 +562,140 @@ mod tests {
             .expect("child should not abort");
         assert!(result.0.success());
         assert_eq!(String::from_utf8_lossy(&result.1).trim(), "ok");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_child_cancellable_should_terminate_grandchild_in_job_object_on_abort() {
+        let dir = TempDir::create().expect("create temp dir");
+        let pid_file = dir.path().join("grandchild.pid");
+        let script = format!(
+            "$p = Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 30' -NoNewWindow -PassThru; Set-Content -Path '{}' -Value $p.Id; Start-Sleep -Seconds 30",
+            pid_file.display().to_string().replace('\'', "''")
+        );
+
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-Command", &script]);
+        let cancel = AtomicBool::new(false);
+        let abort = Arc::new(AtomicBool::new(false));
+        let abort_trigger = Arc::clone(&abort);
+
+        let pid_wait = pid_file.clone();
+        let watcher = thread::spawn(move || {
+            for _ in 0..200 {
+                if let Ok(content) = fs::read_to_string(&pid_wait) {
+                    if content.trim().parse::<u32>().is_ok() {
+                        abort_trigger.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            abort_trigger.store(true, Ordering::SeqCst);
+        });
+
+        let result = run_child_cancellable(
+            &mut cmd,
+            "tree-test",
+            Path::new("powershell.exe"),
+            &cancel,
+            &abort,
+        )
+        .expect("spawn should succeed");
+        watcher.join().expect("watcher join");
+        assert!(result.is_none(), "expected abort to stop child");
+
+        let grandchild_pid: u32 = fs::read_to_string(&pid_file)
+            .expect("grandchild pid file should exist")
+            .trim()
+            .parse()
+            .expect("valid grandchild pid");
+        assert!(
+            !windows_process_is_alive(grandchild_pid),
+            "grandchild process {grandchild_pid} should be terminated with its parent"
+        );
+    }
+
+    #[cfg(windows)]
+    fn windows_process_is_alive(pid: u32) -> bool {
+        use std::ffi::c_void;
+
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const WAIT_TIMEOUT: u32 = 0x0000_0102;
+
+        extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+            fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+
+        // Give the kernel a brief moment to finish tearing down the job object processes.
+        unsafe {
+            let handle = OpenProcess(SYNCHRONIZE, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let wait_res = WaitForSingleObject(handle, 2_000);
+            CloseHandle(handle);
+            wait_res == WAIT_TIMEOUT
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_child_cancellable_should_terminate_grandchild_process_group_on_abort() {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+
+        let dir = TempDir::create().expect("create temp dir");
+        let pid_file = dir.path().join("grandchild.pid");
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "sleep 30 & echo $! > \"$1\"; wait",
+            "sh",
+            &pid_file.to_string_lossy(),
+        ]);
+        let cancel = AtomicBool::new(false);
+        let abort = Arc::new(AtomicBool::new(false));
+        let abort_trigger = Arc::clone(&abort);
+
+        let pid_wait = pid_file.clone();
+        let watcher = thread::spawn(move || {
+            for _ in 0..200 {
+                if let Ok(content) = fs::read_to_string(&pid_wait) {
+                    if content.trim().parse::<i32>().is_ok() {
+                        abort_trigger.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            abort_trigger.store(true, Ordering::SeqCst);
+        });
+
+        let result = run_child_cancellable(&mut cmd, "tree-test", Path::new("sh"), &cancel, &abort)
+            .expect("spawn should succeed");
+        watcher.join().expect("watcher join");
+        assert!(result.is_none(), "expected abort to stop child");
+
+        let grandchild_pid: i32 = fs::read_to_string(&pid_file)
+            .expect("grandchild pid file should exist")
+            .trim()
+            .parse()
+            .expect("valid grandchild pid");
+        let mut alive = true;
+        for _ in 0..80 {
+            if unsafe { kill(grandchild_pid, 0) } != 0 {
+                alive = false;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            !alive,
+            "grandchild process {grandchild_pid} should be terminated with its parent"
+        );
     }
 }

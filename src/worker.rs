@@ -3,7 +3,7 @@ use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::thread;
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::cache::{target_file_key, FlatJsonParser};
 use crate::planner::WorkUnit;
-use crate::process::{append_output, kill_and_wait};
+use crate::process::{append_output, ManagedChild};
 use crate::reports::{parse_pytest_summary_counts, TestCounts};
 use crate::runner::{has_junitxml_arg, PytestCmd, RunContext, RunOutcome, ShardResult};
 use crate::scheduler::WorkQueue;
@@ -527,22 +527,15 @@ fn run_persistent_worker(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = cmd.spawn().map_err(|e| {
-        format!(
-            "failed to spawn `{}` for {worker_label}: {e}",
-            python_cmd.program.display()
-        )
-    })?;
+    let mut child = ManagedChild::spawn(&mut cmd, &worker_label, &python_cmd.program)?;
 
     let mut stdin = child
-        .stdin
-        .take()
+        .take_stdin()
         .ok_or_else(|| format!("failed to open stdin pipe for {worker_label}"))?;
     let stdout = child
-        .stdout
-        .take()
+        .take_stdout()
         .ok_or_else(|| format!("failed to open stdout pipe for {worker_label}"))?;
-    let mut stderr = child.stderr.take();
+    let mut stderr = child.take_stderr();
 
     let (line_tx, line_rx) = mpsc::channel::<std::io::Result<String>>();
     let _stdout_reader = thread::spawn(move || {
@@ -582,7 +575,7 @@ fn run_persistent_worker(
             });
         }
         ProtocolRead::Line(other) => {
-            kill_and_wait(&mut child);
+            child.kill_and_wait();
             let err_bytes = stderr_handle.join().unwrap_or_default();
             let err_text = String::from_utf8_lossy(&err_bytes);
             return Err(format!(
@@ -623,11 +616,11 @@ fn run_persistent_worker(
 
     loop {
         if cancel.load(Ordering::SeqCst) {
-            kill_and_wait(&mut child);
+            child.kill_and_wait();
             return Err("interrupted by signal".to_string());
         }
         if abort.load(Ordering::SeqCst) {
-            kill_and_wait(&mut child);
+            child.kill_and_wait();
             aborted = true;
             break;
         }
@@ -673,7 +666,7 @@ fn run_persistent_worker(
             config.record_timings,
         );
         if let Err(e) = writeln!(stdin, "{req_line}").and_then(|()| stdin.flush()) {
-            kill_and_wait(&mut child);
+            child.kill_and_wait();
             mark_failed_batch(&mut failed_files, &batch_targets);
             let err_bytes = stderr_handle.join().unwrap_or_default();
             let err_text = String::from_utf8_lossy(&err_bytes);
@@ -709,7 +702,7 @@ fn run_persistent_worker(
         };
 
         let Some(done) = parse_done_line(&done_line) else {
-            kill_and_wait(&mut child);
+            child.kill_and_wait();
             mark_failed_batch(&mut failed_files, &batch_targets);
             return Err(format!(
                 "malformed protocol response from {worker_label}: {:?}",
@@ -825,24 +818,24 @@ fn run_persistent_worker(
 
 fn recv_protocol_line(
     rx: &mpsc::Receiver<std::io::Result<String>>,
-    child: &mut Child,
+    child: &mut ManagedChild,
     label: &str,
     cancel: &AtomicBool,
     abort: &AtomicBool,
 ) -> Result<ProtocolRead, String> {
     loop {
         if cancel.load(Ordering::SeqCst) {
-            kill_and_wait(child);
+            child.kill_and_wait();
             return Err("interrupted by signal".to_string());
         }
         if abort.load(Ordering::SeqCst) {
-            kill_and_wait(child);
+            child.kill_and_wait();
             return Ok(ProtocolRead::Aborted);
         }
         match rx.recv_timeout(Duration::from_millis(25)) {
             Ok(Ok(line)) => return Ok(ProtocolRead::Line(line)),
             Ok(Err(e)) => {
-                kill_and_wait(child);
+                child.kill_and_wait();
                 return Err(format!("I/O error reading from {label}: {e}"));
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(ProtocolRead::Eof),
