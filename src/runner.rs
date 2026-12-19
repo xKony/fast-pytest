@@ -17,13 +17,16 @@ use crate::reports::{
     TestCounts,
 };
 use crate::scheduler::SchedulerMode;
-use crate::worker::{resolve_python_worker_cmd, run_dynamic_pool, PythonWorkerCmd};
+use crate::worker::{
+    parse_timing_payload_json, record_filtered_durations, resolve_python_worker_cmd,
+    run_dynamic_pool, write_worker_script, PythonWorkerCmd,
+};
 
 /// Outcome of checking whether dynamic work-stealing can run for a plan and pytest command.
 #[derive(Debug)]
 pub enum DynamicDispatch {
-    /// Dynamic work-stealing pool will run using this resolved Python command.
-    Enabled(PythonWorkerCmd),
+    /// Dynamic work-stealing pool will run using the resolved Python command.
+    Enabled,
     /// Dynamic mode was selected, but degrades to static sharding for the given reason.
     Fallback(&'static str),
     /// Static sharding was selected directly.
@@ -56,7 +59,7 @@ pub fn resolve_dynamic_dispatch(
         return DynamicDispatch::Fallback(reason);
     }
     match resolve_python_worker_cmd(pytest_cmd) {
-        Some(python_cmd) => DynamicDispatch::Enabled(python_cmd),
+        Some(_) => DynamicDispatch::Enabled,
         None => DynamicDispatch::Fallback("non-Python pytest command"),
     }
 }
@@ -200,6 +203,12 @@ pub struct RunSummary {
     pub startup_overheads: Vec<f64>,
 }
 
+/// Resolved Python interpreter and embedded plugin script for one-shot static shards.
+pub(crate) struct StaticPlugin<'a> {
+    pub python_cmd: &'a PythonWorkerCmd,
+    pub script_path: &'a Path,
+}
+
 /// Shared execution context passed across static shards and dynamic workers.
 pub(crate) struct RunContext<'a> {
     pub config: &'a RunConfig,
@@ -207,6 +216,7 @@ pub(crate) struct RunContext<'a> {
     pub max_cmdline_len: usize,
     pub cancel: &'a AtomicBool,
     pub abort: &'a AtomicBool,
+    pub static_plugin: Option<StaticPlugin<'a>>,
 }
 
 /// Accumulates outcomes, test counts, timings, and report artifacts across all shards.
@@ -305,26 +315,44 @@ where
     let run_start = Instant::now();
     let temp_dir = TempDir::create()?;
     let fail_fast_triggered = AtomicBool::new(false);
+    let parallel_count = plan.parallel_buckets.len();
+    let total_shards = parallel_count + usize::from(!plan.serial_files.is_empty());
+    let mut acc = RunAccumulator::with_capacity(total_shards);
+
+    let python_cmd = resolve_python_worker_cmd(&config.pytest_cmd);
+    let need_script = python_cmd.is_some() && (parallel_count > 0 || !plan.serial_files.is_empty());
+    let script_path = if need_script {
+        Some(write_worker_script(temp_dir.path())?)
+    } else {
+        None
+    };
+    let static_plugin = python_cmd
+        .as_ref()
+        .zip(script_path.as_deref())
+        .map(|(cmd, path)| StaticPlugin {
+            python_cmd: cmd,
+            script_path: path,
+        });
     let ctx = RunContext {
         config,
         temp_dir: temp_dir.path(),
         max_cmdline_len,
         cancel,
         abort: &fail_fast_triggered,
+        static_plugin,
     };
 
-    let parallel_count = plan.parallel_buckets.len();
-    let total_shards = parallel_count + usize::from(!plan.serial_files.is_empty());
-    let mut acc = RunAccumulator::with_capacity(total_shards);
-
     if parallel_count > 0 {
-        if let DynamicDispatch::Enabled(python_cmd) =
-            resolve_dynamic_dispatch(config.scheduler, plan, &config.pytest_cmd)
+        let use_dynamic =
+            config.scheduler == SchedulerMode::Dynamic && dynamic_plan_fallback(plan).is_none();
+        if let (true, Some(py_cmd), Some(script)) =
+            (use_dynamic, python_cmd.as_ref(), script_path.as_deref())
         {
             let (worker_results, worker_failed) = run_dynamic_pool(
                 &plan.work_units,
                 parallel_count,
-                &python_cmd,
+                py_cmd,
+                script,
                 &ctx,
                 &mut on_shard_finish,
             )?;
@@ -514,17 +542,47 @@ fn run_shard_process(
     ctx: &RunContext<'_>,
 ) -> Result<ShardResult, String> {
     let config = ctx.config;
-    let want_junit = config.record_timings || config.junit_output.is_some();
-    let collect_junit = want_junit && !has_junitxml_arg(&config.extra_args);
-    let base_len = config.pytest_cmd.program.as_os_str().len()
-        + config
-            .pytest_cmd
-            .args
-            .iter()
-            .map(|a| a.len() + 3)
-            .sum::<usize>()
-        + config.extra_args.iter().map(|a| a.len() + 3).sum::<usize>()
-        + if collect_junit {
+    let static_plugin = ctx.static_plugin.as_ref();
+    let has_user_junit = has_junitxml_arg(&config.extra_args);
+    let inject_junit = if static_plugin.is_some() {
+        config.junit_output.is_some() && !has_user_junit
+    } else {
+        (config.record_timings || config.junit_output.is_some()) && !has_user_junit
+    };
+    let summary_base_path = ctx.temp_dir.join(format!("summary-{shard_id}.json"));
+
+    let base_len = if let Some(plugin) = static_plugin {
+        plugin.python_cmd.program.as_os_str().len()
+            + plugin
+                .python_cmd
+                .prefix_args
+                .iter()
+                .map(|a| a.len() + 3)
+                .sum::<usize>()
+            + 5 // "-u"
+            + plugin.script_path.as_os_str().len()
+            + 3
+            + 12 // "--oneshot"
+            + summary_base_path.as_os_str().len()
+            + 16 // room for "-chunk-N"
+            + if config.record_timings { 0 } else { 15 } // "--no-timings"
+            + 5 // "--"
+            + plugin
+                .python_cmd
+                .extra_pytest_args
+                .iter()
+                .map(|a| a.len() + 3)
+                .sum::<usize>()
+    } else {
+        config.pytest_cmd.program.as_os_str().len()
+            + config
+                .pytest_cmd
+                .args
+                .iter()
+                .map(|a| a.len() + 3)
+                .sum::<usize>()
+    } + config.extra_args.iter().map(|a| a.len() + 3).sum::<usize>()
+        + if inject_junit {
             junit_path.as_os_str().len() + 24
         } else {
             0
@@ -537,6 +595,7 @@ fn run_shard_process(
     let mut outcomes = Vec::with_capacity(chunks.len());
     let mut combined_stdout = String::new();
     let mut combined_stderr = String::new();
+    let mut total_counts = TestCounts::default();
     let mut file_durations = BTreeMap::new();
     let mut test_durations = BTreeMap::new();
     let mut startup_overheads = Vec::new();
@@ -562,9 +621,35 @@ fn run_shard_process(
         } else {
             junit_path.to_path_buf()
         };
+        let chunk_summary_path = static_plugin.map(|_| {
+            if multi_chunk {
+                ctx.temp_dir
+                    .join(format!("summary-{shard_id}-chunk-{chunk_idx}.json"))
+            } else {
+                summary_base_path.clone()
+            }
+        });
 
-        let mut cmd = Command::new(&config.pytest_cmd.program);
-        cmd.args(&config.pytest_cmd.args);
+        let (mut cmd, spawn_program) =
+            if let (Some(plugin), Some(ref summary_path)) = (static_plugin, &chunk_summary_path) {
+                let mut cmd = Command::new(&plugin.python_cmd.program);
+                cmd.args(&plugin.python_cmd.prefix_args);
+                cmd.arg("-u");
+                cmd.arg(plugin.script_path);
+                cmd.arg("--oneshot");
+                cmd.arg(summary_path);
+                if !config.record_timings {
+                    cmd.arg("--no-timings");
+                }
+                cmd.arg("--");
+                cmd.args(&plugin.python_cmd.extra_pytest_args);
+                (cmd, plugin.python_cmd.program.as_path())
+            } else {
+                let mut cmd = Command::new(&config.pytest_cmd.program);
+                cmd.args(&config.pytest_cmd.args);
+                (cmd, config.pytest_cmd.program.as_path())
+            };
+
         cmd.current_dir(&config.root);
         cmd.env("PYTEST_SHARD_ID", shard_id);
         cmd.env("PYTEST_SHARD_COUNT", shard_count.to_string());
@@ -578,7 +663,7 @@ fn run_shard_process(
             coverage_files.push(cov_file);
         }
 
-        if collect_junit {
+        if inject_junit {
             cmd.arg(format!("--junitxml={}", chunk_junit_path.display()));
         }
 
@@ -586,13 +671,8 @@ fn run_shard_process(
         cmd.args(chunk_files);
 
         let chunk_start = Instant::now();
-        let Some((status, stdout_bytes, stderr_bytes)) = run_child_cancellable(
-            &mut cmd,
-            &label,
-            &config.pytest_cmd.program,
-            ctx.cancel,
-            ctx.abort,
-        )?
+        let Some((status, stdout_bytes, stderr_bytes)) =
+            run_child_cancellable(&mut cmd, &label, spawn_program, ctx.cancel, ctx.abort)?
         else {
             aborted = true;
             break;
@@ -602,18 +682,58 @@ fn run_shard_process(
         let chunk_outcome = RunOutcome::from_pytest_exit(status.code().unwrap_or(1));
         outcomes.push(chunk_outcome);
 
-        append_output(
-            &mut combined_stdout,
-            &String::from_utf8_lossy(&stdout_bytes),
-        );
+        let chunk_stdout = String::from_utf8_lossy(&stdout_bytes);
+        append_output(&mut combined_stdout, &chunk_stdout);
         append_output(
             &mut combined_stderr,
             &String::from_utf8_lossy(&stderr_bytes),
         );
 
-        if collect_junit {
+        let timing_payload = chunk_summary_path.as_deref().and_then(|summary_path| {
+            let text = fs::read_to_string(summary_path).ok()?;
+            let _ = fs::remove_file(summary_path);
+            parse_timing_payload_json(&text)
+        });
+
+        let mut used_plugin_timings = false;
+        if let Some(payload) = timing_payload {
+            if let Some(counts) = payload.counts {
+                total_counts.merge(&counts);
+            } else {
+                total_counts.merge(&parse_pytest_summary_counts(&chunk_stdout));
+            }
+            used_plugin_timings = true;
+            if config.record_timings && chunk_outcome == RunOutcome::Passed {
+                let mut chunk_files_dur = BTreeMap::new();
+                let mut chunk_tests_dur = BTreeMap::new();
+                record_filtered_durations(
+                    chunk_files,
+                    payload.file_durations,
+                    payload.test_durations,
+                    &mut chunk_files_dur,
+                    &mut chunk_tests_dur,
+                );
+                if !chunk_files_dur.is_empty() {
+                    let testcase_sum: f64 = chunk_files_dur.values().sum();
+                    startup_overheads.push((chunk_elapsed - testcase_sum).max(0.0));
+                    for (k, v) in chunk_files_dur {
+                        *file_durations.entry(k).or_insert(0.0) += v;
+                    }
+                    for (k, v) in chunk_tests_dur {
+                        *test_durations.entry(k).or_insert(0.0) += v;
+                    }
+                }
+            }
+        } else {
+            total_counts.merge(&parse_pytest_summary_counts(&chunk_stdout));
+        }
+
+        if inject_junit {
             if let Ok(xml) = fs::read_to_string(&chunk_junit_path) {
-                if config.record_timings && chunk_outcome == RunOutcome::Passed {
+                if !used_plugin_timings
+                    && config.record_timings
+                    && chunk_outcome == RunOutcome::Passed
+                {
                     let parsed = parse_junit_durations(&xml, chunk_files);
                     if !parsed.file_durations.is_empty() {
                         let testcase_sum: f64 = parsed.file_durations.values().sum();
@@ -645,7 +765,6 @@ fn run_shard_process(
         test_durations.clear();
         startup_overheads.clear();
     }
-    let counts = parse_pytest_summary_counts(&combined_stdout);
 
     Ok(ShardResult {
         label,
@@ -653,7 +772,7 @@ fn run_shard_process(
         elapsed,
         stdout: combined_stdout,
         stderr: combined_stderr,
-        counts,
+        counts: total_counts,
         aborted,
         file_durations,
         test_durations,
@@ -896,6 +1015,7 @@ exit "$EXIT_CODE"
             max_cmdline_len: 1,
             cancel: &cancel,
             abort: &abort,
+            static_plugin: None,
         };
 
         // Force 1 file per chunk with a tiny command-line budget.
@@ -936,6 +1056,7 @@ exit "$EXIT_CODE"
             max_cmdline_len: MAX_CMDLINE_LEN,
             cancel: &cancel,
             abort: &abort,
+            static_plugin: None,
         };
 
         let sr = run_shard_process("shard-0".to_string(), "0", 1, &files, &junit_path, &ctx)
@@ -1444,7 +1565,7 @@ def main(args):
         let cmd = PytestCmd::new("python", vec!["-m".to_string(), "pytest".to_string()]);
         assert!(matches!(
             resolve_dynamic_dispatch(SchedulerMode::Dynamic, &plan, &cmd),
-            DynamicDispatch::Enabled(_)
+            DynamicDispatch::Enabled
         ));
     }
 
@@ -1587,5 +1708,68 @@ def main(args):
             !tmp.path().join("never_run.flag").exists(),
             "queued unit should not have been started after sibling worker error"
         );
+    }
+
+    #[test]
+    fn run_plan_static_should_use_timing_plugin_without_injecting_junitxml() {
+        let tmp = TempDir::create().expect("create test temp dir");
+        let python = find_test_python();
+        let stub_pytest = r#"class _FakeReport:
+    def __init__(self, nodeid, when, outcome, duration):
+        self.nodeid = nodeid
+        self.when = when
+        self.outcome = outcome
+        self.duration = duration
+
+
+def main(args, plugins=None):
+    assert plugins, "expected _TimingPlugin"
+    assert not any(a.startswith("--junitxml") for a in args), f"unexpected junitxml arg: {args}"
+    plugin = plugins[0]
+    plugin.pytest_configure(None)
+    plugin.pytest_sessionstart(None)
+    plugin.pytest_collection_finish(None)
+    plugin.pytest_runtest_logreport(_FakeReport("tests/test_a.py::test_one", "call", "passed", 0.25))
+    plugin.pytest_runtest_logreport(_FakeReport("tests/test_a.py::test_two", "call", "skipped", 0.05))
+    plugin.pytest_sessionfinish(None, 0)
+    # Intentionally emit no pytest summary line so counts must come from _TimingPlugin.
+    print("custom quiet output")
+    return 0
+"#;
+        fs::write(tmp.path().join("pytest.py"), stub_pytest).expect("write stub pytest.py");
+
+        let plan = ExecutionPlan {
+            parallel_buckets: vec![Bucket {
+                id: 0,
+                files: vec!["tests/test_a.py".to_string()],
+                estimated_secs: 0.3,
+                affinity_groups: vec![],
+            }],
+            work_units: vec![],
+            serial_files: vec![],
+            split_files: 0,
+            split_test_count: 0,
+        };
+        let config = RunConfig {
+            root: tmp.path().to_path_buf(),
+            pytest_cmd: PytestCmd::new(python, vec!["-m".to_string(), "pytest".to_string()]),
+            extra_args: vec![],
+            record_timings: true,
+            junit_output: None,
+            coverage: None,
+            fail_fast: false,
+            scheduler: SchedulerMode::Static,
+        };
+        let cancel = AtomicBool::new(false);
+
+        let summary = run_plan_with_options(&plan, &config, MAX_CMDLINE_LEN, &cancel, |_| {})
+            .expect("static timing plugin run");
+
+        assert_eq!(summary.outcome, RunOutcome::Passed);
+        assert_eq!(summary.counts.passed, 1);
+        assert_eq!(summary.counts.skipped, 1);
+        assert!((summary.updated_timings["tests/test_a.py"] - 0.30).abs() < 1e-6);
+        assert!((summary.updated_test_timings["tests/test_a.py::test_one"] - 0.25).abs() < 1e-6);
+        assert!(!summary.startup_overheads.is_empty());
     }
 }

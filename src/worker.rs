@@ -151,6 +151,34 @@ class _TimingPlugin:
         }
 
 
+def _invoke_pytest(pytest_mod, args, record_timings: bool, err_stream=None):
+    plugin = _TimingPlugin(record_timings=record_timings)
+    plugin_used = True
+    exit_code = 1
+    try:
+        try:
+            rc = pytest_mod.main(args, plugins=[plugin])
+        except TypeError as exc:
+            if not plugin.entered and "plugins" in str(exc):
+                plugin_used = False
+                rc = pytest_mod.main(args)
+            else:
+                raise
+        exit_code = int(rc)
+    except SystemExit as exc:
+        code = exc.code
+        exit_code = (
+            int(code)
+            if isinstance(code, int)
+            else (0 if code is None else 1)
+        )
+    except BaseException as exc:
+        target_err = err_stream if err_stream is not None else sys.stderr
+        target_err.write(f"fast-pytest worker exception: {exc!r}\n")
+        exit_code = 1
+    return exit_code, (plugin if (plugin_used and plugin.entered) else None)
+
+
 def _open_or_reset_fd(path: str, cached_path, cached_fd: int):
     if cached_fd >= 0 and cached_path == path:
         os.lseek(cached_fd, 0, os.SEEK_SET)
@@ -237,11 +265,9 @@ def _main() -> None:
                 err_path, cached_err_path, cached_err_fd
             )
 
-            plugin = _TimingPlugin(record_timings=record_timings)
-            plugin_used = True
-
             t0 = time.monotonic()
             exit_code = 1
+            active_plugin = None
             try:
                 os.dup2(cached_out_fd, 1)
                 os.dup2(cached_err_fd, 2)
@@ -249,26 +275,9 @@ def _main() -> None:
                 sys.__stdout__ = persistent_out
                 sys.stderr = persistent_err
                 sys.__stderr__ = persistent_err
-                try:
-                    try:
-                        rc = pytest.main(args, plugins=[plugin])
-                    except TypeError as exc:
-                        if not plugin.entered and "plugins" in str(exc):
-                            plugin_used = False
-                            rc = pytest.main(args)
-                        else:
-                            raise
-                    exit_code = int(rc)
-                except SystemExit as exc:
-                    code = exc.code
-                    exit_code = (
-                        int(code)
-                        if isinstance(code, int)
-                        else (0 if code is None else 1)
-                    )
-                except BaseException as exc:
-                    persistent_err.write(f"fast-pytest worker exception: {exc!r}\n")
-                    exit_code = 1
+                exit_code, active_plugin = _invoke_pytest(
+                    pytest, args, record_timings, err_stream=persistent_err
+                )
             finally:
                 for stream in (sys.stdout, sys.stderr, persistent_out, persistent_err):
                     try:
@@ -284,8 +293,8 @@ def _main() -> None:
                 _rebind_closed_log_handlers(persistent_err)
 
             elapsed = time.monotonic() - t0
-            if plugin_used and plugin.entered:
-                payload = json.dumps(plugin.to_payload(), separators=(",", ":"))
+            if active_plugin is not None:
+                payload = json.dumps(active_plugin.to_payload(), separators=(",", ":"))
                 proto_out.write(f"DONE {exit_code} {elapsed:.6f} {payload}\n")
             else:
                 proto_out.write(f"DONE {exit_code} {elapsed:.6f}\n")
@@ -297,7 +306,37 @@ def _main() -> None:
             os.close(cached_err_fd)
 
 
+def _run_oneshot(argv) -> int:
+    summary_path = argv[1]
+    idx = 2
+    record_timings = True
+    if idx < len(argv) and argv[idx] == "--no-timings":
+        record_timings = False
+        idx += 1
+    if idx < len(argv) and argv[idx] == "--":
+        idx += 1
+    args = argv[idx:]
+
+    initial_cwd = os.getcwd()
+    if initial_cwd not in sys.path:
+        sys.path.insert(0, initial_cwd)
+
+    import pytest
+
+    exit_code, active_plugin = _invoke_pytest(pytest, args, record_timings)
+    if active_plugin is not None:
+        payload = json.dumps(active_plugin.to_payload(), separators=(",", ":"))
+        try:
+            with open(summary_path, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+        except OSError as exc:
+            sys.stderr.write(f"fast-pytest: failed writing timing summary: {exc}\n")
+    return exit_code
+
+
 if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "--oneshot":
+        sys.exit(_run_oneshot(sys.argv[1:]))
     _main()
 "#;
 
@@ -418,26 +457,52 @@ pub struct WorkerRunOutcome {
     pub failed_files: HashSet<String>,
 }
 
-/// Run `work_units` across `worker_count` persistent warm Python workers pulling from a
-/// shared LPT + import-affinity work-stealing queue.
-pub(crate) fn run_dynamic_pool<F>(
-    work_units: &[WorkUnit],
-    worker_count: usize,
-    python_cmd: &PythonWorkerCmd,
-    ctx: &RunContext<'_>,
-    mut on_worker_finish: F,
-) -> Result<(Vec<ShardResult>, HashSet<String>), String>
-where
-    F: FnMut(&ShardResult),
-{
-    let script_path = ctx.temp_dir.join("fast_pytest_worker.py");
+/// Write the embedded Python worker/timing-plugin script into `temp_dir` and return its path.
+pub(crate) fn write_worker_script(temp_dir: &Path) -> Result<PathBuf, String> {
+    let script_path = temp_dir.join("fast_pytest_worker.py");
     fs::write(&script_path, WORKER_SCRIPT).map_err(|e| {
         format!(
             "failed to write persistent worker script {}: {e}",
             script_path.display()
         )
     })?;
+    Ok(script_path)
+}
 
+/// Accumulate plugin-reported file and test durations restricted to files in `targets`.
+pub(crate) fn record_filtered_durations(
+    targets: &[String],
+    raw_file_durations: BTreeMap<String, f64>,
+    raw_test_durations: BTreeMap<String, f64>,
+    file_durations: &mut BTreeMap<String, f64>,
+    test_durations: &mut BTreeMap<String, f64>,
+) {
+    let target_file_keys: HashSet<&str> = targets.iter().map(|t| target_file_key(t)).collect();
+    for (k, v) in raw_file_durations {
+        if target_file_keys.contains(k.as_str()) {
+            *file_durations.entry(k).or_insert(0.0) += v;
+        }
+    }
+    for (k, v) in raw_test_durations {
+        if target_file_keys.contains(target_file_key(&k)) {
+            *test_durations.entry(k).or_insert(0.0) += v;
+        }
+    }
+}
+
+/// Run `work_units` across `worker_count` persistent warm Python workers pulling from a
+/// shared LPT + import-affinity work-stealing queue.
+pub(crate) fn run_dynamic_pool<F>(
+    work_units: &[WorkUnit],
+    worker_count: usize,
+    python_cmd: &PythonWorkerCmd,
+    script_path: &Path,
+    ctx: &RunContext<'_>,
+    mut on_worker_finish: F,
+) -> Result<(Vec<ShardResult>, HashSet<String>), String>
+where
+    F: FnMut(&ShardResult),
+{
     let queue = Mutex::new(WorkQueue::new(work_units.to_vec(), worker_count));
     let mut results = Vec::with_capacity(worker_count);
     let mut failed_files = HashSet::new();
@@ -446,7 +511,6 @@ where
     thread::scope(|s| {
         let (tx, rx) = mpsc::channel::<Result<WorkerRunOutcome, String>>();
         let queue_ref = &queue;
-        let script_ref = script_path.as_path();
 
         for worker_id in 0..worker_count {
             let tx_clone = tx.clone();
@@ -456,7 +520,7 @@ where
                     worker_count,
                     queue_ref,
                     python_cmd,
-                    script_ref,
+                    script_path,
                     ctx,
                 );
                 let _ = tx_clone.send(res);
@@ -731,18 +795,13 @@ fn run_persistent_worker(
         if unit_outcome != RunOutcome::Passed {
             mark_failed_batch(&mut failed_files, &batch_targets);
         } else if config.record_timings {
-            let batch_file_keys: HashSet<&str> =
-                batch_targets.iter().map(|t| target_file_key(t)).collect();
-            for (k, v) in done.file_durations {
-                if batch_file_keys.contains(k.as_str()) {
-                    *file_durations.entry(k).or_insert(0.0) += v;
-                }
-            }
-            for (k, v) in done.test_durations {
-                if batch_file_keys.contains(target_file_key(&k)) {
-                    *test_durations.entry(k).or_insert(0.0) += v;
-                }
-            }
+            record_filtered_durations(
+                &batch_targets,
+                done.file_durations,
+                done.test_durations,
+                &mut file_durations,
+                &mut test_durations,
+            );
         }
 
         if let Some(unit_junit_path) = unit_junit_path {
@@ -867,6 +926,15 @@ fn format_stderr_suffix(stderr: &str) -> String {
     }
 }
 
+/// Parsed JSON summary produced by `_TimingPlugin.to_payload()`.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct TimingPayload {
+    pub collection_secs: f64,
+    pub counts: Option<TestCounts>,
+    pub file_durations: BTreeMap<String, f64>,
+    pub test_durations: BTreeMap<String, f64>,
+}
+
 /// Parsed response from a persistent worker's `DONE` protocol line.
 #[derive(Debug, Clone, PartialEq)]
 struct DonePayload {
@@ -897,66 +965,55 @@ fn parse_done_line(line: &str) -> Option<DonePayload> {
         .filter(|v| v.is_finite() && *v >= 0.0)
         .unwrap_or(0.0);
 
-    let mut payload = DonePayload {
+    let timing = (!json_str.is_empty())
+        .then(|| parse_timing_payload_json(json_str))
+        .flatten()
+        .unwrap_or_default();
+
+    Some(DonePayload {
         exit_code,
         elapsed_secs,
-        collection_secs: 0.0,
-        counts: None,
-        file_durations: BTreeMap::new(),
-        test_durations: BTreeMap::new(),
-    };
-
-    if !json_str.is_empty() {
-        parse_done_json(json_str, &mut payload);
-    }
-
-    Some(payload)
+        collection_secs: timing.collection_secs,
+        counts: timing.counts,
+        file_durations: timing.file_durations,
+        test_durations: timing.test_durations,
+    })
 }
 
-fn parse_done_json(json: &str, out: &mut DonePayload) {
+pub(crate) fn parse_timing_payload_json(json: &str) -> Option<TimingPayload> {
     let mut parser = FlatJsonParser::new(json);
     parser.skip_ws();
-    if parser.bump_byte() != Some(b'{') {
-        return;
+    if parser.bump_byte()? != b'{' {
+        return None;
     }
 
+    let mut out = TimingPayload::default();
     loop {
         parser.skip_ws();
         match parser.peek() {
-            Some(b'}') | None => break,
+            Some(b'}') => {
+                parser.bump_byte();
+                return Some(out);
+            }
             Some(b'"') => {}
-            Some(_) => break,
+            _ => return None,
         }
-        let Some(field) = parser.parse_string() else {
-            break;
-        };
+        let field = parser.parse_string()?;
         parser.skip_ws();
-        if parser.bump_byte() != Some(b':') {
-            break;
+        if parser.bump_byte()? != b':' {
+            return None;
         }
         parser.skip_ws();
 
         match field.as_str() {
             "c" => {
-                if let Some(counts) = parse_counts_object(&mut parser) {
-                    out.counts = Some(counts);
-                } else {
-                    break;
-                }
+                out.counts = Some(parse_counts_object(&mut parser)?);
             }
             "f" => {
-                if let Some(map) = parser.parse_f64_map() {
-                    out.file_durations = map;
-                } else {
-                    break;
-                }
+                out.file_durations = parser.parse_f64_map()?;
             }
             "t" => {
-                if let Some(map) = parser.parse_f64_map() {
-                    out.test_durations = map;
-                } else {
-                    break;
-                }
+                out.test_durations = parser.parse_f64_map()?;
             }
             "collect" => {
                 if let Ok(secs) = parser.parse_number_token().parse::<f64>() {
@@ -965,14 +1022,14 @@ fn parse_done_json(json: &str, out: &mut DonePayload) {
                     }
                 }
             }
-            _ => break,
+            _ => return None,
         }
 
         parser.skip_ws();
         match parser.bump_byte() {
             Some(b',') => continue,
-            Some(b'}') | None => break,
-            Some(_) => break,
+            Some(b'}') => return Some(out),
+            _ => return None,
         }
     }
 }

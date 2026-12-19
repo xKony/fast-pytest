@@ -145,7 +145,7 @@ fn run() -> Result<ExitCode, String> {
         } else {
             let cmd = resolved_pytest_cmd.get_or_insert_with(|| detect_pytest_cmd(&opts.root));
             match resolve_dynamic_dispatch(scheduler_selection.mode, &plan, cmd) {
-                DynamicDispatch::Enabled(_) => None,
+                DynamicDispatch::Enabled => None,
                 DynamicDispatch::Fallback(reason) => Some(reason),
                 DynamicDispatch::NotRequested => None,
             }
