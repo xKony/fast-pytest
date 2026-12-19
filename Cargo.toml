@@ -1,6 +1,6 @@
 [package]
 name = "fast-pytest"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Smart parallel pytest runner with import-affinity bucketing, duration balancing, and changed-test selection"
 license = "MIT"
