@@ -229,6 +229,7 @@ impl ModulePath {
 }
 
 /// Extract top-level non-stdlib module names for import-affinity bucketing.
+#[cfg(test)]
 pub fn extract_affinity_imports(source: &str, file_key: &str) -> BTreeSet<String> {
     let targets = extract_import_targets(source, file_key);
     affinity_imports_from_targets(&targets)
@@ -259,14 +260,48 @@ pub(crate) fn import_idf_weight(doc_freq: usize, total_units: usize) -> f64 {
 
 /// Iterate over logical Python code lines with comments, string literals, and
 /// triple-quoted strings stripped, joining trailing `\` line continuations.
-pub(crate) fn for_each_logical_code_line(source: &str, mut on_line: impl FnMut(&str)) {
+///
+/// Fast-paths lines without `#`, `"`, `'`, or active triple-quoted/continuation state
+/// to avoid copying into a scratch buffer.
+#[cfg(test)]
+pub(crate) fn for_each_logical_code_line(source: &str, on_line: impl FnMut(&str)) {
+    for_each_logical_code_line_with_strings(source, on_line, |_, _| {});
+}
+
+/// Iterate over logical Python code lines while also notifying `on_string(code_before, content)`
+/// for each closed single-line string literal outside comments and triple-quoted strings.
+///
+/// `code_before` contains the stripped code preceding the string literal on the current line
+/// (or the accumulated continuation prefix when the literal opens right after a `\` break).
+pub(crate) fn for_each_logical_code_line_with_strings(
+    source: &str,
+    mut on_line: impl FnMut(&str),
+    mut on_string: impl FnMut(&str, &str),
+) {
     let mut in_triple: Option<u8> = None;
     let mut continued = String::new();
     let mut code_chunk = String::new();
 
     for raw_line in source.lines() {
-        code_chunk.clear();
         let bytes = raw_line.as_bytes();
+        if in_triple.is_none() && !bytes.iter().any(|&b| matches!(b, b'#' | b'"' | b'\'')) {
+            let trimmed_end = raw_line.trim_end_matches([' ', '\t', '\r']);
+            if let Some(without_bs) = trimmed_end.strip_suffix('\\') {
+                continued.push_str(without_bs);
+                continued.push(' ');
+                continue;
+            }
+            if !continued.is_empty() {
+                continued.push_str(raw_line);
+                on_line(&continued);
+                continued.clear();
+            } else {
+                on_line(raw_line);
+            }
+            continue;
+        }
+
+        code_chunk.clear();
         let len = bytes.len();
         let mut i = 0;
         let mut seg_start = 0;
@@ -303,18 +338,30 @@ pub(crate) fn for_each_logical_code_line(source: &str, mut on_line: impl FnMut(&
                         i += 3;
                         seg_start = len;
                     } else {
-                        // Skip single-line string literal contents.
-                        i += 1;
+                        // Skip single-line string literal contents while exposing them to `on_string`.
+                        let content_start = i + 1;
+                        let mut content_end = None;
+                        i = content_start;
                         while i < len {
                             if bytes[i] == b'\\' {
                                 i = (i + 2).min(len);
                                 continue;
                             }
                             if bytes[i] == q {
+                                content_end = Some(i);
                                 i += 1;
                                 break;
                             }
                             i += 1;
+                        }
+                        if let Some(end) = content_end {
+                            let code_before =
+                                if !continued.is_empty() && code_chunk.trim().is_empty() {
+                                    continued.as_str()
+                                } else {
+                                    code_chunk.as_str()
+                                };
+                            on_string(code_before, &raw_line[content_start..end]);
                         }
                         code_chunk.push(' ');
                         seg_start = i;
@@ -352,29 +399,34 @@ pub(crate) fn for_each_logical_code_line(source: &str, mut on_line: impl FnMut(&
     }
 }
 
-/// Extract full dotted import targets from Python source text, resolving relative imports
-/// against `importer_file_key` (e.g. `"rich/progress.py"` -> package `"rich"`).
-pub fn extract_import_targets(source: &str, importer_file_key: &str) -> BTreeSet<String> {
-    let mut targets = BTreeSet::new();
-    let module_path = ModulePath::from_file_key(importer_file_key);
-    let pkg_parts = module_path
-        .as_ref()
-        .map(ModulePath::package_parts)
-        .unwrap_or(&[]);
-    let mut active_from_base: Option<String> = None;
+/// Stateful extractor for dotted Python import targets fed one logical code line at a time.
+pub(crate) struct ImportTargetExtractor {
+    module_path: Option<ModulePath>,
+    active_from_base: Option<String>,
+    targets: BTreeSet<String>,
+}
 
-    for_each_logical_code_line(source, |raw_code| {
+impl ImportTargetExtractor {
+    pub(crate) fn new(importer_file_key: &str) -> Self {
+        Self {
+            module_path: ModulePath::from_file_key(importer_file_key),
+            active_from_base: None,
+            targets: BTreeSet::new(),
+        }
+    }
+
+    pub(crate) fn process_line(&mut self, raw_code: &str) {
         let line = raw_code.trim();
         if line.is_empty() {
             return;
         }
 
-        if let Some(base) = active_from_base.as_deref() {
+        if let Some(base) = self.active_from_base.as_deref() {
             let ended = line.contains(')');
             let chunk = line.split(')').next().unwrap_or("").trim();
-            collect_from_imported_names(base, chunk, &mut targets);
+            collect_from_imported_names(base, chunk, &mut self.targets);
             if ended {
-                active_from_base = None;
+                self.active_from_base = None;
             }
             return;
         }
@@ -383,7 +435,7 @@ pub fn extract_import_targets(source: &str, importer_file_key: &str) -> BTreeSet
             for part in rest.split(',') {
                 let token = part.split_whitespace().next().unwrap_or("");
                 if is_valid_dotted_ident(token) {
-                    targets.insert(token.to_string());
+                    self.targets.insert(token.to_string());
                 }
             }
         } else if let Some(rest) = line.strip_prefix("from ") {
@@ -392,6 +444,11 @@ pub fn extract_import_targets(source: &str, importer_file_key: &str) -> BTreeSet
             };
             let raw_mod = raw_mod.trim();
             let resolved_base = if raw_mod.starts_with('.') {
+                let pkg_parts = self
+                    .module_path
+                    .as_ref()
+                    .map(ModulePath::package_parts)
+                    .unwrap_or(&[]);
                 resolve_relative_module(pkg_parts, raw_mod)
             } else if is_valid_dotted_ident(raw_mod) {
                 Some(raw_mod.to_string())
@@ -404,24 +461,35 @@ pub fn extract_import_targets(source: &str, importer_file_key: &str) -> BTreeSet
             };
 
             if !base.is_empty() {
-                targets.insert(base.clone());
+                self.targets.insert(base.clone());
             }
 
             let names_part = raw_names.trim();
             if let Some(after_open) = names_part.strip_prefix('(') {
                 let ended = after_open.contains(')');
                 let chunk = after_open.split(')').next().unwrap_or("").trim();
-                collect_from_imported_names(&base, chunk, &mut targets);
+                collect_from_imported_names(&base, chunk, &mut self.targets);
                 if !ended {
-                    active_from_base = Some(base);
+                    self.active_from_base = Some(base);
                 }
             } else {
-                collect_from_imported_names(&base, names_part, &mut targets);
+                collect_from_imported_names(&base, names_part, &mut self.targets);
             }
         }
-    });
+    }
 
-    targets
+    pub(crate) fn finish(self) -> BTreeSet<String> {
+        self.targets
+    }
+}
+
+/// Extract full dotted import targets from Python source text, resolving relative imports
+/// against `importer_file_key` (e.g. `"rich/progress.py"` -> package `"rich"`).
+#[cfg(test)]
+pub fn extract_import_targets(source: &str, importer_file_key: &str) -> BTreeSet<String> {
+    let mut extractor = ImportTargetExtractor::new(importer_file_key);
+    for_each_logical_code_line(source, |raw_code| extractor.process_line(raw_code));
+    extractor.finish()
 }
 
 fn collect_from_imported_names(base: &str, names_chunk: &str, targets: &mut BTreeSet<String>) {
@@ -606,5 +674,35 @@ import alpha, \\
         assert!(w_ubiquitous > 0.0 && w_ubiquitous < 0.15);
         assert!(w_common > w_ubiquitous);
         assert!(w_rare > w_common);
+    }
+
+    #[test]
+    fn for_each_logical_code_line_with_strings_should_handle_fast_path_and_continuations() {
+        let src = "\
+import alpha
+x = 'hello' # comment
+y = \"\"\"
+multi
+\"\"\"
+@pytest.fixture(scope = \\
+    \"module\")
+def f(): pass
+";
+        let mut lines = Vec::new();
+        let mut strings = Vec::new();
+        for_each_logical_code_line_with_strings(
+            src,
+            |line| lines.push(line.to_string()),
+            |before, content| strings.push((before.trim().to_string(), content.to_string())),
+        );
+        assert!(lines.contains(&"import alpha".to_string()));
+        assert!(lines.contains(&"def f(): pass".to_string()));
+        assert_eq!(
+            strings,
+            vec![
+                ("x =".to_string(), "hello".to_string()),
+                ("@pytest.fixture(scope =".to_string(), "module".to_string()),
+            ]
+        );
     }
 }

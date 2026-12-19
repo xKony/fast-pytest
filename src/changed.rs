@@ -1,14 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::discovery::{
-    analyze_test_file_for_splitting, discover_test_files_with_config, find_nearest_conftest,
-    has_ancestor_in, has_conftest_split_blocking_scope, has_serial_marker, is_test_filename,
-    normalize_rel_path, read_python_source, resolve_walk_roots, walk_files, wildcard_match,
-    TestFile,
+    analyze_python_source, discover_test_files_with_config, find_nearest_conftest, has_ancestor_in,
+    is_test_filename, map_maybe_parallel, normalize_rel_path, read_python_source,
+    resolve_walk_roots, walk_files, wildcard_match, TestFile, PARALLEL_READ_THRESHOLD,
 };
-use crate::imports::{affinity_imports_from_targets, extract_import_targets, ModulePath};
+use crate::imports::{affinity_imports_from_targets, ModulePath};
 use crate::pytest_config::load_pytest_config;
 
 /// Root-level config/fixture files whose modification conservatively triggers all tests.
@@ -91,11 +91,19 @@ pub fn discover_changed_tests(
         }
     }
 
+    struct PyCandidate {
+        key: String,
+        path: PathBuf,
+        is_conftest: bool,
+        is_test_in_scope: bool,
+    }
+
     let mut interner = FileInterner::default();
     let mut target_to_importers: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut conftest_dirs: BTreeSet<String> = BTreeSet::new();
     let mut blocked_conftest_dirs: BTreeSet<String> = BTreeSet::new();
     let mut discovered_tests: BTreeMap<String, TestFile> = BTreeMap::new();
+    let mut candidates: Vec<PyCandidate> = Vec::new();
 
     let changed_data_files: Vec<ChangedDataFile> = changed_files
         .iter()
@@ -103,9 +111,13 @@ pub fn discover_changed_tests(
         .collect();
     let mut data_direct_matches: Vec<Vec<usize>> = vec![Vec::new(); changed_data_files.len()];
     let mut data_dir_matches: Vec<Vec<usize>> = vec![Vec::new(); changed_data_files.len()];
+    let has_direct_match: Vec<AtomicBool> = (0..changed_data_files.len())
+        .map(|_| AtomicBool::new(false))
+        .collect();
 
     walk_files(root, &pytest_cfg.norecursedirs, &mut |path, name| {
-        if name == "conftest.py" {
+        let is_conftest = name == "conftest.py";
+        if is_conftest {
             if let Some(dir) = path.parent() {
                 if let Ok(rel_dir) = dir.strip_prefix(root) {
                     conftest_dirs.insert(normalize_rel_path(rel_dir));
@@ -119,53 +131,86 @@ pub fn discover_changed_tests(
             return;
         };
         let key = normalize_rel_path(rel);
-        let Ok(src) = read_python_source(path) else {
-            return;
-        };
+        let is_explicit_file = explicit_file_keys.contains(&key);
+        let in_dir_scope = is_test_filename(name)
+            && (walk_all_dirs || dir_prefixes.iter().any(|p| key.starts_with(p)));
+        candidates.push(PyCandidate {
+            key,
+            path: path.to_path_buf(),
+            is_conftest,
+            is_test_in_scope: is_explicit_file || in_dir_scope,
+        });
+    })?;
 
-        if name == "conftest.py" && has_conftest_split_blocking_scope(&src) {
-            if let Some(dir) = path.parent() {
-                if let Ok(rel_dir) = dir.strip_prefix(root) {
-                    blocked_conftest_dirs.insert(normalize_rel_path(rel_dir));
-                }
+    let analyzed = map_maybe_parallel(&candidates, PARALLEL_READ_THRESHOLD, |cand| {
+        let src = read_python_source(&cand.path).ok()?;
+        let pattern_serial = cand.is_test_in_scope
+            && serial_patterns
+                .iter()
+                .any(|pat| wildcard_match(pat, &cand.key));
+        let analysis = analyze_python_source(
+            &src,
+            &cand.key,
+            cand.is_conftest,
+            cand.is_test_in_scope,
+            pattern_serial,
+        );
+
+        let mut direct_hits = Vec::new();
+        let mut dir_hits = Vec::new();
+        for (idx, data_file) in changed_data_files.iter().enumerate() {
+            if data_file.matches_direct(&src) {
+                has_direct_match[idx].store(true, Ordering::Relaxed);
+                direct_hits.push(idx);
+            } else if !has_direct_match[idx].load(Ordering::Relaxed)
+                && data_file.matches_parent_dir(&src)
+            {
+                dir_hits.push(idx);
             }
         }
 
-        let file_id = interner.intern(key.clone());
-        let import_targets = extract_import_targets(&src, &key);
-        for target in &import_targets {
-            target_to_importers
-                .entry(target.clone())
-                .or_default()
-                .push(file_id);
+        Some((cand, analysis, direct_hits, dir_hits))
+    });
+
+    for entry in analyzed.into_iter().flatten() {
+        let (cand, analysis, direct_hits, dir_hits) = entry;
+        if cand.is_conftest && analysis.blocks_conftest_split {
+            if let Some(dir) = Path::new(&cand.key).parent() {
+                blocked_conftest_dirs.insert(normalize_rel_path(dir));
+            }
         }
 
-        for (idx, data_file) in changed_data_files.iter().enumerate() {
-            if data_file.matches_direct(&src) {
-                data_direct_matches[idx].push(file_id);
-            } else if data_file.matches_parent_dir(&src) {
+        let file_id = interner.intern(cand.key.clone());
+        let affinity_imports = cand
+            .is_test_in_scope
+            .then(|| affinity_imports_from_targets(&analysis.import_targets));
+
+        for target in analysis.import_targets {
+            target_to_importers.entry(target).or_default().push(file_id);
+        }
+
+        for idx in direct_hits {
+            data_direct_matches[idx].push(file_id);
+        }
+        for idx in dir_hits {
+            if data_direct_matches[idx].is_empty() {
                 data_dir_matches[idx].push(file_id);
             }
         }
 
-        let is_explicit_file = explicit_file_keys.contains(&key);
-        let in_dir_scope = is_test_filename(name)
-            && (walk_all_dirs || dir_prefixes.iter().any(|p| key.starts_with(p)));
-        if is_explicit_file || in_dir_scope {
-            let affinity_imports = affinity_imports_from_targets(&import_targets);
-            let is_serial = has_serial_marker(&src)
-                || serial_patterns.iter().any(|pat| wildcard_match(pat, &key));
-            let (test_nodes, split_safe) = analyze_test_file_for_splitting(&src, &key, is_serial);
-            discovered_tests.entry(key.clone()).or_insert(TestFile {
-                key,
-                affinity_imports,
-                conftest_dir: String::new(),
-                is_serial,
-                test_nodes,
-                split_safe,
-            });
+        if let Some(affinity_imports) = affinity_imports {
+            discovered_tests
+                .entry(cand.key.clone())
+                .or_insert(TestFile {
+                    key: cand.key.clone(),
+                    affinity_imports,
+                    conftest_dir: String::new(),
+                    is_serial: analysis.is_serial,
+                    test_nodes: analysis.test_nodes,
+                    split_safe: analysis.split_safe,
+                });
         }
-    })?;
+    }
 
     let mut all_tests: Vec<TestFile> = discovered_tests.into_values().collect();
     for test in &mut all_tests {

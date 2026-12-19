@@ -2,8 +2,55 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use crate::imports::extract_affinity_imports;
+#[cfg(test)]
+use crate::imports::for_each_logical_code_line;
+use crate::imports::{
+    affinity_imports_from_targets, for_each_logical_code_line_with_strings, ImportTargetExtractor,
+};
 use crate::pytest_config::{load_pytest_config, PytestConfig};
+
+/// Minimum file count before spawning scoped worker threads for parallel reads and analysis.
+pub(crate) const PARALLEL_READ_THRESHOLD: usize = 16;
+
+/// Process `items` sequentially below `threshold`, or across bounded worker threads using
+/// `std::thread::scope` when the batch is large enough to amortize thread spawn overhead.
+pub(crate) fn map_maybe_parallel<'a, T, R, F>(items: &'a [T], threshold: usize, f: F) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&'a T) -> R + Sync,
+{
+    let len = items.len();
+    if len < threshold {
+        return items.iter().map(&f).collect();
+    }
+    let available = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let num_threads = available.min(8).min(len.div_ceil(8)).max(1);
+    if num_threads <= 1 {
+        return items.iter().map(&f).collect();
+    }
+    let chunk_size = len.div_ceil(num_threads);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = items
+            .chunks(chunk_size)
+            .map(|chunk| {
+                let f = &f;
+                scope.spawn(move || chunk.iter().map(f).collect::<Vec<R>>())
+            })
+            .collect();
+
+        let mut results = Vec::with_capacity(len);
+        for handle in handles {
+            match handle.join() {
+                Ok(mut chunk_results) => results.append(&mut chunk_results),
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+        results
+    })
+}
 
 /// Directories skipped during recursive file discovery.
 const IGNORED_DIRS: &[&str] = &[
@@ -211,37 +258,55 @@ pub fn discover_test_files_with_config(
         }
     }
 
+    let conftest_entries: Vec<(String, PathBuf)> = conftest_files.into_iter().collect();
+    let conftest_checks = map_maybe_parallel(
+        &conftest_entries,
+        PARALLEL_READ_THRESHOLD,
+        |(norm_dir, conftest_path)| {
+            read_python_source(conftest_path).map(|source| {
+                (
+                    norm_dir.as_str(),
+                    has_conftest_split_blocking_scope(&source),
+                )
+            })
+        },
+    );
     let mut blocked_conftest_dirs = BTreeSet::new();
-    for (norm_dir, conftest_path) in &conftest_files {
-        let source = read_python_source(conftest_path)?;
-        if has_conftest_split_blocking_scope(&source) {
-            blocked_conftest_dirs.insert(norm_dir.clone());
+    for check in conftest_checks {
+        let (norm_dir, blocks) = check?;
+        if blocks {
+            blocked_conftest_dirs.insert(norm_dir.to_string());
         }
     }
 
-    let mut results = Vec::with_capacity(discovered.len());
-    for (key, full_path) in discovered {
-        let source = read_python_source(&full_path)?;
-        let rel_path = Path::new(&key);
+    let discovered_entries: Vec<(String, PathBuf)> = discovered.into_iter().collect();
+    let file_results = map_maybe_parallel(
+        &discovered_entries,
+        PARALLEL_READ_THRESHOLD,
+        |(key, full_path)| {
+            let source = read_python_source(full_path)?;
+            let rel_path = Path::new(key);
+            let pattern_serial = serial_patterns.iter().any(|pat| wildcard_match(pat, key));
+            let analysis = analyze_python_source(&source, key, false, true, pattern_serial);
+            let affinity_imports = affinity_imports_from_targets(&analysis.import_targets);
+            let conftest_dir = find_nearest_conftest(rel_path, &conftest_dirs);
+            let split_safe =
+                analysis.split_safe && !has_ancestor_in(rel_path, &blocked_conftest_dirs);
 
-        let affinity_imports = extract_affinity_imports(&source, &key);
-        let conftest_dir = find_nearest_conftest(rel_path, &conftest_dirs);
-        let is_serial = has_serial_marker(&source)
-            || serial_patterns.iter().any(|pat| wildcard_match(pat, &key));
-        let (test_nodes, mut split_safe) =
-            analyze_test_file_for_splitting(&source, &key, is_serial);
-        if split_safe && has_ancestor_in(rel_path, &blocked_conftest_dirs) {
-            split_safe = false;
-        }
+            Ok::<TestFile, String>(TestFile {
+                key: key.clone(),
+                affinity_imports,
+                conftest_dir,
+                is_serial: analysis.is_serial,
+                test_nodes: analysis.test_nodes,
+                split_safe,
+            })
+        },
+    );
 
-        results.push(TestFile {
-            key,
-            affinity_imports,
-            conftest_dir,
-            is_serial,
-            test_nodes,
-            split_safe,
-        });
+    let mut results = Vec::with_capacity(file_results.len());
+    for res in file_results {
+        results.push(res?);
     }
 
     Ok(results)
@@ -273,67 +338,149 @@ pub(crate) fn has_ancestor_in(rel_path: &Path, dirs: &BTreeSet<String>) -> bool 
     false
 }
 
+/// Combined output from a single-pass lexical analysis of a Python source file.
+pub(crate) struct AnalyzedPythonFile {
+    pub(crate) import_targets: BTreeSet<String>,
+    pub(crate) blocks_conftest_split: bool,
+    pub(crate) is_serial: bool,
+    pub(crate) test_nodes: BTreeSet<String>,
+    pub(crate) split_safe: bool,
+}
+
+/// Analyze imports, serial marker, fixture scopes, and split-safe test nodes in a single lexer pass.
+pub(crate) fn analyze_python_source(
+    source: &str,
+    file_key: &str,
+    is_conftest: bool,
+    is_test: bool,
+    serial_pattern_matched: bool,
+) -> AnalyzedPythonFile {
+    let mut import_extractor = ImportTargetExtractor::new(file_key);
+    let check_conftest_scope = is_conftest && source.contains("scope");
+    let check_test_serial =
+        is_test && !serial_pattern_matched && source.contains("pytest.mark.serial");
+    let check_test_scope = is_test && !serial_pattern_matched && source.contains("scope");
+    let mut split_analyzer =
+        (is_test && !serial_pattern_matched).then(|| SplitAnalyzer::new(file_key));
+
+    let mut blocks_conftest_split = false;
+    let mut found_serial = serial_pattern_matched;
+    let mut found_non_function_scope = false;
+
+    for_each_logical_code_line_with_strings(
+        source,
+        |line| {
+            import_extractor.process_line(line);
+            if check_test_serial && !found_serial && line_has_serial_marker(line) {
+                found_serial = true;
+            }
+            if !found_serial {
+                if let Some(analyzer) = split_analyzer.as_mut() {
+                    analyzer.process_line(line);
+                }
+            }
+        },
+        |code_before, content| {
+            if check_conftest_scope
+                && !blocks_conftest_split
+                && is_fixture_scope_assignment(
+                    code_before,
+                    content,
+                    FixtureScopeCheck::ConftestNonSession,
+                )
+            {
+                blocks_conftest_split = true;
+            }
+            if check_test_scope
+                && !found_non_function_scope
+                && is_fixture_scope_assignment(
+                    code_before,
+                    content,
+                    FixtureScopeCheck::AnyNonFunction,
+                )
+            {
+                found_non_function_scope = true;
+            }
+        },
+    );
+
+    let (test_nodes, split_safe) = if found_serial {
+        (BTreeSet::new(), false)
+    } else if let Some(analyzer) = split_analyzer {
+        let (nodes, safe) = analyzer.finish();
+        (nodes, safe && !found_non_function_scope)
+    } else {
+        (BTreeSet::new(), false)
+    };
+
+    AnalyzedPythonFile {
+        import_targets: import_extractor.finish(),
+        blocks_conftest_split,
+        is_serial: found_serial,
+        test_nodes,
+        split_safe,
+    }
+}
+
+fn line_has_serial_marker(line: &str) -> bool {
+    const NEEDLE: &str = "pytest.mark.serial";
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let bytes = line.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = line[start..].find(NEEDLE) {
+        let idx = start + rel;
+        let before_ok = idx == 0 || !is_ident(bytes[idx - 1]);
+        let after_idx = idx + NEEDLE.len();
+        let after_ok = after_idx == bytes.len() || !is_ident(bytes[after_idx]);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
 /// Returns true if a test file opts into serial execution via `@pytest.mark.serial`
 /// or `pytestmark = pytest.mark.serial`, ignoring comments, strings, and prefix matches
 /// like `pytest.mark.serializer`.
+#[cfg(test)]
 pub fn has_serial_marker(source: &str) -> bool {
-    const NEEDLE: &str = "pytest.mark.serial";
-    if !source.contains(NEEDLE) {
+    if !source.contains("pytest.mark.serial") {
         return false;
     }
-    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let mut found = false;
-    crate::imports::for_each_logical_code_line(source, |line| {
-        if found {
-            return;
-        }
-        let bytes = line.as_bytes();
-        let mut start = 0;
-        while let Some(rel) = line[start..].find(NEEDLE) {
-            let idx = start + rel;
-            let before_ok = idx == 0 || !is_ident(bytes[idx - 1]);
-            let after_idx = idx + NEEDLE.len();
-            let after_ok = after_idx == bytes.len() || !is_ident(bytes[after_idx]);
-            if before_ok && after_ok {
-                found = true;
-                return;
-            }
-            start = idx + 1;
+    for_each_logical_code_line(source, |line| {
+        if !found && line_has_serial_marker(line) {
+            found = true;
         }
     });
     found
 }
 
-/// Statically extract base pytest node IDs from Python test source and determine whether
-/// the file is safe to split across workers.
-///
-/// A file is marked unsafe to split when:
-/// - It is already `is_serial`.
-/// - It defines module/class/session/package-scoped fixtures or module/class setup/teardown hooks.
-/// - It defines `pytest_generate_tests` or dynamic code generation (`exec`, `globals()[`, `setattr`).
-/// - A `Test*` class inherits from a custom base class (which may supply inherited test methods)
-///   or defines `__init__`.
-pub fn analyze_test_file_for_splitting(
-    source: &str,
-    file_key: &str,
-    is_serial: bool,
-) -> (BTreeSet<String>, bool) {
-    if is_serial {
-        return (BTreeSet::new(), false);
+#[derive(Debug, PartialEq, Eq)]
+enum ScopeKind {
+    TestClass(String),
+    Other,
+}
+
+struct SplitAnalyzer<'a> {
+    file_key: &'a str,
+    scope_stack: Vec<(usize, ScopeKind)>,
+    test_nodes: BTreeSet<String>,
+    split_safe: bool,
+}
+
+impl<'a> SplitAnalyzer<'a> {
+    fn new(file_key: &'a str) -> Self {
+        Self {
+            file_key,
+            scope_stack: Vec::new(),
+            test_nodes: BTreeSet::new(),
+            split_safe: true,
+        }
     }
 
-    let mut split_safe = !has_non_function_fixture_scope(source);
-    let mut test_nodes = BTreeSet::new();
-
-    #[derive(Debug, PartialEq, Eq)]
-    enum ScopeKind {
-        TestClass(String),
-        Other,
-    }
-
-    let mut scope_stack: Vec<(usize, ScopeKind)> = Vec::new();
-
-    crate::imports::for_each_logical_code_line(source, |raw_line| {
+    fn process_line(&mut self, raw_line: &str) {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
             return;
@@ -343,9 +490,9 @@ pub fn analyze_test_file_for_splitting(
         // Closing delimiters from multiline expressions should not pop enclosing scopes.
         let is_closing_delim = matches!(trimmed.as_bytes()[0], b')' | b']' | b'}');
         if !is_closing_delim {
-            while let Some(&(top_indent, _)) = scope_stack.last() {
+            while let Some(&(top_indent, _)) = self.scope_stack.last() {
                 if indent <= top_indent {
-                    scope_stack.pop();
+                    self.scope_stack.pop();
                 } else {
                     break;
                 }
@@ -353,21 +500,23 @@ pub fn analyze_test_file_for_splitting(
         }
 
         if contains_dynamic_test_hook(trimmed) {
-            split_safe = false;
+            self.split_safe = false;
         }
 
         if let Some(rest) = trimmed.strip_prefix("class ") {
             if let Some((class_name, bases)) = parse_class_header(rest) {
-                let in_other = scope_stack
+                let in_other = self
+                    .scope_stack
                     .iter()
                     .any(|(_, k)| matches!(k, ScopeKind::Other));
                 if !in_other && class_name.starts_with("Test") {
                     if has_custom_base_class(bases) {
-                        split_safe = false;
+                        self.split_safe = false;
                     }
-                    scope_stack.push((indent, ScopeKind::TestClass(class_name.to_string())));
+                    self.scope_stack
+                        .push((indent, ScopeKind::TestClass(class_name.to_string())));
                 } else {
-                    scope_stack.push((indent, ScopeKind::Other));
+                    self.scope_stack.push((indent, ScopeKind::Other));
                 }
             }
             return;
@@ -379,19 +528,21 @@ pub fn analyze_test_file_for_splitting(
         if let Some(rest) = fn_rest {
             if let Some(fn_name) = parse_python_ident(rest) {
                 if is_scoped_lifecycle_hook(fn_name) {
-                    split_safe = false;
+                    self.split_safe = false;
                 }
 
-                let in_other = scope_stack
+                let in_other = self
+                    .scope_stack
                     .iter()
                     .any(|(_, k)| matches!(k, ScopeKind::Other));
                 if !in_other {
-                    if fn_name == "__init__" && !scope_stack.is_empty() {
-                        split_safe = false;
+                    if fn_name == "__init__" && !self.scope_stack.is_empty() {
+                        self.split_safe = false;
                     } else if fn_name.starts_with("test_") {
-                        let mut node_id = String::with_capacity(file_key.len() + fn_name.len() + 8);
-                        node_id.push_str(file_key);
-                        for (_, kind) in &scope_stack {
+                        let mut node_id =
+                            String::with_capacity(self.file_key.len() + fn_name.len() + 8);
+                        node_id.push_str(self.file_key);
+                        for (_, kind) in &self.scope_stack {
                             if let ScopeKind::TestClass(cls) = kind {
                                 node_id.push_str("::");
                                 node_id.push_str(cls);
@@ -399,15 +550,61 @@ pub fn analyze_test_file_for_splitting(
                         }
                         node_id.push_str("::");
                         node_id.push_str(fn_name);
-                        test_nodes.insert(node_id);
+                        self.test_nodes.insert(node_id);
                     }
                 }
             }
-            scope_stack.push((indent, ScopeKind::Other));
+            self.scope_stack.push((indent, ScopeKind::Other));
         }
-    });
+    }
 
-    (test_nodes, split_safe)
+    fn finish(self) -> (BTreeSet<String>, bool) {
+        (self.test_nodes, self.split_safe)
+    }
+}
+
+/// Statically extract base pytest node IDs from Python test source and determine whether
+/// the file is safe to split across workers.
+///
+/// A file is marked unsafe to split when:
+/// - It is already `is_serial`.
+/// - It defines module/class/session/package-scoped fixtures or module/class setup/teardown hooks.
+/// - It defines `pytest_generate_tests` or dynamic code generation (`exec`, `globals()[`, `setattr`).
+/// - A `Test*` class inherits from a custom base class (which may supply inherited test methods)
+///   or defines `__init__`.
+#[cfg(test)]
+pub fn analyze_test_file_for_splitting(
+    source: &str,
+    file_key: &str,
+    is_serial: bool,
+) -> (BTreeSet<String>, bool) {
+    if is_serial {
+        return (BTreeSet::new(), false);
+    }
+
+    let check_scope = source.contains("scope");
+    let mut found_non_function_scope = false;
+    let mut analyzer = SplitAnalyzer::new(file_key);
+
+    for_each_logical_code_line_with_strings(
+        source,
+        |line| analyzer.process_line(line),
+        |code_before, content| {
+            if check_scope
+                && !found_non_function_scope
+                && is_fixture_scope_assignment(
+                    code_before,
+                    content,
+                    FixtureScopeCheck::AnyNonFunction,
+                )
+            {
+                found_non_function_scope = true;
+            }
+        },
+    );
+
+    let (test_nodes, split_safe) = analyzer.finish();
+    (test_nodes, split_safe && !found_non_function_scope)
 }
 
 fn leading_indent_width(line: &str) -> usize {
@@ -495,6 +692,7 @@ pub(crate) fn has_conftest_split_blocking_scope(source: &str) -> bool {
 
 /// Returns true if `source` contains a non-function fixture scope (`module`, `class`,
 /// `session`, or `package`) in code outside comments and triple-quoted docstrings.
+#[cfg(test)]
 fn has_non_function_fixture_scope(source: &str) -> bool {
     has_fixture_scope(source, FixtureScopeCheck::AnyNonFunction)
 }
@@ -504,99 +702,46 @@ fn has_fixture_scope(source: &str, check: FixtureScopeCheck) -> bool {
         return false;
     }
 
-    let mut in_triple: Option<u8> = None;
-    let is_ident_char = |c: char| c.is_alphanumeric() || c == '_';
-
-    for raw_line in source.lines() {
-        let bytes = raw_line.as_bytes();
-        let len = bytes.len();
-        let mut i = 0;
-
-        while i < len {
-            if let Some(q) = in_triple {
-                if bytes[i] == b'\\' {
-                    i = (i + 2).min(len);
-                    continue;
-                }
-                if i + 2 < len && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
-                    in_triple = None;
-                    i += 3;
-                    continue;
-                }
-                i += 1;
-                continue;
+    let mut found = false;
+    for_each_logical_code_line_with_strings(
+        source,
+        |_| {},
+        |code_before, content| {
+            if !found && is_fixture_scope_assignment(code_before, content, check) {
+                found = true;
             }
-
-            if bytes[i] == b'#' {
-                break;
-            }
-
-            if (bytes[i] == b'"' || bytes[i] == b'\'')
-                && i + 2 < len
-                && bytes[i + 1] == bytes[i]
-                && bytes[i + 2] == bytes[i]
-            {
-                in_triple = Some(bytes[i]);
-                i += 3;
-                continue;
-            }
-
-            // Match `scope = "<scoped>"` (single or double quotes).
-            // Compare on bytes first so `i` and `i + 5` are guaranteed UTF-8 char boundaries.
-            if bytes[i..].starts_with(b"scope")
-                && !raw_line[..i].chars().next_back().is_some_and(is_ident_char)
-                && !raw_line[i + 5..].chars().next().is_some_and(is_ident_char)
-            {
-                let after_scope = raw_line[i + 5..].trim_start();
-                if let Some(after_eq) = after_scope.strip_prefix('=') {
-                    let val = after_eq.trim_start();
-                    if matches_scope_literal(val, check) {
-                        return true;
-                    }
-                }
-            }
-
-            // Skip single-line string literals so `"scope='module'"` inside a string doesn't match.
-            if bytes[i] == b'"' || bytes[i] == b'\'' {
-                let q = bytes[i];
-                i += 1;
-                while i < len {
-                    if bytes[i] == b'\\' {
-                        i = (i + 2).min(len);
-                        continue;
-                    }
-                    if bytes[i] == q {
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-                continue;
-            }
-
-            i += 1;
-        }
-    }
-
-    false
+        },
+    );
+    found
 }
 
-fn matches_scope_literal(val: &str, check: FixtureScopeCheck) -> bool {
-    let Some(quote) = val.bytes().next().filter(|&b| b == b'"' || b == b'\'') else {
-        return false;
-    };
-    let rest = &val[1..];
-    let Some(end) = rest.bytes().position(|b| b == quote) else {
-        return false;
-    };
-    match check {
+fn is_fixture_scope_assignment(
+    code_before: &str,
+    string_content: &str,
+    check: FixtureScopeCheck,
+) -> bool {
+    let matches_value = match check {
         FixtureScopeCheck::AnyNonFunction => {
-            matches!(&rest[..end], "module" | "class" | "session" | "package")
+            matches!(string_content, "module" | "class" | "session" | "package")
         }
         FixtureScopeCheck::ConftestNonSession => {
-            matches!(&rest[..end], "module" | "class" | "package")
+            matches!(string_content, "module" | "class" | "package")
         }
+    };
+    if !matches_value {
+        return false;
     }
+
+    let Some(before_eq) = code_before.trim_end().strip_suffix('=') else {
+        return false;
+    };
+    let Some(before_scope) = before_eq.trim_end().strip_suffix("scope") else {
+        return false;
+    };
+    !before_scope
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_alphanumeric() || c == '_')
 }
 
 /// Simple `*` and `?` glob matcher for `--serial-pattern` and `norecursedirs`.
@@ -1076,5 +1221,65 @@ def test_café(shared_café):
         assert!(!has_conftest_split_blocking_scope(
             "# scope='module'\n\"\"\"scope='package'\"\"\"\n"
         ));
+    }
+
+    #[test]
+    fn analyze_python_source_should_match_individual_analyzers_in_single_pass() {
+        let src = r#"
+import numpy as np
+from pkg.sub import helper
+
+@pytest.fixture(scope="module")
+def db():
+    return object()
+
+def test_one(db):
+    assert np is not None
+
+class TestGroup:
+    def test_two(self):
+        assert helper()
+"#;
+        let analyzed = analyze_python_source(src, "tests/test_single.py", true, true, false);
+        assert_eq!(
+            analyzed.import_targets,
+            crate::imports::extract_import_targets(src, "tests/test_single.py")
+        );
+        assert_eq!(
+            analyzed.blocks_conftest_split,
+            has_conftest_split_blocking_scope(src)
+        );
+        assert_eq!(analyzed.is_serial, has_serial_marker(src));
+        let (nodes, safe) =
+            analyze_test_file_for_splitting(src, "tests/test_single.py", analyzed.is_serial);
+        assert_eq!(analyzed.test_nodes, nodes);
+        assert_eq!(analyzed.split_safe, safe);
+        assert!(!analyzed.split_safe);
+        assert!(analyzed.blocks_conftest_split);
+        assert_eq!(analyzed.test_nodes.len(), 2);
+
+        let serial_src = "import pandas\n@pytest.mark.serial\ndef test_s(): pass\n";
+        let serial_analyzed =
+            analyze_python_source(serial_src, "tests/test_s.py", false, true, false);
+        assert!(serial_analyzed.is_serial);
+        assert!(!serial_analyzed.split_safe);
+        assert!(serial_analyzed.test_nodes.is_empty());
+        assert!(serial_analyzed.import_targets.contains("pandas"));
+    }
+
+    #[test]
+    fn map_maybe_parallel_should_preserve_order_below_and_above_threshold() {
+        let small: Vec<usize> = (0..5).collect();
+        assert_eq!(
+            map_maybe_parallel(&small, PARALLEL_READ_THRESHOLD, |x| x * 2),
+            vec![0, 2, 4, 6, 8]
+        );
+
+        let large: Vec<usize> = (0..64).collect();
+        let expected: Vec<usize> = large.iter().map(|x| x * 3 + 1).collect();
+        assert_eq!(
+            map_maybe_parallel(&large, PARALLEL_READ_THRESHOLD, |x| x * 3 + 1),
+            expected
+        );
     }
 }
