@@ -8,7 +8,7 @@ use crate::discovery::{
     is_test_filename, map_maybe_parallel, normalize_rel_path, read_python_source,
     resolve_walk_roots, walk_files, wildcard_match, TestFile, PARALLEL_READ_THRESHOLD,
 };
-use crate::imports::{affinity_imports_from_targets, ModulePath};
+use crate::imports::{expand_affinity_imports, ModulePath};
 use crate::pytest_config::load_pytest_config;
 
 /// Root-level config/fixture files whose modification conservatively triggers all tests.
@@ -172,6 +172,8 @@ pub fn discover_changed_tests(
         Some((cand, analysis, direct_hits, dir_hits))
     });
 
+    let mut local_module_imports: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut pending_test_targets: Vec<(String, BTreeSet<String>)> = Vec::new();
     for entry in analyzed.into_iter().flatten() {
         let (cand, analysis, direct_hits, dir_hits) = entry;
         if cand.is_conftest && analysis.blocks_conftest_split {
@@ -181,9 +183,11 @@ pub fn discover_changed_tests(
         }
 
         let file_id = interner.intern(cand.key.clone());
-        let affinity_imports = cand
-            .is_test_in_scope
-            .then(|| affinity_imports_from_targets(&analysis.import_targets));
+        if cand.is_test_in_scope {
+            pending_test_targets.push((cand.key.clone(), analysis.import_targets.clone()));
+        } else if let Some(mod_path) = ModulePath::from_file_key(&cand.key) {
+            local_module_imports.insert(mod_path.canonical(), analysis.import_targets.clone());
+        }
 
         for target in analysis.import_targets {
             target_to_importers.entry(target).or_default().push(file_id);
@@ -198,17 +202,25 @@ pub fn discover_changed_tests(
             }
         }
 
-        if let Some(affinity_imports) = affinity_imports {
+        if cand.is_test_in_scope {
             discovered_tests
                 .entry(cand.key.clone())
                 .or_insert(TestFile {
                     key: cand.key.clone(),
-                    affinity_imports,
+                    affinity_imports: BTreeSet::new(),
                     conftest_dir: String::new(),
                     is_serial: analysis.is_serial,
                     test_nodes: analysis.test_nodes,
                     split_safe: analysis.split_safe,
                 });
+        }
+    }
+
+    for (key, direct_targets) in pending_test_targets {
+        if let Some(test) = discovered_tests.get_mut(&key) {
+            test.affinity_imports = expand_affinity_imports(&direct_targets, |target| {
+                local_module_imports.get(target).cloned()
+            });
         }
     }
 
@@ -1343,5 +1355,60 @@ mod tests {
 
         assert_eq!(by_key.get("tests/scoped/nested/test_a.py"), Some(&false));
         assert_eq!(by_key.get("tests/func_only/test_b.py"), Some(&true));
+    }
+
+    #[test]
+    fn discover_changed_tests_should_propagate_transitive_affinity_imports() {
+        let repo = crate::process::TempDir::create().expect("create temp repo");
+        let repo_root = repo.path().to_path_buf();
+
+        let run_git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(&repo_root)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.name", "Test User"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+
+        fs::create_dir_all(repo_root.join("bizapp")).unwrap();
+        fs::create_dir_all(repo_root.join("tests")).unwrap();
+        fs::write(repo_root.join("bizapp/__init__.py"), "import polars\n").unwrap();
+        fs::write(
+            repo_root.join("bizapp/excel_verifier.py"),
+            "import openpyxl\n",
+        )
+        .unwrap();
+        fs::write(repo_root.join("bizapp/rules.py"), "import math\n").unwrap();
+        fs::write(
+            repo_root.join("tests/test_ref.py"),
+            "from bizapp.excel_verifier import check\ndef test_r(): pass\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_root.join("tests/test_rules.py"),
+            "from bizapp.rules import calc\ndef test_u(): pass\n",
+        )
+        .unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        fs::write(
+            repo_root.join("bizapp/excel_verifier.py"),
+            "import openpyxl\n# changed\n",
+        )
+        .unwrap();
+
+        let cache_file = repo_root.join(".fast-pytest-cache.json");
+        let tests =
+            discover_changed_tests(&repo_root, &[], &[], None, &cache_file).expect("changed tests");
+        assert_eq!(tests.len(), 1);
+        assert_eq!(tests[0].key, "tests/test_ref.py");
+        assert!(tests[0].affinity_imports.contains("openpyxl"));
+        assert!(!tests[0].affinity_imports.contains("polars"));
     }
 }

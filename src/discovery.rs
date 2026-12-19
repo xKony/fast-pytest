@@ -1,11 +1,12 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 #[cfg(test)]
 use crate::imports::for_each_logical_code_line;
 use crate::imports::{
-    affinity_imports_from_targets, for_each_logical_code_line_with_strings, ImportTargetExtractor,
+    expand_affinity_imports, extract_import_targets, for_each_logical_code_line_with_strings,
+    ImportTargetExtractor,
 };
 use crate::pytest_config::{load_pytest_config, PytestConfig};
 
@@ -288,28 +289,101 @@ pub fn discover_test_files_with_config(
             let rel_path = Path::new(key);
             let pattern_serial = serial_patterns.iter().any(|pat| wildcard_match(pat, key));
             let analysis = analyze_python_source(&source, key, false, true, pattern_serial);
-            let affinity_imports = affinity_imports_from_targets(&analysis.import_targets);
             let conftest_dir = find_nearest_conftest(rel_path, &conftest_dirs);
             let split_safe =
                 analysis.split_safe && !has_ancestor_in(rel_path, &blocked_conftest_dirs);
 
-            Ok::<TestFile, String>(TestFile {
-                key: key.clone(),
-                affinity_imports,
-                conftest_dir,
-                is_serial: analysis.is_serial,
-                test_nodes: analysis.test_nodes,
-                split_safe,
-            })
+            Ok::<(TestFile, BTreeSet<String>), String>((
+                TestFile {
+                    key: key.clone(),
+                    affinity_imports: BTreeSet::new(),
+                    conftest_dir,
+                    is_serial: analysis.is_serial,
+                    test_nodes: analysis.test_nodes,
+                    split_safe,
+                },
+                analysis.import_targets,
+            ))
         },
     );
 
+    let mut resolver = LocalModuleResolver::new(root);
     let mut results = Vec::with_capacity(file_results.len());
     for res in file_results {
-        results.push(res?);
+        let (mut test, import_targets) = res?;
+        test.affinity_imports =
+            expand_affinity_imports(&import_targets, |target| resolver.lookup(target));
+        results.push(test);
     }
 
     Ok(results)
+}
+
+/// Demand-driven, memoized resolver for local Python module imports.
+struct LocalModuleResolver<'a> {
+    root: &'a Path,
+    top_pkg_local: HashMap<String, bool>,
+    module_imports: HashMap<String, Option<BTreeSet<String>>>,
+}
+
+impl<'a> LocalModuleResolver<'a> {
+    fn new(root: &'a Path) -> Self {
+        Self {
+            root,
+            top_pkg_local: HashMap::new(),
+            module_imports: HashMap::new(),
+        }
+    }
+
+    fn is_top_pkg_local(&mut self, top: &str) -> bool {
+        if let Some(&cached) = self.top_pkg_local.get(top) {
+            return cached;
+        }
+        let py_name = format!("{top}.py");
+        let src_dir = self.root.join("src");
+        let exists = self.root.join(top).is_dir()
+            || self.root.join(&py_name).is_file()
+            || src_dir.join(top).is_dir()
+            || src_dir.join(&py_name).is_file();
+        self.top_pkg_local.insert(top.to_string(), exists);
+        exists
+    }
+
+    fn resolve_module_path(&self, target: &str) -> Option<PathBuf> {
+        let rel_base = target.replace('.', "/");
+        for prefix in ["", "src/"] {
+            let file_rel = format!("{prefix}{rel_base}.py");
+            let file_path = self.root.join(&file_rel);
+            if file_path.is_file() {
+                return Some(file_path);
+            }
+            let init_rel = format!("{prefix}{rel_base}/__init__.py");
+            let init_path = self.root.join(&init_rel);
+            if init_path.is_file() {
+                return Some(init_path);
+            }
+        }
+        None
+    }
+
+    fn lookup(&mut self, target: &str) -> Option<BTreeSet<String>> {
+        let top = target.split('.').next()?;
+        if !self.is_top_pkg_local(top) {
+            return None;
+        }
+        if let Some(cached) = self.module_imports.get(target) {
+            return cached.clone();
+        }
+        let parsed = self.resolve_module_path(target).and_then(|path| {
+            let source = read_python_source(&path).ok()?;
+            let rel = path.strip_prefix(self.root).ok()?;
+            let key = normalize_rel_path(rel);
+            Some(extract_import_targets(&source, &key))
+        });
+        self.module_imports
+            .insert(target.to_string(), parsed.clone());
+        parsed
+    }
 }
 
 pub(crate) fn find_nearest_conftest(rel_path: &Path, conftest_dirs: &BTreeSet<String>) -> String {
@@ -1281,5 +1355,59 @@ class TestGroup:
             map_maybe_parallel(&large, PARALLEL_READ_THRESHOLD, |x| x * 3 + 1),
             expected
         );
+    }
+
+    #[test]
+    fn discover_test_files_should_propagate_transitive_third_party_imports() {
+        let guard = TempDirGuard::new("transitive-affinity");
+        let root = guard.path();
+        fs::create_dir_all(root.join("bizapp")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::create_dir_all(root.join("src/srclib")).unwrap();
+
+        fs::write(root.join("bizapp/__init__.py"), "import pandas\n").unwrap();
+        fs::write(
+            root.join("bizapp/excel_verifier.py"),
+            "from . import helper\n",
+        )
+        .unwrap();
+        fs::write(root.join("bizapp/helper.py"), "import openpyxl\n").unwrap();
+        fs::write(root.join("bizapp/rules.py"), "import math\n").unwrap();
+        fs::write(root.join("src/srclib/__init__.py"), "").unwrap();
+        fs::write(root.join("src/srclib/db.py"), "import sqlalchemy\n").unwrap();
+
+        fs::write(
+            root.join("tests/test_ref.py"),
+            "from bizapp.excel_verifier import diff_workbooks\ndef test_r(): pass\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/test_rules.py"),
+            "from bizapp.rules import calc\ndef test_u(): pass\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/test_src.py"),
+            "from srclib.db import connect\ndef test_s(): pass\n",
+        )
+        .unwrap();
+
+        let tests = discover_test_files_with_config(root, &[], &[], &PytestConfig::default())
+            .expect("discover tests");
+        let by_key: BTreeMap<&str, &BTreeSet<String>> = tests
+            .iter()
+            .map(|t| (t.key.as_str(), &t.affinity_imports))
+            .collect();
+
+        let ref_aff = by_key["tests/test_ref.py"];
+        assert!(ref_aff.contains("openpyxl"));
+        assert!(!ref_aff.contains("pandas"));
+
+        let rules_aff = by_key["tests/test_rules.py"];
+        assert!(!rules_aff.contains("openpyxl"));
+        assert!(!rules_aff.contains("pandas"));
+
+        let src_aff = by_key["tests/test_src.py"];
+        assert!(src_aff.contains("sqlalchemy"));
     }
 }

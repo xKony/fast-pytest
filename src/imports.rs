@@ -235,6 +235,9 @@ pub fn extract_affinity_imports(source: &str, file_key: &str) -> BTreeSet<String
     affinity_imports_from_targets(&targets)
 }
 
+/// Maximum local-module import hops to follow when propagating transitive third-party imports.
+pub(crate) const MAX_TRANSITIVE_IMPORT_DEPTH: usize = 4;
+
 /// Derive top-level non-stdlib affinity imports from already-parsed dotted import targets.
 pub fn affinity_imports_from_targets(targets: &BTreeSet<String>) -> BTreeSet<String> {
     targets
@@ -243,6 +246,92 @@ pub fn affinity_imports_from_targets(targets: &BTreeSet<String>) -> BTreeSet<Str
         .filter(|top| !is_stdlib(top))
         .map(String::from)
         .collect()
+}
+
+/// Expand `direct_targets` into affinity imports by propagating non-stdlib top-level imports
+/// through local project modules up to [`MAX_TRANSITIVE_IMPORT_DEPTH`] hops.
+///
+/// `lookup_local` returns `Some(targets)` when a dotted target resolves to a local `.py` module
+/// (and `None` for third-party or unresolved symbol targets). Targets are scanned in reverse
+/// order so deeper resolved modules (e.g. `bizapp.excel_verifier`) shadow their bare parent
+/// (`bizapp`), avoiding pulling in unrelated re-exports from package `__init__.py` files.
+pub(crate) fn expand_affinity_imports<F>(
+    direct_targets: &BTreeSet<String>,
+    mut lookup_local: F,
+) -> BTreeSet<String>
+where
+    F: FnMut(&str) -> Option<BTreeSet<String>>,
+{
+    let mut affinity = affinity_imports_from_targets(direct_targets);
+    let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut queue: std::collections::VecDeque<(BTreeSet<String>, usize)> =
+        std::collections::VecDeque::new();
+
+    enqueue_local_targets(
+        direct_targets,
+        0,
+        &mut visited,
+        &mut affinity,
+        &mut queue,
+        &mut lookup_local,
+    );
+
+    while let Some((child_targets, depth)) = queue.pop_front() {
+        enqueue_local_targets(
+            &child_targets,
+            depth,
+            &mut visited,
+            &mut affinity,
+            &mut queue,
+            &mut lookup_local,
+        );
+    }
+
+    affinity
+}
+
+fn enqueue_local_targets<F>(
+    targets: &BTreeSet<String>,
+    depth: usize,
+    visited: &mut std::collections::HashSet<String>,
+    affinity: &mut BTreeSet<String>,
+    queue: &mut std::collections::VecDeque<(BTreeSet<String>, usize)>,
+    lookup_local: &mut F,
+) where
+    F: FnMut(&str) -> Option<BTreeSet<String>>,
+{
+    let mut resolved_prefixes: Vec<&str> = Vec::new();
+    for target in targets.iter().rev() {
+        let Some(top) = target.split('.').next() else {
+            continue;
+        };
+        if is_stdlib(top) {
+            continue;
+        }
+        let shadowed = resolved_prefixes.iter().any(|prefix| {
+            prefix.starts_with(target.as_str())
+                && prefix.as_bytes().get(target.len()) == Some(&b'.')
+        });
+        if shadowed {
+            continue;
+        }
+        let Some(child_targets) = lookup_local(target) else {
+            continue;
+        };
+        resolved_prefixes.push(target.as_str());
+        if visited.insert(target.clone()) {
+            for child in &child_targets {
+                if let Some(child_top) = child.split('.').next() {
+                    if !is_stdlib(child_top) {
+                        affinity.insert(child_top.to_string());
+                    }
+                }
+            }
+            if depth + 1 < MAX_TRANSITIVE_IMPORT_DEPTH {
+                queue.push_back((child_targets, depth + 1));
+            }
+        }
+    }
 }
 
 /// Compute inverse document frequency (IDF) weight for an affinity import across
@@ -263,7 +352,6 @@ pub(crate) fn import_idf_weight(doc_freq: usize, total_units: usize) -> f64 {
 ///
 /// Fast-paths lines without `#`, `"`, `'`, or active triple-quoted/continuation state
 /// to avoid copying into a scratch buffer.
-#[cfg(test)]
 pub(crate) fn for_each_logical_code_line(source: &str, on_line: impl FnMut(&str)) {
     for_each_logical_code_line_with_strings(source, on_line, |_, _| {});
 }
@@ -485,7 +573,6 @@ impl ImportTargetExtractor {
 
 /// Extract full dotted import targets from Python source text, resolving relative imports
 /// against `importer_file_key` (e.g. `"rich/progress.py"` -> package `"rich"`).
-#[cfg(test)]
 pub fn extract_import_targets(source: &str, importer_file_key: &str) -> BTreeSet<String> {
     let mut extractor = ImportTargetExtractor::new(importer_file_key);
     for_each_logical_code_line(source, |raw_code| extractor.process_line(raw_code));
@@ -704,5 +791,68 @@ def f(): pass
                 ("@pytest.fixture(scope =".to_string(), "module".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn expand_affinity_imports_should_propagate_transitively_and_shadow_parent_init() {
+        let mut graph: std::collections::HashMap<&str, BTreeSet<String>> =
+            std::collections::HashMap::new();
+        graph.insert(
+            "bizapp",
+            ["pandas".to_string(), "polars".to_string()]
+                .into_iter()
+                .collect(),
+        );
+        graph.insert(
+            "bizapp.excel_verifier",
+            ["bizapp.io_helpers".to_string(), "pathlib".to_string()]
+                .into_iter()
+                .collect(),
+        );
+        graph.insert(
+            "bizapp.io_helpers",
+            ["openpyxl".to_string(), "bizapp.excel_verifier".to_string()]
+                .into_iter()
+                .collect(),
+        );
+        graph.insert("bizapp.rules", ["math".to_string()].into_iter().collect());
+
+        let verifier_targets: BTreeSet<String> = [
+            "bizapp".to_string(),
+            "bizapp.excel_verifier".to_string(),
+            "bizapp.excel_verifier.diff_workbooks".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        let verifier_affinity =
+            expand_affinity_imports(&verifier_targets, |m| graph.get(m).cloned());
+        assert!(verifier_affinity.contains("bizapp"));
+        assert!(verifier_affinity.contains("openpyxl"));
+        assert!(!verifier_affinity.contains("pandas"));
+        assert!(!verifier_affinity.contains("polars"));
+
+        let rules_targets: BTreeSet<String> = ["bizapp".to_string(), "bizapp.rules".to_string()]
+            .into_iter()
+            .collect();
+        let rules_affinity = expand_affinity_imports(&rules_targets, |m| graph.get(m).cloned());
+        assert!(rules_affinity.contains("bizapp"));
+        assert!(!rules_affinity.contains("openpyxl"));
+        assert!(!rules_affinity.contains("pandas"));
+    }
+
+    #[test]
+    fn expand_affinity_imports_should_respect_max_depth() {
+        let mut graph: std::collections::HashMap<&str, BTreeSet<String>> =
+            std::collections::HashMap::new();
+        graph.insert("m0", ["m1".to_string()].into_iter().collect());
+        graph.insert("m1", ["m2".to_string()].into_iter().collect());
+        graph.insert("m2", ["m3".to_string()].into_iter().collect());
+        graph.insert("m3", ["m4".to_string()].into_iter().collect());
+        graph.insert("m4", ["too_deep".to_string()].into_iter().collect());
+
+        let direct: BTreeSet<String> = ["m0".to_string()].into_iter().collect();
+        let affinity = expand_affinity_imports(&direct, |m| graph.get(m).cloned());
+        assert!(affinity.contains("m4"));
+        assert!(!affinity.contains("too_deep"));
     }
 }
