@@ -335,14 +335,14 @@ fn enqueue_local_targets<F>(
 }
 
 /// Compute inverse document frequency (IDF) weight for an affinity import across
-/// `total_units` parallel work units so ubiquitous local packages do not dominate
+/// `total_docs` distinct source files so ubiquitous local packages do not dominate
 /// heavy third-party libraries during clustering and batch compatibility checks.
-pub(crate) fn import_idf_weight(doc_freq: usize, total_units: usize) -> f64 {
-    if total_units == 0 {
+pub(crate) fn import_idf_weight(doc_freq: usize, total_docs: usize) -> f64 {
+    if total_docs == 0 {
         return 0.0;
     }
-    let df = doc_freq.min(total_units);
-    ((total_units as f64 + 1.0) / (df as f64 + 1.0))
+    let df = doc_freq.min(total_docs);
+    ((total_docs as f64 + 1.0) / (df as f64 + 1.0))
         .ln()
         .max(0.0)
 }

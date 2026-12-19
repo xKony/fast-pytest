@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use crate::cache::TimingCache;
+use crate::cache::{target_file_key, TimingCache};
 use crate::discovery::TestFile;
 use crate::imports::import_idf_weight;
 use crate::planner::{ExecutionPlan, WorkUnit};
@@ -241,7 +241,6 @@ impl WorkQueue {
         let total_units = units.len();
         let mut remaining_secs = 0.0_f64;
         let mut import_intern: HashMap<String, usize> = HashMap::new();
-        let mut import_doc_freq: Vec<usize> = Vec::new();
         let mut conftest_intern: HashMap<String, usize> = HashMap::new();
         let mut pending = Vec::with_capacity(total_units);
 
@@ -254,12 +253,6 @@ impl WorkQueue {
                 .collect();
             import_ids.sort_unstable();
             import_ids.dedup();
-            for &id in &import_ids {
-                if id == import_doc_freq.len() {
-                    import_doc_freq.push(0);
-                }
-                import_doc_freq[id] += 1;
-            }
             let conftest_id = if unit.conftest_dir.is_empty() {
                 None
             } else {
@@ -273,9 +266,28 @@ impl WorkQueue {
             });
         }
 
+        // Count document frequency per distinct source file so splitting one outlier file
+        // into many test node IDs does not collapse its library IDF weights.
+        let mut file_imports: HashMap<&str, HashSet<usize>> = HashMap::new();
+        for entry in &pending {
+            let seen = file_imports
+                .entry(target_file_key(&entry.unit.target))
+                .or_default();
+            for &id in &entry.import_ids {
+                seen.insert(id);
+            }
+        }
+        let total_docs = file_imports.len();
+        let mut import_doc_freq = vec![0usize; import_intern.len()];
+        for seen in file_imports.values() {
+            for &id in seen {
+                import_doc_freq[id] += 1;
+            }
+        }
+
         let import_weights: Vec<f64> = import_doc_freq
             .into_iter()
-            .map(|df| import_idf_weight(df, total_units))
+            .map(|df| import_idf_weight(df, total_docs))
             .collect();
         for entry in &mut pending {
             entry.total_import_weight = entry.import_ids.iter().map(|&id| import_weights[id]).sum();
@@ -1175,6 +1187,51 @@ mod tests {
         assert!(
             unit_targets.len() >= 2 && unit_targets.iter().all(|t| t.contains("/unit/")),
             "pure {{common}} files should still batch together, got {unit_targets:?}"
+        );
+    }
+
+    #[test]
+    fn work_queue_should_compute_import_idf_per_distinct_file_not_split_node() {
+        let mut units = Vec::new();
+        for i in 0..50 {
+            units.push(unit(
+                &format!("tests/test_pandas_big.py::test_{i:02}"),
+                0.2,
+                &["pandas"],
+                "",
+            ));
+        }
+        units.push(unit("tests/test_pandas_small.py", 0.5, &["pandas"], ""));
+        for i in 0..3 {
+            units.push(unit(
+                &format!("tests/test_helper_{i}.py"),
+                0.5,
+                &["helper"],
+                "",
+            ));
+        }
+        for i in 0..16 {
+            units.push(unit(&format!("tests/test_unit_{i}.py"), 0.1, &[], ""));
+        }
+
+        // 21 distinct files: pandas appears in 2, helper appears in 3.
+        let queue = WorkQueue::new(units, 4);
+        let pandas_entry = queue
+            .pending
+            .iter()
+            .find(|e| e.unit.target == "tests/test_pandas_small.py")
+            .expect("pandas entry");
+        let helper_entry = queue
+            .pending
+            .iter()
+            .find(|e| e.unit.target == "tests/test_helper_0.py")
+            .expect("helper entry");
+        assert!((pandas_entry.total_import_weight - import_idf_weight(2, 21)).abs() < 1e-9);
+        assert!(
+            pandas_entry.total_import_weight > helper_entry.total_import_weight,
+            "expected pandas weight ({}) > helper weight ({})",
+            pandas_entry.total_import_weight,
+            helper_entry.total_import_weight
         );
     }
 }

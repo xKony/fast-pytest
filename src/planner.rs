@@ -2,7 +2,8 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::cache::{
-    cached_startup_overhead, cached_test_durations_for_file, cached_worker_startup, TimingCache,
+    cached_startup_overhead, cached_test_durations_for_file, cached_worker_startup,
+    target_file_key, TimingCache,
 };
 use crate::discovery::TestFile;
 use crate::imports::import_idf_weight;
@@ -13,6 +14,15 @@ pub const DEFAULT_SPLIT_THRESHOLD: f64 = 1.25;
 
 /// Minimum estimated file duration (seconds) before splitting is considered worthwhile.
 const MIN_SPLIT_FILE_SECS: f64 = 0.20;
+
+/// Minimum absolute reduction in critical-path duration (seconds) required to split
+/// a slow outlier file into individual pytest node IDs.
+const MIN_SPLIT_SAVING_SECS: f64 = 0.10;
+
+/// Minimum fractional reduction (`(est - slowest_node) / est`) required to split a
+/// slow outlier file so heavily skewed files do not pay extra import overhead for
+/// negligible wall-clock gain.
+const MIN_SPLIT_SAVING_RATIO: f64 = 0.20;
 
 /// Configuration for splitting slow outlier test files into individual pytest node IDs.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -182,25 +192,33 @@ pub fn choose_worker_count_with_split(
     }
 
     let mut total_est = 0.0_f64;
-    let mut t_max = 0.0_f64;
+    let mut unsplit_t_max = 0.0_f64;
+    let file_ests: Vec<f64> = parallel_tests
+        .iter()
+        .map(|test| {
+            let est = estimate_file_duration(test, cache);
+            total_est += est;
+            unsplit_t_max = unsplit_t_max.max(est);
+            est
+        })
+        .collect();
+
+    let core_cap = available_cores.max(1);
+    let min_cutoff = split_cutoff_secs(total_est, core_cap, split_opts.threshold);
     let mut max_work_units = 0usize;
-    for test in &parallel_tests {
-        let est = estimate_file_duration(test, cache);
-        total_est += est;
-        if split_opts.enabled && est >= MIN_SPLIT_FILE_SECS {
-            if let Some(nodes) = verified_split_nodes(test, cache) {
-                let slowest_node = nodes
-                    .iter()
-                    .map(|(_, dur)| dur.max(0.01))
-                    .fold(0.0_f64, f64::max);
-                t_max = t_max.max(slowest_node);
-                max_work_units += nodes.len();
-                continue;
-            }
-        }
-        t_max = t_max.max(est);
-        max_work_units += 1;
-    }
+    let profiles: Vec<FileProfile<'_>> = parallel_tests
+        .iter()
+        .zip(file_ests)
+        .map(|(&test, est)| {
+            let split = if split_opts.enabled && est > min_cutoff {
+                verified_split_candidate(test, est, cache)
+            } else {
+                None
+            };
+            max_work_units += split.as_ref().map_or(1, |s| s.nodes.len());
+            FileProfile { est, split }
+        })
+        .collect();
 
     let (worker_startup, collection_overhead) = resolve_overhead_model(cache, is_windows);
     let contention = if is_windows {
@@ -209,22 +227,41 @@ pub fn choose_worker_count_with_split(
         UNIX_CONTENTION_FACTOR
     };
 
-    let max_workers = available_cores.max(1).min(max_work_units.max(1));
+    let max_workers = core_cap.min(max_work_units.max(1));
     let mut best_p = 1usize;
     let mut best_time = predicted_wall_time(
         1,
         total_est,
-        t_max,
+        unsplit_t_max,
         worker_startup,
         collection_overhead,
         contention,
     );
 
     for p in 2..=max_workers {
+        // Apply the exact same cutoff as `build_plan_with_options` so auto-tuning never
+        // counts split units that the planner will leave unsplit at `p`.
+        let cutoff = split_cutoff_secs(total_est, p, split_opts.threshold);
+        let mut t_max_p = 0.0_f64;
+        let mut work_units_p = 0usize;
+        for profile in &profiles {
+            if let Some(ref split) = profile.split {
+                if profile.est > cutoff {
+                    t_max_p = t_max_p.max(split.slowest_node);
+                    work_units_p += split.nodes.len();
+                    continue;
+                }
+            }
+            t_max_p = t_max_p.max(profile.est);
+            work_units_p += 1;
+        }
+        if work_units_p < p {
+            continue;
+        }
         let pred = predicted_wall_time(
             p,
             total_est,
-            t_max,
+            t_max_p,
             worker_startup,
             collection_overhead,
             contention,
@@ -397,23 +434,18 @@ pub fn build_plan_with_options(
 
     let requested_workers = max_jobs.max(1);
     let total_est: f64 = parallel_tests.iter().map(|(_, est)| *est).sum();
-    let split_target_secs = (total_est / requested_workers as f64).max(0.1);
-    let split_cutoff = split_target_secs * split_opts.threshold.max(1.0);
+    let split_cutoff = split_cutoff_secs(total_est, requested_workers, split_opts.threshold);
 
     let mut work_units: Vec<WorkUnit> = Vec::with_capacity(parallel_tests.len());
     let mut split_files = 0usize;
     let mut split_test_count = 0usize;
 
     for (test, est) in parallel_tests {
-        if split_opts.enabled
-            && requested_workers > 1
-            && est >= MIN_SPLIT_FILE_SECS
-            && est > split_cutoff
-        {
-            if let Some(nodes) = verified_split_nodes(test, cache) {
+        if split_opts.enabled && requested_workers > 1 && est > split_cutoff {
+            if let Some(split) = verified_split_candidate(test, est, cache) {
                 split_files += 1;
-                split_test_count += nodes.len();
-                for (node_id, node_secs) in nodes {
+                split_test_count += split.nodes.len();
+                for (node_id, node_secs) in split.nodes {
                     work_units.push(WorkUnit {
                         target: node_id.to_string(),
                         estimated_secs: node_secs.max(0.01),
@@ -447,17 +479,7 @@ pub fn build_plan_with_options(
             .then_with(|| a.target.cmp(&b.target))
     });
 
-    let mut import_doc_freq: HashMap<&str, usize> = HashMap::new();
-    for unit in &work_units {
-        for imp in &unit.affinity_imports {
-            *import_doc_freq.entry(imp.as_str()).or_insert(0) += 1;
-        }
-    }
-    let total_units = work_units.len();
-    let import_weights: HashMap<&str, f64> = import_doc_freq
-        .into_iter()
-        .map(|(imp, df)| (imp, import_idf_weight(df, total_units)))
-        .collect();
+    let import_weights = compute_import_weights(&work_units);
 
     struct BucketState<'a> {
         files: Vec<String>,
@@ -540,6 +562,90 @@ pub fn build_plan_with_options(
         split_files,
         split_test_count,
     }
+}
+
+struct SplitCandidate<'a> {
+    slowest_node: f64,
+    nodes: Vec<(&'a str, f64)>,
+}
+
+struct FileProfile<'a> {
+    est: f64,
+    split: Option<SplitCandidate<'a>>,
+}
+
+fn split_cutoff_secs(total_est: f64, requested_workers: usize, threshold: f64) -> f64 {
+    let split_target_secs = (total_est / requested_workers.max(1) as f64).max(0.1);
+    split_target_secs * threshold.max(1.0)
+}
+
+/// Gate splitting on estimated critical-path reduction so heavily skewed files
+/// (e.g. `[10.0s, 0.02s, 0.02s, 0.02s]`) are not split across workers for negligible gain.
+fn worth_splitting_slowest_node(est: f64, nodes: &[(&str, f64)]) -> Option<f64> {
+    let mut raw_total = 0.0_f64;
+    let mut raw_slowest = 0.0_f64;
+    let mut scheduled_slowest = 0.0_f64;
+    for &(_, dur) in nodes {
+        let d = dur.max(0.0);
+        raw_total += d;
+        raw_slowest = raw_slowest.max(d);
+        scheduled_slowest = scheduled_slowest.max(d.max(0.01));
+    }
+    // Bound saving by both the file estimate and node sum so stale cache entries do not
+    // fabricate parallelizable headroom.
+    let max_saving = (est - raw_slowest)
+        .max(0.0)
+        .min((raw_total - raw_slowest).max(0.0));
+    let denom = est.max(raw_total);
+    if denom > 0.0
+        && max_saving >= MIN_SPLIT_SAVING_SECS
+        && (max_saving / denom) >= MIN_SPLIT_SAVING_RATIO
+    {
+        Some(scheduled_slowest)
+    } else {
+        None
+    }
+}
+
+fn verified_split_candidate<'a>(
+    test: &'a TestFile,
+    est: f64,
+    cache: &'a TimingCache,
+) -> Option<SplitCandidate<'a>> {
+    if est < MIN_SPLIT_FILE_SECS {
+        return None;
+    }
+    let nodes = verified_split_nodes(test, cache)?;
+    let slowest_node = worth_splitting_slowest_node(est, &nodes)?;
+    Some(SplitCandidate {
+        slowest_node,
+        nodes,
+    })
+}
+
+/// Compute per-import IDF weights across distinct source files so splitting one
+/// heavy-import file into many node IDs does not collapse that library's IDF weight.
+fn compute_import_weights<'a>(work_units: &'a [WorkUnit]) -> HashMap<&'a str, f64> {
+    let mut file_imports: HashMap<&'a str, HashSet<&'a str>> = HashMap::new();
+    for unit in work_units {
+        let seen = file_imports
+            .entry(target_file_key(&unit.target))
+            .or_default();
+        for imp in &unit.affinity_imports {
+            seen.insert(imp.as_str());
+        }
+    }
+    let total_docs = file_imports.len();
+    let mut import_doc_freq: HashMap<&'a str, usize> = HashMap::new();
+    for seen in file_imports.values() {
+        for &imp in seen {
+            *import_doc_freq.entry(imp).or_insert(0) += 1;
+        }
+    }
+    import_doc_freq
+        .into_iter()
+        .map(|(imp, df)| (imp, import_idf_weight(df, total_docs)))
+        .collect()
 }
 
 /// Return verified `(node_id, duration_secs)` pairs for `test` if it is split-safe,
@@ -1365,5 +1471,162 @@ mod tests {
             (overhead_delta - 0.525).abs() < 1e-6,
             "expected overhead delta 0.525s, got {overhead_delta}"
         );
+    }
+
+    #[test]
+    fn compute_import_weights_should_count_distinct_files_not_split_nodes() {
+        let mut units = Vec::new();
+        for i in 0..50 {
+            units.push(WorkUnit {
+                target: format!("tests/test_pandas_big.py::test_{i:02}"),
+                estimated_secs: 0.2,
+                affinity_imports: vec!["pandas".to_string()],
+                conftest_dir: String::new(),
+            });
+        }
+        units.push(WorkUnit {
+            target: "tests/test_pandas_small.py".to_string(),
+            estimated_secs: 0.5,
+            affinity_imports: vec!["pandas".to_string()],
+            conftest_dir: String::new(),
+        });
+        for i in 0..3 {
+            units.push(WorkUnit {
+                target: format!("tests/test_helper_{i}.py"),
+                estimated_secs: 0.5,
+                affinity_imports: vec!["helper".to_string()],
+                conftest_dir: String::new(),
+            });
+        }
+        for i in 0..16 {
+            units.push(WorkUnit {
+                target: format!("tests/test_unit_{i}.py"),
+                estimated_secs: 0.1,
+                affinity_imports: Vec::new(),
+                conftest_dir: String::new(),
+            });
+        }
+
+        // 21 distinct files: pandas appears in 2, helper appears in 3.
+        let weights = compute_import_weights(&units);
+        let pandas_w = weights["pandas"];
+        let helper_w = weights["helper"];
+        assert!((pandas_w - import_idf_weight(2, 21)).abs() < 1e-9);
+        assert!(
+            pandas_w > helper_w,
+            "expected pandas weight ({pandas_w}) > helper weight ({helper_w})"
+        );
+    }
+
+    #[test]
+    fn choose_worker_count_should_align_split_cutoff_with_build_plan() {
+        // 4 split-safe files of 2.0s each (8.0s total): at p = 5, cutoff = (8/5) * 1.25 = 2.0,
+        // so strict `est > cutoff` splits 0 files and only 4 buckets can be populated.
+        let tests: Vec<TestFile> = (0..4)
+            .map(|i| {
+                make_splittable_test(
+                    &format!("tests/test_f{i}.py"),
+                    &[],
+                    &["test_1", "test_2", "test_3", "test_4"],
+                    true,
+                )
+            })
+            .collect();
+        let mut cache = TimingCache::new();
+        for i in 0..4 {
+            let key = format!("tests/test_f{i}.py");
+            cache.insert(key.clone(), 2.0);
+            for n in 1..=4 {
+                cache.insert(format!("{key}::test_{n}"), 0.5);
+            }
+        }
+        let opts = SplitOptions {
+            enabled: true,
+            threshold: DEFAULT_SPLIT_THRESHOLD,
+        };
+
+        for is_windows in [false, true] {
+            let sel_5 = choose_worker_count_with_split(&tests, &cache, None, 5, is_windows, opts);
+            assert_eq!(sel_5.jobs, 4, "is_windows={is_windows}: {sel_5:?}");
+            let plan_5 = build_plan_with_options(&tests, &cache, sel_5.jobs, opts);
+            assert_eq!(plan_5.split_files, 0);
+            assert_eq!(plan_5.parallel_buckets.len(), sel_5.jobs);
+
+            let sel_8 = choose_worker_count_with_split(&tests, &cache, None, 8, is_windows, opts);
+            let expected_8 = if is_windows { 6 } else { 8 };
+            assert_eq!(sel_8.jobs, expected_8, "is_windows={is_windows}: {sel_8:?}");
+            let plan_8 = build_plan_with_options(&tests, &cache, sel_8.jobs, opts);
+            assert_eq!(plan_8.split_files, 4);
+            assert_eq!(plan_8.parallel_buckets.len(), sel_8.jobs);
+        }
+    }
+
+    #[test]
+    fn build_plan_should_not_split_heavily_skewed_outlier_file() {
+        let tests = vec![
+            make_splittable_test(
+                "tests/test_skewed.py",
+                &["pandas"],
+                &["test_big", "test_tiny_1", "test_tiny_2", "test_tiny_3"],
+                true,
+            ),
+            make_splittable_test("tests/test_fast.py", &[], &["test_a", "test_b"], true),
+        ];
+        let mut cache = TimingCache::new();
+        cache.insert("tests/test_skewed.py".to_string(), 10.06);
+        cache.insert("tests/test_skewed.py::test_big".to_string(), 10.0);
+        cache.insert("tests/test_skewed.py::test_tiny_1".to_string(), 0.02);
+        cache.insert("tests/test_skewed.py::test_tiny_2".to_string(), 0.02);
+        cache.insert("tests/test_skewed.py::test_tiny_3".to_string(), 0.02);
+        cache.insert("tests/test_fast.py".to_string(), 0.10);
+        cache.insert("tests/test_fast.py::test_a".to_string(), 0.05);
+        cache.insert("tests/test_fast.py::test_b".to_string(), 0.05);
+
+        let plan = build_plan(&tests, &cache, 4);
+        assert_eq!(plan.split_files, 0);
+        assert!(plan
+            .work_units
+            .iter()
+            .any(|u| u.target == "tests/test_skewed.py"));
+
+        // Auto-tuning should likewise treat the skewed file as unsplit (max 2 work units).
+        let sel = choose_worker_count(&tests, &cache, None, 8, false);
+        assert_eq!(sel.jobs, 1);
+
+        // Saving below MIN_SPLIT_SAVING_RATIO (1.0 / 11.0 < 0.20) stays unsplit.
+        let moderate = vec![make_splittable_test(
+            "tests/test_moderate.py",
+            &[],
+            &["test_big", "test_b", "test_c"],
+            true,
+        )];
+        let mut moderate_cache = TimingCache::new();
+        moderate_cache.insert("tests/test_moderate.py".to_string(), 11.0);
+        moderate_cache.insert("tests/test_moderate.py::test_big".to_string(), 10.0);
+        moderate_cache.insert("tests/test_moderate.py::test_b".to_string(), 0.5);
+        moderate_cache.insert("tests/test_moderate.py::test_c".to_string(), 0.5);
+        assert_eq!(build_plan(&moderate, &moderate_cache, 2).split_files, 0);
+
+        // Stale higher file estimate (10.0s) over tiny sibling nodes (0.04s) stays unsplit.
+        let mut stale_cache = TimingCache::new();
+        stale_cache.insert("tests/test_moderate.py".to_string(), 10.0);
+        stale_cache.insert("tests/test_moderate.py::test_big".to_string(), 8.0);
+        stale_cache.insert("tests/test_moderate.py::test_b".to_string(), 0.02);
+        stale_cache.insert("tests/test_moderate.py::test_c".to_string(), 0.02);
+        assert_eq!(build_plan(&moderate, &stale_cache, 2).split_files, 0);
+    }
+
+    #[test]
+    fn worth_splitting_slowest_node_should_allow_balanced_outlier_and_reject_tiny_savings() {
+        let balanced = [
+            ("tests/a.py::t1", 0.20),
+            ("tests/a.py::t2", 0.20),
+            ("tests/a.py::t3", 0.20),
+        ];
+        assert_eq!(worth_splitting_slowest_node(0.60, &balanced), Some(0.20));
+
+        // Absolute saving 0.05s < MIN_SPLIT_SAVING_SECS (0.10s) even though ratio is 0.25.
+        let small_abs = [("tests/b.py::t1", 0.15), ("tests/b.py::t2", 0.05)];
+        assert_eq!(worth_splitting_slowest_node(0.20, &small_abs), None);
     }
 }
