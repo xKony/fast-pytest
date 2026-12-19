@@ -251,37 +251,37 @@ pub fn save_cache(path: &Path, cache: &TimingCache) -> Result<(), String> {
     Ok(())
 }
 
-struct FlatJsonParser<'a> {
+pub(crate) struct FlatJsonParser<'a> {
     src: &'a str,
     pos: usize,
 }
 
 impl<'a> FlatJsonParser<'a> {
-    fn new(src: &'a str) -> Self {
+    pub(crate) fn new(src: &'a str) -> Self {
         let src = src.strip_prefix('\u{feff}').unwrap_or(src);
         Self { src, pos: 0 }
     }
 
-    fn rest(&self) -> &'a str {
+    pub(crate) fn rest(&self) -> &'a str {
         &self.src[self.pos..]
     }
 
-    fn skip_ws(&mut self) {
+    pub(crate) fn skip_ws(&mut self) {
         let trimmed = self.rest().trim_start_matches([' ', '\t', '\r', '\n']);
         self.pos = self.src.len() - trimmed.len();
     }
 
-    fn peek(&self) -> Option<u8> {
+    pub(crate) fn peek(&self) -> Option<u8> {
         self.src.as_bytes().get(self.pos).copied()
     }
 
-    fn bump_byte(&mut self) -> Option<u8> {
+    pub(crate) fn bump_byte(&mut self) -> Option<u8> {
         let b = self.peek()?;
         self.pos += 1;
         Some(b)
     }
 
-    fn parse_string(&mut self) -> Option<String> {
+    pub(crate) fn parse_string(&mut self) -> Option<String> {
         if self.bump_byte()? != b'"' {
             return None;
         }
@@ -327,7 +327,7 @@ impl<'a> FlatJsonParser<'a> {
         None
     }
 
-    fn parse_number_token(&mut self) -> &'a str {
+    pub(crate) fn parse_number_token(&mut self) -> &'a str {
         let start = self.pos;
         while let Some(b) = self.peek() {
             if matches!(b, b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n') {
@@ -336,6 +336,43 @@ impl<'a> FlatJsonParser<'a> {
             self.pos += 1;
         }
         &self.src[start..self.pos]
+    }
+
+    pub(crate) fn parse_f64_map(&mut self) -> Option<BTreeMap<String, f64>> {
+        self.skip_ws();
+        if self.bump_byte()? != b'{' {
+            return None;
+        }
+        let mut map = BTreeMap::new();
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                Some(b'}') => {
+                    self.bump_byte();
+                    return Some(map);
+                }
+                Some(b'"') => {}
+                _ => return None,
+            }
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.bump_byte()? != b':' {
+                return None;
+            }
+            self.skip_ws();
+            let val_str = self.parse_number_token();
+            if let Ok(secs) = val_str.parse::<f64>() {
+                if secs.is_finite() && secs >= 0.0 {
+                    map.insert(key, secs);
+                }
+            }
+            self.skip_ws();
+            match self.bump_byte() {
+                Some(b',') => continue,
+                Some(b'}') => return Some(map),
+                _ => return None,
+            }
+        }
     }
 }
 
