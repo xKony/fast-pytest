@@ -9,7 +9,7 @@ use std::sync::{mpsc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::cache::{target_file_key, FlatJsonParser};
+use crate::cache::{target_file_key, CollectionSample, FlatJsonParser};
 use crate::planner::WorkUnit;
 use crate::process::{append_output, ManagedChild};
 use crate::reports::{parse_pytest_summary_counts, TestCounts};
@@ -666,6 +666,8 @@ fn run_persistent_worker(
     let mut total_counts = TestCounts::default();
     let mut file_durations = BTreeMap::new();
     let mut test_durations = BTreeMap::new();
+    let mut collection_samples = Vec::new();
+    let mut warmed_imports: HashSet<String> = HashSet::new();
     let mut junit_xmls = Vec::new();
     let out_path = temp_dir.join(format!("out-w{worker_id}.txt"));
     let err_path = temp_dir.join(format!("err-w{worker_id}.txt"));
@@ -703,6 +705,16 @@ fn run_persistent_worker(
             break;
         }
 
+        let mut batch_new_imports: Vec<String> = Vec::new();
+        for unit in &batch {
+            for imp in &unit.affinity_imports {
+                if !warmed_imports.contains(imp.as_str()) {
+                    batch_new_imports.push(imp.clone());
+                }
+            }
+        }
+        batch_new_imports.sort_unstable();
+        batch_new_imports.dedup();
         let batch_targets: Vec<String> = batch.into_iter().map(|u| u.target).collect();
         let current_seq = batch_seq;
         batch_seq += 1;
@@ -786,6 +798,7 @@ fn run_persistent_worker(
             append_output(&mut combined_stderr, &err_str);
         }
 
+        let had_plugin_payload = done.counts.is_some();
         if let Some(counts) = done.counts {
             total_counts.merge(&counts);
         } else if let Some(ref out_str) = batch_stdout {
@@ -802,6 +815,16 @@ fn run_persistent_worker(
                 &mut file_durations,
                 &mut test_durations,
             );
+            if had_plugin_payload {
+                collection_samples.push(CollectionSample {
+                    imports: batch_new_imports.clone(),
+                    secs: done.collection_secs,
+                });
+            }
+        }
+        // Keep sys.modules warmth across batches even if a test failed after collection.
+        for imp in batch_new_imports {
+            warmed_imports.insert(imp);
         }
 
         if let Some(unit_junit_path) = unit_junit_path {
@@ -836,6 +859,7 @@ fn run_persistent_worker(
     if aborted {
         file_durations.clear();
         test_durations.clear();
+        collection_samples.clear();
     }
     let worker_startups = if outcome == RunOutcome::Passed && !aborted {
         vec![startup_secs]
@@ -868,6 +892,7 @@ fn run_persistent_worker(
             test_durations,
             worker_startups,
             startup_overheads: Vec::new(),
+            collection_samples,
             junit_xmls,
             coverage_files,
         }),

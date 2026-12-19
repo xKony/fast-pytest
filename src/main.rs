@@ -18,8 +18,8 @@ use std::thread;
 use std::time::Instant;
 
 use cache::{
-    has_partial_run_flags, load_cache, merge_run_timings, save_cache, update_startup_overhead,
-    update_worker_startup,
+    has_partial_run_flags, load_cache, merge_run_timings, save_cache, update_import_costs,
+    update_startup_overhead, update_worker_startup,
 };
 use changed::discover_changed_tests;
 use discovery::discover_test_files;
@@ -205,7 +205,8 @@ fn run() -> Result<ExitCode, String> {
         && (!summary.updated_timings.is_empty()
             || !summary.updated_test_timings.is_empty()
             || !summary.worker_startups.is_empty()
-            || !summary.startup_overheads.is_empty())
+            || !summary.startup_overheads.is_empty()
+            || !summary.collection_samples.is_empty())
     {
         merge_run_timings(
             &mut timing_cache,
@@ -214,6 +215,7 @@ fn run() -> Result<ExitCode, String> {
         );
         update_worker_startup(&mut timing_cache, &summary.worker_startups);
         update_startup_overhead(&mut timing_cache, &summary.startup_overheads);
+        update_import_costs(&mut timing_cache, &summary.collection_samples);
         if let Err(e) = save_cache(&opts.cache_file, &timing_cache) {
             eprintln!("fast-pytest: warning: {e}");
         }
@@ -315,9 +317,14 @@ fn format_plan_details(plan: &ExecutionPlan, dynamic_enabled: bool) -> String {
             } else {
                 "files"
             };
+            let import_note = if b.import_overhead_secs >= 0.01 {
+                format!(" + {:.2}s imports", b.import_overhead_secs)
+            } else {
+                String::new()
+            };
             let _ = writeln!(
                 out,
-                "  shard-{} ({} {unit_label}, est {:.2}s, affinity: {}):",
+                "  shard-{} ({} {unit_label}, est {:.2}s{import_note}, affinity: {}):",
                 b.id,
                 b.files.len(),
                 b.estimated_secs,
@@ -1121,12 +1128,14 @@ pytest = "python -m pytest"
                     id: 0,
                     files: vec!["tests/test_a.py".to_string()],
                     estimated_secs: 2.0,
+                    import_overhead_secs: 0.0,
                     affinity_groups: vec!["pandas".to_string()],
                 },
                 planner::Bucket {
                     id: 1,
                     files: vec!["tests/test_b.py".to_string(), "tests/test_c.py".to_string()],
                     estimated_secs: 1.5,
+                    import_overhead_secs: 0.0,
                     affinity_groups: vec!["pure-unit".to_string()],
                 },
             ],

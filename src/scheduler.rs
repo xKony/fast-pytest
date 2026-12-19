@@ -123,17 +123,21 @@ pub fn resolve_scheduler_mode(
                 };
             }
 
-            let total_est: f64 = plan.parallel_buckets.iter().map(|b| b.estimated_secs).sum();
+            let total_est: f64 = plan
+                .parallel_buckets
+                .iter()
+                .map(|b| b.projected_secs())
+                .sum();
             let avg_est = total_est / expected_workers as f64;
             let max_est = plan
                 .parallel_buckets
                 .iter()
-                .map(|b| b.estimated_secs)
+                .map(|b| b.projected_secs())
                 .fold(0.0_f64, f64::max);
             let min_est = plan
                 .parallel_buckets
                 .iter()
-                .map(|b| b.estimated_secs)
+                .map(|b| b.projected_secs())
                 .fold(f64::INFINITY, f64::min);
 
             if avg_est <= 0.0 || max_est > avg_est * AUTO_STATIC_MAX_IMBALANCE {
@@ -683,6 +687,7 @@ mod tests {
                 id,
                 files: vec![format!("tests/test_{id}.py")],
                 estimated_secs,
+                import_overhead_secs: 0.0,
                 affinity_groups: vec![],
             })
             .collect();
@@ -794,6 +799,50 @@ mod tests {
         let static_sel =
             resolve_scheduler_mode(SchedulerMode::Static, &tests, &TimingCache::new(), &plan, 2);
         assert_eq!(static_sel.mode, SchedulerMode::Static);
+    }
+
+    #[test]
+    fn resolve_scheduler_mode_should_include_import_overhead_in_balance_check() {
+        let tests: Vec<TestFile> = (0..6)
+            .map(|i| test_file(&format!("tests/test_{i}.py")))
+            .collect();
+        let mut cache = TimingCache::new();
+        for t in &tests {
+            cache.insert(t.key.clone(), 1.0);
+        }
+        // Identical test durations (6.3s) look balanced until shard-1's 2.5s import cost is counted.
+        let plan = ExecutionPlan {
+            parallel_buckets: vec![
+                crate::planner::Bucket {
+                    id: 0,
+                    files: vec!["tests/test_0.py".to_string()],
+                    estimated_secs: 6.3,
+                    import_overhead_secs: 0.9,
+                    affinity_groups: vec!["pandas".to_string()],
+                },
+                crate::planner::Bucket {
+                    id: 1,
+                    files: vec!["tests/test_1.py".to_string()],
+                    estimated_secs: 6.3,
+                    import_overhead_secs: 5.5,
+                    affinity_groups: vec!["pandas".to_string(), "polars".to_string()],
+                },
+            ],
+            work_units: (0..6)
+                .map(|i| unit(&format!("tests/test_{i}.py"), 1.0, &[], ""))
+                .collect(),
+            serial_files: vec![],
+            split_files: 0,
+            split_test_count: 0,
+        };
+
+        let sel = resolve_scheduler_mode(SchedulerMode::Auto, &tests, &cache, &plan, 2);
+        assert_eq!(sel.mode, SchedulerMode::Dynamic);
+        assert!(
+            sel.describe().contains("skewed shard spread"),
+            "{}",
+            sel.describe()
+        );
     }
 
     #[test]

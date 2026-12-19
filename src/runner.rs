@@ -7,7 +7,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::cache::{parse_junit_durations, target_file_key, TimingCache};
+use crate::cache::{parse_junit_durations, target_file_key, CollectionSample, TimingCache};
 use crate::planner::{Bucket, ExecutionPlan};
 use crate::process::{
     append_output, cancel_flag, install_signal_handler, run_child_cancellable, TempDir,
@@ -185,6 +185,8 @@ pub struct ShardResult {
     pub worker_startups: Vec<f64>,
     /// Static shard non-test overhead times (seconds, `chunk_elapsed - testcase_sum`).
     pub startup_overheads: Vec<f64>,
+    /// Observed `(new_imports, collection_secs)` samples from `_TimingPlugin`.
+    pub collection_samples: Vec<CollectionSample>,
     pub junit_xmls: Vec<String>,
     pub coverage_files: Vec<PathBuf>,
 }
@@ -201,6 +203,8 @@ pub struct RunSummary {
     pub worker_startups: Vec<f64>,
     /// Static shard non-test overhead samples (seconds).
     pub startup_overheads: Vec<f64>,
+    /// Observed `(new_imports, collection_secs)` samples from `_TimingPlugin`.
+    pub collection_samples: Vec<CollectionSample>,
 }
 
 /// Resolved Python interpreter and embedded plugin script for one-shot static shards.
@@ -217,6 +221,7 @@ pub(crate) struct RunContext<'a> {
     pub cancel: &'a AtomicBool,
     pub abort: &'a AtomicBool,
     pub static_plugin: Option<StaticPlugin<'a>>,
+    pub affinity_by_file: Option<&'a std::collections::HashMap<&'a str, &'a [String]>>,
 }
 
 /// Accumulates outcomes, test counts, timings, and report artifacts across all shards.
@@ -228,6 +233,7 @@ struct RunAccumulator {
     failed_files: HashSet<String>,
     worker_startups: Vec<f64>,
     startup_overheads: Vec<f64>,
+    collection_samples: Vec<CollectionSample>,
     junit_xmls: Vec<String>,
     coverage_files: Vec<PathBuf>,
 }
@@ -242,6 +248,7 @@ impl RunAccumulator {
             failed_files: HashSet::new(),
             worker_startups: Vec::new(),
             startup_overheads: Vec::new(),
+            collection_samples: Vec::new(),
             junit_xmls: Vec::new(),
             coverage_files: Vec::new(),
         }
@@ -259,6 +266,7 @@ impl RunAccumulator {
             }
             self.worker_startups.extend(sr.worker_startups);
             self.startup_overheads.extend(sr.startup_overheads);
+            self.collection_samples.extend(sr.collection_samples);
         }
         self.junit_xmls.extend(sr.junit_xmls);
         self.coverage_files.extend(sr.coverage_files);
@@ -333,6 +341,13 @@ where
             python_cmd: cmd,
             script_path: path,
         });
+    let mut affinity_by_file: std::collections::HashMap<&str, &[String]> =
+        std::collections::HashMap::new();
+    for unit in &plan.work_units {
+        affinity_by_file
+            .entry(target_file_key(&unit.target))
+            .or_insert(unit.affinity_imports.as_slice());
+    }
     let ctx = RunContext {
         config,
         temp_dir: temp_dir.path(),
@@ -340,6 +355,7 @@ where
         cancel,
         abort: &fail_fast_triggered,
         static_plugin,
+        affinity_by_file: (!affinity_by_file.is_empty()).then_some(&affinity_by_file),
     };
 
     if parallel_count > 0 {
@@ -454,6 +470,7 @@ where
         updated_test_timings: acc.updated_test_timings,
         worker_startups: acc.worker_startups,
         startup_overheads: acc.startup_overheads,
+        collection_samples: acc.collection_samples,
     })
 }
 
@@ -599,6 +616,7 @@ fn run_shard_process(
     let mut file_durations = BTreeMap::new();
     let mut test_durations = BTreeMap::new();
     let mut startup_overheads = Vec::new();
+    let mut collection_samples = Vec::new();
     let mut junit_xmls = Vec::new();
     let mut coverage_files = Vec::new();
     let mut aborted = false;
@@ -697,6 +715,7 @@ fn run_shard_process(
 
         let mut used_plugin_timings = false;
         if let Some(payload) = timing_payload {
+            let has_plugin_counts = payload.counts.is_some();
             if let Some(counts) = payload.counts {
                 total_counts.merge(&counts);
             } else {
@@ -721,6 +740,28 @@ fn run_shard_process(
                     }
                     for (k, v) in chunk_tests_dur {
                         *test_durations.entry(k).or_insert(0.0) += v;
+                    }
+                }
+                if has_plugin_counts {
+                    if let Some(affinity_map) = ctx.affinity_by_file {
+                        if !chunk_files.is_empty()
+                            && chunk_files
+                                .iter()
+                                .all(|t| affinity_map.contains_key(target_file_key(t)))
+                        {
+                            let mut imports: Vec<String> = Vec::new();
+                            for t in chunk_files {
+                                if let Some(&imps) = affinity_map.get(target_file_key(t)) {
+                                    imports.extend(imps.iter().cloned());
+                                }
+                            }
+                            imports.sort_unstable();
+                            imports.dedup();
+                            collection_samples.push(CollectionSample {
+                                imports,
+                                secs: payload.collection_secs,
+                            });
+                        }
                     }
                 }
             }
@@ -764,6 +805,7 @@ fn run_shard_process(
         file_durations.clear();
         test_durations.clear();
         startup_overheads.clear();
+        collection_samples.clear();
     }
 
     Ok(ShardResult {
@@ -778,6 +820,7 @@ fn run_shard_process(
         test_durations,
         worker_startups: Vec::new(),
         startup_overheads,
+        collection_samples,
         junit_xmls,
         coverage_files,
     })
@@ -944,12 +987,14 @@ exit "$EXIT_CODE"
                     id: 0,
                     files: vec!["tests/test_a.py".to_string()],
                     estimated_secs: 1.0,
+                    import_overhead_secs: 0.0,
                     affinity_groups: vec![],
                 },
                 Bucket {
                     id: 1,
                     files: vec!["tests/test_fail.py".to_string()],
                     estimated_secs: 1.0,
+                    import_overhead_secs: 0.0,
                     affinity_groups: vec![],
                 },
             ],
@@ -1016,6 +1061,7 @@ exit "$EXIT_CODE"
             cancel: &cancel,
             abort: &abort,
             static_plugin: None,
+            affinity_by_file: None,
         };
 
         // Force 1 file per chunk with a tiny command-line budget.
@@ -1057,6 +1103,7 @@ exit "$EXIT_CODE"
             cancel: &cancel,
             abort: &abort,
             static_plugin: None,
+            affinity_by_file: None,
         };
 
         let sr = run_shard_process("shard-0".to_string(), "0", 1, &files, &junit_path, &ctx)
@@ -1080,6 +1127,7 @@ exit "$EXIT_CODE"
                 id: 0,
                 files: vec!["tests/test_a.py".to_string()],
                 estimated_secs: 1.0,
+                import_overhead_secs: 0.0,
                 affinity_groups: vec![],
             }],
             work_units: vec![],
@@ -1131,12 +1179,14 @@ exit "$EXIT_CODE"
                     id: 0,
                     files: vec!["tests/test_a.py".to_string()],
                     estimated_secs: 1.0,
+                    import_overhead_secs: 0.0,
                     affinity_groups: vec![],
                 },
                 Bucket {
                     id: 1,
                     files: vec!["tests/test_fail.py".to_string()],
                     estimated_secs: 1.0,
+                    import_overhead_secs: 0.0,
                     affinity_groups: vec![],
                 },
             ],
@@ -1276,12 +1326,14 @@ def main(args):
                         "tests/test_hang_until_aborted.py".to_string(),
                     ],
                     estimated_secs: 40.0,
+                    import_overhead_secs: 0.0,
                     affinity_groups: vec![],
                 },
                 Bucket {
                     id: 1,
                     files: vec!["tests/test_fail_after_pass.py".to_string()],
                     estimated_secs: 20.0,
+                    import_overhead_secs: 0.0,
                     affinity_groups: vec![],
                 },
             ],
@@ -1405,12 +1457,14 @@ def main(args):
                         "tests/test_never_run.py".to_string(),
                     ],
                     estimated_secs: 40.0,
+                    import_overhead_secs: 0.0,
                     affinity_groups: vec![],
                 },
                 Bucket {
                     id: 1,
                     files: vec!["tests/test_fail_fast.py".to_string()],
                     estimated_secs: 20.0,
+                    import_overhead_secs: 0.0,
                     affinity_groups: vec![],
                 },
             ],
@@ -1465,6 +1519,7 @@ def main(args):
             test_durations: BTreeMap::from([("tests/test_a.py::test_1".to_string(), 0.5)]),
             worker_startups: vec![0.15],
             startup_overheads: vec![0.1],
+            collection_samples: Vec::new(),
             junit_xmls: vec!["<testsuite/>".to_string()],
             coverage_files: vec![PathBuf::from("cov-0")],
         });
@@ -1483,6 +1538,10 @@ def main(args):
             test_durations: BTreeMap::from([("tests/test_b.py::test_2".to_string(), 0.4)]),
             worker_startups: vec![0.25],
             startup_overheads: vec![0.2],
+            collection_samples: vec![CollectionSample {
+                imports: vec!["pandas".to_string()],
+                secs: 1.0,
+            }],
             junit_xmls: vec!["<testsuite/>".to_string()],
             coverage_files: vec![PathBuf::from("cov-1")],
         });
@@ -1494,6 +1553,7 @@ def main(args):
         assert!(!acc.updated_timings.contains_key("tests/test_b.py"));
         assert_eq!(acc.worker_startups, vec![0.15]);
         assert_eq!(acc.startup_overheads, vec![0.1]);
+        assert!(acc.collection_samples.is_empty());
     }
 
     fn make_plan(parallel_workers: usize, unit_count: usize) -> ExecutionPlan {
@@ -1510,6 +1570,7 @@ def main(args):
                 id,
                 files: vec![format!("tests/test_{id}.py")],
                 estimated_secs: 1.0,
+                import_overhead_secs: 0.0,
                 affinity_groups: vec!["pure-unit".to_string()],
             })
             .collect();
@@ -1587,12 +1648,14 @@ def main(args):
                     id: 0,
                     files: vec!["tests/test_hang.py".to_string()],
                     estimated_secs: 30.0,
+                    import_overhead_secs: 0.0,
                     affinity_groups: vec![],
                 },
                 Bucket {
                     id: 1,
                     files: vec!["tests/test_bad\0name.py".to_string()],
                     estimated_secs: 1.0,
+                    import_overhead_secs: 0.0,
                     affinity_groups: vec![],
                 },
             ],
@@ -1666,12 +1729,14 @@ def main(args):
                         "tests/test_never_run.py".to_string(),
                     ],
                     estimated_secs: 40.0,
+                    import_overhead_secs: 0.0,
                     affinity_groups: vec![],
                 },
                 Bucket {
                     id: 1,
                     files: vec!["tests/test_crash.py".to_string()],
                     estimated_secs: 20.0,
+                    import_overhead_secs: 0.0,
                     affinity_groups: vec![],
                 },
             ],
@@ -1743,9 +1808,15 @@ def main(args, plugins=None):
                 id: 0,
                 files: vec!["tests/test_a.py".to_string()],
                 estimated_secs: 0.3,
+                import_overhead_secs: 0.0,
                 affinity_groups: vec![],
             }],
-            work_units: vec![],
+            work_units: vec![crate::planner::WorkUnit {
+                target: "tests/test_a.py".to_string(),
+                estimated_secs: 0.3,
+                affinity_imports: vec!["pandas".to_string()],
+                conftest_dir: String::new(),
+            }],
             serial_files: vec![],
             split_files: 0,
             split_test_count: 0,
@@ -1771,5 +1842,7 @@ def main(args, plugins=None):
         assert!((summary.updated_timings["tests/test_a.py"] - 0.30).abs() < 1e-6);
         assert!((summary.updated_test_timings["tests/test_a.py::test_one"] - 0.25).abs() < 1e-6);
         assert!(!summary.startup_overheads.is_empty());
+        assert_eq!(summary.collection_samples.len(), 1);
+        assert_eq!(summary.collection_samples[0].imports, vec!["pandas"]);
     }
 }
