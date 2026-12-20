@@ -21,6 +21,7 @@ from real_repos.runner import (  # noqa: E402
     _inspect_cache,
     _parse_counts_from_text,
     _parse_fast_run_telemetry,
+    _run_with_repeats,
     _strip_internal_fields,
 )
 
@@ -206,6 +207,96 @@ class TestTelemetryAndSetup(unittest.TestCase):
             self.assertEqual(res["exit_code"], 0)
             self.assertTrue(res["not_warm"])
             self.assertIn("hello_bench", Path(res["log_file"]).read_text(encoding="utf-8"))
+
+    def test_execute_step_captures_process_tree_ram_and_cpu(self) -> None:
+        # Spawn a parent Python process that spawns a child allocating ~32 MiB
+        # and burning a small amount of CPU so Job Object / tree accounting is exercised.
+        child_code = (
+            "buf = bytearray(32 * 1024 * 1024); "
+            "buf[0] = 1; buf[-1] = 2; "
+            "s = sum(i * i for i in range(200000)); "
+            "import time; time.sleep(0.15); "
+            "print(len(buf), s)"
+        )
+        parent_code = (
+            "import subprocess, sys; "
+            f"subprocess.run([sys.executable, '-c', {child_code!r}], check=True)"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            res = _execute_step(
+                "ram_cpu_probe",
+                [sys.executable, "-c", parent_code],
+                cwd=d,
+                timeout_secs=30.0,
+                log_dir=d / "logs",
+            )
+            self.assertEqual(res["exit_code"], 0)
+            self.assertIsNotNone(res["peak_ram_mb"])
+            self.assertGreaterEqual(res["peak_ram_mb"], 25.0)
+            self.assertIsNotNone(res["proc_cpu_seconds"])
+            self.assertGreater(res["proc_cpu_seconds"], 0.0)
+            self.assertIsNotNone(res["proc_user_seconds"])
+            self.assertIsNotNone(res["proc_kernel_seconds"])
+            self.assertIsNotNone(res["proc_cpu_avg_cores"])
+            self.assertIsNotNone(res["proc_metrics_source"])
+
+            rep = _run_with_repeats(
+                "ram_cpu_repeat",
+                lambda _jp: [sys.executable, "-c", "sum(range(50000))"],
+                repeat=2,
+                cwd=d,
+                timeout_secs=30.0,
+                log_dir=d / "logs",
+            )
+            self.assertEqual(rep["exit_code"], 0)
+            self.assertEqual(len(rep["repeat_stats"]["peak_ram_mb_runs"]), 2)
+            self.assertEqual(len(rep["repeat_stats"]["proc_cpu_runs"]), 2)
+            self.assertIsNotNone(rep["peak_ram_mb"])
+            self.assertIsNotNone(rep["proc_cpu_seconds"])
+
+    def test_report_and_compare_render_proc_cpu_and_peak_ram(self) -> None:
+        rec_a = {
+            "repo": {"slug": "org/repo", "short_sha": "aaa", "branch": "main"},
+            "env": {"timestamp_utc": "2026-01-01T00:00:00+00:00", "power": {}, "cpu": {}, "memory": {}},
+            "venv": {"versions": {"python": "3.13", "pytest": "9.0.0"}},
+            "config": {"verify_junit": True, "binaries": []},
+            "results": [
+                {
+                    "label": "pytest (sequential)",
+                    "kind": "baseline",
+                    "exit_code": 0,
+                    "wall_seconds": 10.0,
+                    "speedup_vs_seq": 1.0,
+                    "cpu_avg_pct": 25.0,
+                    "cpu_peak_pct": 40.0,
+                    "proc_cpu_seconds": 9.5,
+                    "proc_cpu_avg_cores": 0.95,
+                    "peak_ram_mb": 200.0,
+                    "counts": {"passed": 10},
+                    "count_match": True,
+                }
+            ],
+        }
+        rec_b = {
+            **rec_a,
+            "results": [
+                {
+                    **rec_a["results"][0],
+                    "wall_seconds": 8.0,
+                    "peak_ram_mb": 160.0,
+                }
+            ],
+        }
+        md = render_markdown_report(rec_a, redact=False)
+        self.assertIn("Proc CPU (s / cores)", md)
+        self.assertIn("Peak RAM", md)
+        self.assertIn("9.50s (0.95c)", md)
+        self.assertIn("200.0 MB", md)
+
+        cmp_out = compare_runs(rec_a, rec_b)
+        self.assertIn("Peak RAM (A->B)", cmp_out)
+        self.assertIn("200->160MB (-20.0%)", cmp_out)
 
     def test_resolve_dependency_groups_with_include_and_cycle(self) -> None:
         with tempfile.TemporaryDirectory() as td:

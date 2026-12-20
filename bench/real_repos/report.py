@@ -123,8 +123,8 @@ def render_markdown_report(record: dict[str, Any], *, redact: bool = True) -> st
                 "",
                 "## Results",
                 "",
-                "| Step | Wall (s) | Speedup | Exit | CPU avg/peak | Counts | Parity | Flags |",
-                "| --- | ---: | ---: | ---: | ---: | --- | :---: | --- |",
+                "| Step | Wall (s) | Speedup | Exit | Sys CPU avg/peak | Proc CPU (s / cores) | Peak RAM | Counts | Parity | Flags |",
+                "| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | :---: | --- |",
             ]
         )
         for r in results:
@@ -134,6 +134,16 @@ def render_markdown_report(record: dict[str, Any], *, redact: bool = True) -> st
                 if r.get("cpu_avg_pct") is not None
                 else "-"
             )
+            if r.get("proc_cpu_seconds") is not None:
+                cores = r.get("proc_cpu_avg_cores")
+                proc_cpu = (
+                    f"{r['proc_cpu_seconds']:.2f}s ({cores:.2f}c)"
+                    if cores is not None
+                    else f"{r['proc_cpu_seconds']:.2f}s"
+                )
+            else:
+                proc_cpu = "-"
+            peak_ram = f"{r['peak_ram_mb']:.1f} MB" if r.get("peak_ram_mb") is not None else "-"
             match_val = r.get("count_match")
             if r.get("baseline_flaky"):
                 parity = "FLAKY"
@@ -166,7 +176,7 @@ def render_markdown_report(record: dict[str, Any], *, redact: bool = True) -> st
                 )
             exit_str = str(r.get("exit_code"))
             lines.append(
-                f"| {r['label']} | {r['wall_seconds']:.2f} | {speedup} | {exit_str} | {cpu} | {_fmt_counts(r.get('counts'))} | {parity} | {', '.join(flags) or '-'} |"
+                f"| {r['label']} | {r['wall_seconds']:.2f} | {speedup} | {exit_str} | {cpu} | {proc_cpu} | {peak_ram} | {_fmt_counts(r.get('counts'))} | {parity} | {', '.join(flags) or '-'} |"
             )
 
         sched_rows: list[str] = []
@@ -422,8 +432,18 @@ def compare_runs(run_a: dict[str, Any], run_b: dict[str, Any]) -> str:
     map_b = {_normalize_step_key(s): s for s in run_b.get("results", [])}
     keys = list(dict.fromkeys([*map_a.keys(), *map_b.keys()]))
 
-    lines.extend(["", f"{'Step':<48} {'A (s)':>8} {'B (s)':>8} {'Delta':>10} {'Change':>9}  Status"])
-    lines.append("-" * 98)
+    has_ram = any(
+        (s.get("peak_ram_mb") is not None)
+        for s in [*map_a.values(), *map_b.values()]
+    )
+    if has_ram:
+        lines.extend(
+            ["", f"{'Step':<48} {'A (s)':>8} {'B (s)':>8} {'Delta':>10} {'Change':>9} {'Peak RAM (A->B)':>24}  Status"]
+        )
+        lines.append("-" * 124)
+    else:
+        lines.extend(["", f"{'Step':<48} {'A (s)':>8} {'B (s)':>8} {'Delta':>10} {'Change':>9}  Status"])
+        lines.append("-" * 98)
     for k in keys:
         sa = map_a.get(k)
         sb = map_b.get(k)
@@ -439,6 +459,20 @@ def compare_runs(run_a: dict[str, Any], run_b: dict[str, Any]) -> str:
         else:
             delta_str = "-"
             pct_str = "-"
+        ram_str = ""
+        if has_ram:
+            ra = sa.get("peak_ram_mb") if sa else None
+            rb = sb.get("peak_ram_mb") if sb else None
+            if ra is not None and rb is not None and ra > 0:
+                ram_pct = ((rb - ra) / ra) * 100.0
+                ram_cell = f"{ra:.0f}->{rb:.0f}MB ({ram_pct:+.1f}%)"
+            elif ra is not None:
+                ram_cell = f"{ra:.0f}->-MB"
+            elif rb is not None:
+                ram_cell = f"->{rb:.0f}MB"
+            else:
+                ram_cell = "-"
+            ram_str = f" {ram_cell:>24}"
         ea = sa.get("exit_code") if sa else "-"
         eb = sb.get("exit_code") if sb else "-"
         status = f"exit {ea}->{eb}"
@@ -452,6 +486,6 @@ def compare_runs(run_a: dict[str, Any], run_b: dict[str, Any]) -> str:
             status += " [B crash]"
         if sa and sb and sa.get("counts") != sb.get("counts"):
             status += " [counts differ]"
-        lines.append(f"{k:<48} {ta_str:>8} {tb_str:>8} {delta_str:>10} {pct_str:>9}  {status}")
+        lines.append(f"{k:<48} {ta_str:>8} {tb_str:>8} {delta_str:>10} {pct_str:>9}{ram_str}  {status}")
 
     return "\n".join(lines)
