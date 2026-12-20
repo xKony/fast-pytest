@@ -21,7 +21,8 @@ use crate::reports::{
 use crate::scheduler::{select_serial_bucket, SchedulerMode};
 use crate::worker::{
     parse_timing_payload_json, record_filtered_durations, resolve_python_worker_cmd,
-    run_dynamic_pool, run_static_bucket_warm, write_worker_script, PythonWorkerCmd, WarmWorker,
+    run_dynamic_pool, run_static_bucket_warm, write_worker_script, DynamicPoolOptions,
+    PythonWorkerCmd, WarmWorker,
 };
 
 /// Outcome of checking whether dynamic work-stealing can run for a plan and pytest command.
@@ -416,7 +417,10 @@ where
                     parallel_count,
                     py_cmd,
                     script,
-                    serial_imports_opt,
+                    DynamicPoolOptions {
+                        serial_imports: serial_imports_opt,
+                        enable_cold_calibration: plan.has_cold_estimates,
+                    },
                     ctx_ref,
                     &mut on_shard_finish,
                 );
@@ -1233,6 +1237,7 @@ exit "$EXIT_CODE"
             serial_affinity_imports: Vec::new(),
             split_files: 0,
             split_test_count: 0,
+            has_cold_estimates: false,
         };
         let config = RunConfig {
             root: tmp.path().to_path_buf(),
@@ -1369,6 +1374,7 @@ exit "$EXIT_CODE"
             serial_affinity_imports: Vec::new(),
             split_files: 0,
             split_test_count: 0,
+            has_cold_estimates: false,
         };
         let config = RunConfig {
             root: tmp.path().to_path_buf(),
@@ -1442,6 +1448,7 @@ exit "$EXIT_CODE"
             serial_affinity_imports: Vec::new(),
             split_files: 0,
             split_test_count: 0,
+            has_cold_estimates: false,
         };
         let config = RunConfig {
             root: tmp.path().to_path_buf(),
@@ -1595,6 +1602,7 @@ def main(args):
             serial_affinity_imports: vec![],
             split_files: 0,
             split_test_count: 0,
+            has_cold_estimates: false,
         };
         let config = RunConfig {
             root: tmp.path().to_path_buf(),
@@ -1728,6 +1736,7 @@ def main(args):
             serial_affinity_imports: vec![],
             split_files: 0,
             split_test_count: 0,
+            has_cold_estimates: false,
         };
         let config = RunConfig {
             root: tmp.path().to_path_buf(),
@@ -1834,6 +1843,7 @@ def main(args):
             serial_affinity_imports: Vec::new(),
             split_files: 0,
             split_test_count: 0,
+            has_cold_estimates: false,
         }
     }
 
@@ -1922,6 +1932,7 @@ def main(args):
             serial_affinity_imports: vec![],
             split_files: 0,
             split_test_count: 0,
+            has_cold_estimates: false,
         };
         let config = RunConfig {
             root: tmp.path().to_path_buf(),
@@ -2009,6 +2020,7 @@ def main(args):
             serial_affinity_imports: vec![],
             split_files: 0,
             split_test_count: 0,
+            has_cold_estimates: false,
         };
         let config = RunConfig {
             root: tmp.path().to_path_buf(),
@@ -2083,6 +2095,7 @@ def main(args, plugins=None):
             serial_affinity_imports: vec![],
             split_files: 0,
             split_test_count: 0,
+            has_cold_estimates: false,
         };
         let config = RunConfig {
             root: tmp.path().to_path_buf(),
@@ -2212,6 +2225,7 @@ def main(args, plugins=None):
             ],
             split_files: 0,
             split_test_count: 0,
+            has_cold_estimates: false,
         };
         let config = RunConfig {
             root: tmp.path().to_path_buf(),
@@ -2340,6 +2354,7 @@ def main(args, plugins=None):
             serial_affinity_imports: vec!["openpyxl".to_string()],
             split_files: 0,
             split_test_count: 0,
+            has_cold_estimates: false,
         };
         let config = RunConfig {
             root: tmp.path().to_path_buf(),
@@ -2458,6 +2473,7 @@ def main(args, plugins=None):
             serial_affinity_imports: vec![],
             split_files: 0,
             split_test_count: 0,
+            has_cold_estimates: false,
         };
         let config = RunConfig {
             root: tmp.path().to_path_buf(),

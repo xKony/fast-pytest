@@ -1086,28 +1086,39 @@ pub(crate) struct DynamicPoolOutcome {
     pub serial_worker: Option<WarmWorker>,
 }
 
-/// Run `work_units` across `worker_count` persistent warm Python workers pulling from a
-/// shared LPT + import-affinity work-stealing queue.
+/// Configuration options for [`run_dynamic_pool`].
+pub(crate) struct DynamicPoolOptions<'a> {
+    pub(crate) serial_imports: Option<&'a HashSet<&'a str>>,
+    pub(crate) enable_cold_calibration: bool,
+}
+
+/// Run `work_units` across up to `worker_count` persistent Python worker processes pulling
+/// affinity-matched batches from a shared LPT + import-affinity work-stealing queue.
 ///
-/// When `serial_imports` is `Some`, one started worker whose warmed imports best overlap
-/// the serial lane is kept alive and returned after all sibling workers have exited.
+/// When `options.serial_imports` is `Some`, one started worker whose warmed imports best
+/// overlap the serial lane is kept alive and returned after all sibling workers have exited.
 pub(crate) fn run_dynamic_pool<F>(
     work_units: &[WorkUnit],
     worker_count: usize,
     python_cmd: &PythonWorkerCmd,
     script_path: &Path,
-    serial_imports: Option<&HashSet<&str>>,
+    options: DynamicPoolOptions<'_>,
     ctx: &RunContext<'_>,
     mut on_worker_finish: F,
 ) -> Result<DynamicPoolOutcome, String>
 where
     F: FnMut(&ShardResult),
 {
-    let queue = Mutex::new(WorkQueue::new_with_serial_imports(
+    let enable_cold_calibration = options.enable_cold_calibration;
+    let mut work_queue = WorkQueue::new_with_serial_imports(
         work_units.to_vec(),
         worker_count,
-        serial_imports,
-    ));
+        options.serial_imports,
+    );
+    if enable_cold_calibration {
+        work_queue.enable_cold_calibration();
+    }
+    let queue = Mutex::new(work_queue);
     let mut results = Vec::with_capacity(worker_count);
     let mut failed_files = HashSet::new();
     let mut serial_worker: Option<WarmWorker> = None;
@@ -1124,6 +1135,7 @@ where
                     worker_id,
                     worker_count,
                     queue_ref,
+                    enable_cold_calibration,
                     python_cmd,
                     script_path,
                     ctx,
@@ -1190,6 +1202,7 @@ fn run_persistent_worker(
     worker_id: usize,
     worker_count: usize,
     queue: &Mutex<WorkQueue>,
+    enable_cold_calibration: bool,
     python_cmd: &PythonWorkerCmd,
     script_path: &Path,
     ctx: &RunContext<'_>,
@@ -1303,6 +1316,8 @@ fn run_persistent_worker(
         }
         batch_new_imports.sort_unstable();
         batch_new_imports.dedup();
+        let batch_estimated_sum: f64 = batch.iter().map(|u| u.estimated_secs).sum();
+        let batch_is_pure = batch.iter().all(|u| u.affinity_imports.is_empty());
         let batch_targets: Vec<String> = batch.into_iter().map(|u| u.target).collect();
         let current_seq = batch_seq;
         batch_seq += 1;
@@ -1403,13 +1418,23 @@ fn run_persistent_worker(
         if unit_outcome != RunOutcome::Passed {
             mark_failed_batch(&mut failed_files, &batch_targets);
         } else if config.record_timings {
-            if current_seq > 0 && batch_new_imports.is_empty() && had_plugin_payload {
+            let need_overhead = current_seq > 0 && batch_new_imports.is_empty();
+            if had_plugin_payload && (need_overhead || enable_cold_calibration) {
                 let (testcase_sum, matched) =
                     sum_matching_file_durations(&batch_targets, &done.file_durations);
                 if matched {
-                    let warm_overhead = (done.elapsed_secs - testcase_sum).max(0.0);
                     if let Ok(mut guard) = queue.lock() {
-                        guard.record_batch_overhead(warm_overhead);
+                        if need_overhead {
+                            let warm_overhead = (done.elapsed_secs - testcase_sum).max(0.0);
+                            guard.record_batch_overhead(warm_overhead);
+                        }
+                        if enable_cold_calibration {
+                            guard.record_cold_duration_sample(
+                                batch_is_pure,
+                                batch_estimated_sum,
+                                testcase_sum,
+                            );
+                        }
                     }
                 }
             }

@@ -1181,6 +1181,7 @@ pytest = "python -m pytest"
             serial_affinity_imports: Vec::new(),
             split_files: 0,
             split_test_count: 0,
+            has_cold_estimates: false,
         }
     }
 

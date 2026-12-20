@@ -597,6 +597,9 @@ pub struct ExecutionPlan {
     pub split_files: usize,
     /// Total number of individual pytest node IDs produced by splitting.
     pub split_test_count: usize,
+    /// True when parallel work units used cold (uncached) duration estimates, enabling
+    /// online calibration inside `WorkQueue` as early batches complete.
+    pub has_cold_estimates: bool,
 }
 
 /// Build a balanced, overlap-aware import-affinity execution plan with default splitting options.
@@ -679,8 +682,13 @@ fn build_plan_internal<'a>(
             serial_affinity_imports,
             split_files: 0,
             split_test_count: 0,
+            has_cold_estimates: false,
         };
     }
+
+    let has_cold_estimates = parallel_tests
+        .iter()
+        .all(|(t, _)| !cache.contains_key(&t.key));
 
     let requested_workers = max_jobs.max(1);
     let total_est: f64 = parallel_tests.iter().map(|(_, est)| *est).sum();
@@ -752,6 +760,7 @@ fn build_plan_internal<'a>(
         serial_affinity_imports,
         split_files,
         split_test_count,
+        has_cold_estimates,
     }
 }
 
@@ -1264,8 +1273,13 @@ fn estimate_file_duration(test: &TestFile, cache: &TimingCache) -> f64 {
     if let Some(&secs) = cache.get(&test.key) {
         return secs.max(0.05);
     }
-    // Cold-start heuristic: files with more third-party imports tend to have higher startup/test cost.
-    1.0 + (test.affinity_imports.len() as f64) * 0.25
+    // Cold-start heuristic: pure-unit files typically complete in tens of milliseconds,
+    // while files with third-party imports tend to have higher startup/test cost.
+    if test.affinity_imports.is_empty() {
+        0.05
+    } else {
+        0.15 + (test.affinity_imports.len() as f64) * 0.15
+    }
 }
 
 #[cfg(test)]
@@ -1470,6 +1484,26 @@ mod tests {
         let unix = choose_worker_count(&tests, &empty, None, 16, false);
         assert_eq!(unix.jobs, 8);
         assert_eq!(unix.source, JobsSource::ColdDefault);
+    }
+
+    #[test]
+    fn estimate_file_duration_should_use_realistic_cold_defaults_and_flag_cold_plan() {
+        let empty = TimingCache::new();
+        let pure = make_test("tests/test_pure.py", &[], "", false);
+        let one_imp = make_test("tests/test_one.py", &["polars"], "", false);
+        let two_imp = make_test("tests/test_two.py", &["pandas", "openpyxl"], "", false);
+
+        assert!((estimate_file_duration(&pure, &empty) - 0.05).abs() < 1e-9);
+        assert!((estimate_file_duration(&one_imp, &empty) - 0.30).abs() < 1e-9);
+        assert!((estimate_file_duration(&two_imp, &empty) - 0.45).abs() < 1e-9);
+
+        let cold_plan = build_plan(&[pure.clone(), one_imp], &empty, 2);
+        assert!(cold_plan.has_cold_estimates);
+
+        let mut warm_cache = TimingCache::new();
+        warm_cache.insert(pure.key.clone(), 0.2);
+        let warm_plan = build_plan(&[pure], &warm_cache, 2);
+        assert!(!warm_plan.has_cold_estimates);
     }
 
     #[test]
