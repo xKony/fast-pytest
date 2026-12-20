@@ -1,0 +1,139 @@
+# Changelog
+
+All notable changes to `fast-pytest` are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.2.4] - 2026-12-20
+
+### Added
+- Live terminal progress indicator (`src/progress.rs`) shown on interactive TTYs during parallel runs (#88).
+- Process-tree CPU time and peak RAM tracking in the benchmark runner.
+- Documentation set in `docs/` covering CLI & config reference, building & testing, architecture, and dependency policy (#100).
+- Top-level `CHANGELOG.md` and synced GitHub Release notes for `v0.1.0`–`v0.2.4` (#99).
+
+### Changed
+- Updated `CONTRIBUTING.md` with maintainer roles, GitHub Issues reporting link, and test policy covering unit and E2E suites (#101).
+- Linked `docs/`, `CONTRIBUTING.md`, `CHANGELOG.md`, and GitHub Issues from `README.md` (#100, #101).
+
+### Fixed
+- Eliminated terminal cursor flicker and frame tearing in the progress indicator.
+
+### Performance
+- Cached directory listings and miss probes in `LocalModuleResolver` during discovery.
+- Interned packing metadata, hoisted IDF weights, and shared `affinity_imports` in the planner (#96, #75).
+
+### Security
+- Pinned `--repo` and `--signer-workflow` in `gh attestation verify` commands in `SECURITY.md` and `README.md` (#102).
+- Added a trust-boundary and security assessment table to `SECURITY.md` (#102).
+- Added `.env`, `.env.*`, `*.pem`, and `*.key` to `.gitignore` as defense in depth (#102).
+- No security vulnerabilities fixed in this release.
+
+## [0.2.3] - 2026-12-20
+
+### Added
+- Reusable real-repo benchmark orchestrator (`bench/real_repos`) with per-test parity, cache, and telemetry checks.
+
+### Fixed
+- Added support for `[tool.pytest]` configuration tables in `pyproject.toml`, `collect_ignore` in `conftest.py`, pytest 9 subtests, and binary worker file descriptors (#83, #84, #85, #86).
+
+### Security
+- No security vulnerabilities fixed in this release.
+
+## [0.2.2] - 2026-12-20
+
+### Fixed
+- Fixed import-cost regression and isolated heavy import families across planner and scheduler (#68, #69).
+- Propagated file read errors in `--changed` mode instead of silently dropping files (#78).
+- Honored configured `fail_under` in coverage reports and aborted the dynamic pool on GUI lane errors (#72, #73).
+- Decoded UTF-16 surrogates in cache/worker JSON and handled bundled short flags (#58, #59).
+- Isolated live-display GUI tests in a dedicated concurrent `gui` lane.
+- Extended Windows job-object grandchild PID wait timeout in tests (#66).
+
+### Performance
+- Indexed `WorkQueue`, credited warm imports, and calibrated cold duration estimates (#71).
+- Reused a warm shard worker for the serial lane in static mode (#67).
+- Prevented tail batch shredding and reduced redundant I/O and walks in `--changed` and resolver (#49, #50, #53, #70).
+- Reduced hot-path allocations, optimized queue/cache scaling, and tightened Clippy lints with coverage cancellation (#42, #44, #56, #57, #60, #61).
+
+### Security
+- No security vulnerabilities fixed in this release.
+
+## [0.2.1] - 2026-12-19
+
+### Performance
+- Modeled per-library import and collection costs across planner, scheduler, and timing cache.
+- Reused the in-process `_TimingPlugin` in static shards to collect counts and timings without JUnit XML overhead (#31).
+- Propagated transitive third-party imports for import-affinity grouping (#41).
+- Parallelized file reads and unified Python lexing across discovery and `--changed` (#32).
+
+### Fixed
+- Terminated child process trees (Job Object on Windows, process group on Unix) on cancel or abort (#43).
+- Fixed split IDF weights, cutoff, and gain gate in planner and scheduler.
+
+### Security
+- Hardened GitHub Actions workflows with full commit SHA pinning and least-privilege `permissions: {}` defaults.
+- Added OpenSSF Scorecard workflow, Dependabot configuration, and `SECURITY.md` / `CONTRIBUTING.md` policies.
+- No CVEs were reported for prior releases; process-tree termination on abort (#43) prevents orphaned subprocesses.
+
+## [0.2.0] - 2026-12-18
+
+### Added
+- Dynamic work-stealing scheduler with persistent warm Python workers (#15) and guided micro-batching with `--scheduler auto` (default), `--scheduler dynamic|static`, `--dynamic`, and `--static` (#27).
+- Outlier file splitting into individual pytest node IDs with `--no-split` and `--split-threshold` (#13).
+- Auto-tuning for default worker count from cached timings and startup overhead.
+- Expanded `--dry-run` output for dynamic scheduling and static fallback reasons (#23).
+
+### Changed
+- Upgraded GitHub Actions to Node 24-compatible versions.
+- Extracted `process` module, `RunContext`, and `RunAccumulator` helpers (#22).
+
+### Performance
+- Weighted import affinity with IDF (#29).
+- Interned `WorkQueue` affinity metadata with `swap_remove`, optimized batch compatibility checks, and prevented tail starvation (#24, #36).
+- Combined and rendered coverage reports in a single Python process (#35).
+- Ran `git rev-parse`, `git status`, and `git diff` concurrently in `--changed` mode (#34).
+- Used adaptive backoff for child `try_wait` polling (#33).
+
+### Fixed
+- Separated worker startup from static shard overhead (#30).
+- Guarded outlier splitting against scoped ancestor `conftest.py` files (#40).
+- Prevented dropped workers and shard over-packing (#28).
+- Aborted sibling workers on first worker error (#37) and preserved completed units from aborted dynamic workers (#19).
+- Detected `--deselect`, `--ignore`, `--ignore-glob`, and `--stepwise` flags to skip partial cache updates (#39).
+- Preserved Python interpreter for `uv run python -m pytest` (#38).
+- Chunked coverage combine and reused per-worker `COVERAGE_FILE` (#18).
+- Kept `sys.stdout`/`sys.stderr` open across persistent worker units (#17).
+- Avoided UTF-8 char-boundary panics on non-ASCII inputs (#16) and supported single-line JSON in the timing cache parser (#20).
+- Warned on unknown `[tool.fast-pytest]` keys and decoded TOML string escapes (#25).
+
+### Security
+- Validated `--base` refs in `--changed` mode to prevent Git flag injection and reject control characters (#21).
+- Restricted temporary run directories to mode `0o700` on Unix (#26).
+- No CVEs were reported for prior releases.
+
+## [0.1.0] - 2026-12-17
+
+### Added
+- Initial release of `fast-pytest`, a zero-dependency Rust CLI for parallel `pytest` execution.
+- Rust static test discovery honoring `testpaths` and `norecursedirs` across `pytest.ini`, `pyproject.toml`, `tox.ini`, and `setup.cfg`.
+- Overlap-aware Longest Processing Time (LPT) sharding grouped by nearest `conftest.py` and third-party imports.
+- Atomic `.fast-pytest-cache.json` timing cache with filtering/failure guards.
+- `@pytest.mark.serial` and `--serial-pattern` dedicated serial lane.
+- `--changed` and `--base <REF>` selection tracing Python imports and non-Python fixture/reference files (`.xlsx`, `.csv`, `.json`, etc.).
+- Merged `--junitxml` reports, `COVERAGE_FILE` isolation/combining, `-x` / `--exitfirst` / `--maxfail=1` cross-shard cancellation, and clean handling of exit code `5`.
+- PyPI packaging via `maturin`, GitHub Releases workflow, and `--version` / `--flag=value` CLI support.
+- Real-world repo, synthetic, and 1,000-test Excel benchmark suites.
+
+### Security
+- Initial release; no security vulnerabilities fixed in this release.
+
+[Unreleased]: https://github.com/xKony/fast-pytest/compare/v0.2.4...HEAD
+[0.2.4]: https://github.com/xKony/fast-pytest/compare/v0.2.3...v0.2.4
+[0.2.3]: https://github.com/xKony/fast-pytest/compare/v0.2.2...v0.2.3
+[0.2.2]: https://github.com/xKony/fast-pytest/compare/v0.2.1...v0.2.2
+[0.2.1]: https://github.com/xKony/fast-pytest/compare/v0.2.0...v0.2.1
+[0.2.0]: https://github.com/xKony/fast-pytest/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/xKony/fast-pytest/releases/tag/v0.1.0

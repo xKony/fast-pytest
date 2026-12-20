@@ -14,6 +14,7 @@ use crate::planner::{Bucket, ExecutionPlan};
 use crate::process::{
     append_output, cancel_flag, install_signal_handler, run_child_cancellable, TempDir,
 };
+use crate::progress::{LiveCounts, ProgressReporter};
 use crate::reports::{
     finalize_coverage, parse_pytest_summary_counts, write_merged_junit_xml, CoverageConfig,
     TestCounts,
@@ -226,6 +227,7 @@ pub(crate) struct RunContext<'a> {
     pub static_plugin: Option<StaticPlugin<'a>>,
     pub affinity_by_file: Option<&'a std::collections::HashMap<&'a str, &'a [String]>>,
     pub serial_affinity_imports: Option<&'a [String]>,
+    pub progress: Option<&'a ProgressReporter>,
 }
 
 /// Accumulates outcomes, test counts, timings, and report artifacts across all shards.
@@ -300,6 +302,7 @@ pub fn run_plan<F>(
     plan: &ExecutionPlan,
     config: &RunConfig,
     dynamic_dispatch: Option<&DynamicDispatch>,
+    progress: Option<&ProgressReporter>,
     on_shard_finish: F,
 ) -> Result<RunSummary, String>
 where
@@ -311,22 +314,47 @@ where
         Some(DynamicDispatch::Fallback("non-Python pytest command")) => Some(None),
         _ => None,
     };
-    run_plan_with_options(
+    run_plan_inner(
         plan,
         config,
         MAX_CMDLINE_LEN,
         cancel_flag(),
         pre_resolved_python,
+        progress,
         on_shard_finish,
     )
 }
 
+#[cfg(test)]
 fn run_plan_with_options<F>(
     plan: &ExecutionPlan,
     config: &RunConfig,
     max_cmdline_len: usize,
     cancel: &AtomicBool,
     pre_resolved_python: Option<Option<PythonWorkerCmd>>,
+    on_shard_finish: F,
+) -> Result<RunSummary, String>
+where
+    F: FnMut(&ShardResult),
+{
+    run_plan_inner(
+        plan,
+        config,
+        max_cmdline_len,
+        cancel,
+        pre_resolved_python,
+        None,
+        on_shard_finish,
+    )
+}
+
+fn run_plan_inner<F>(
+    plan: &ExecutionPlan,
+    config: &RunConfig,
+    max_cmdline_len: usize,
+    cancel: &AtomicBool,
+    pre_resolved_python: Option<Option<PythonWorkerCmd>>,
+    progress: Option<&ProgressReporter>,
     mut on_shard_finish: F,
 ) -> Result<RunSummary, String>
 where
@@ -363,7 +391,7 @@ where
     for unit in &plan.work_units {
         affinity_by_file
             .entry(target_file_key(&unit.target))
-            .or_insert(unit.affinity_imports.as_slice());
+            .or_insert(&*unit.affinity_imports);
     }
     let ctx = RunContext {
         config,
@@ -375,6 +403,7 @@ where
         affinity_by_file: (!affinity_by_file.is_empty()).then_some(&affinity_by_file),
         serial_affinity_imports: (!plan.serial_files.is_empty())
             .then_some(plan.serial_affinity_imports.as_slice()),
+        progress,
     };
 
     let mut serial_worker: Option<WarmWorker> = None;
@@ -573,6 +602,9 @@ where
     }
 
     if !plan.serial_files.is_empty() && !fail_fast_triggered.load(Ordering::SeqCst) {
+        if let Some(p) = ctx.progress {
+            p.enter_serial(plan.serial_files.len());
+        }
         let serial_junit = temp_dir.path().join("junit-serial.xml");
         let res = if let Some(worker) = serial_worker.take() {
             worker.run_serial(
@@ -602,11 +634,17 @@ where
     acc.drop_failed_timings();
 
     if let Some(ref junit_out) = config.junit_output {
+        if let Some(p) = ctx.progress {
+            p.enter_finalizing("junit");
+        }
         write_merged_junit_xml(&acc.junit_xmls, junit_out)?;
     }
 
     let mut outcome = RunOutcome::aggregate(&acc.outcomes);
     if let Some(ref cov_cfg) = config.coverage {
+        if let Some(p) = ctx.progress {
+            p.enter_finalizing("coverage");
+        }
         let cov_ok = finalize_coverage(
             cov_cfg,
             &acc.coverage_files,
@@ -911,6 +949,15 @@ fn run_shard_process(
         cmd.args(&config.extra_args);
         cmd.args(chunk_files);
 
+        if let Some(p) = ctx.progress {
+            let task_label = match chunk_files {
+                [] => label.clone(),
+                [only] => only.clone(),
+                [first, rest @ ..] => format!("{first} (+{} more)", rest.len()),
+            };
+            p.worker_start_task(&label, &task_label);
+        }
+
         let chunk_start = Instant::now();
         let Some((status, stdout_bytes, stderr_bytes)) =
             run_child_cancellable(&mut cmd, &label, spawn_program, ctx.cancel, ctx.abort)?
@@ -1035,6 +1082,14 @@ fn run_shard_process(
 
     let elapsed = start.elapsed();
     let outcome = RunOutcome::aggregate(&outcomes);
+    if let Some(p) = ctx.progress {
+        let units_done = usize::from(shard_id != "serial" && !aborted);
+        p.worker_finish_task(
+            &label,
+            units_done,
+            LiveCounts::from_test_counts(&total_counts),
+        );
+    }
     if outcome != RunOutcome::Passed || aborted {
         file_durations.clear();
         test_durations.clear();
@@ -1299,6 +1354,7 @@ exit "$EXIT_CODE"
             static_plugin: None,
             affinity_by_file: None,
             serial_affinity_imports: None,
+            progress: None,
         };
 
         // Force 1 file per chunk with a tiny command-line budget.
@@ -1342,6 +1398,7 @@ exit "$EXIT_CODE"
             static_plugin: None,
             affinity_by_file: None,
             serial_affinity_imports: None,
+            progress: None,
         };
 
         let sr = run_shard_process("shard-0".to_string(), "0", 1, &files, &junit_path, &ctx)
@@ -1502,7 +1559,7 @@ exit "$EXIT_CODE"
         crate::planner::WorkUnit {
             target: target.to_string(),
             estimated_secs,
-            affinity_imports: Vec::new(),
+            affinity_imports: std::sync::Arc::from([]),
             conftest_dir: String::new(),
         }
     }
@@ -1822,7 +1879,7 @@ def main(args):
             .map(|i| crate::planner::WorkUnit {
                 target: format!("tests/test_{i}.py"),
                 estimated_secs: 1.0,
-                affinity_imports: Vec::new(),
+                affinity_imports: std::sync::Arc::from([]),
                 conftest_dir: String::new(),
             })
             .collect();
@@ -2087,7 +2144,7 @@ def main(args, plugins=None):
             work_units: vec![crate::planner::WorkUnit {
                 target: "tests/test_a.py".to_string(),
                 estimated_secs: 0.3,
-                affinity_imports: vec!["pandas".to_string()],
+                affinity_imports: std::sync::Arc::from(["pandas".to_string()]),
                 conftest_dir: String::new(),
             }],
             gui_files: vec![],
@@ -2200,19 +2257,25 @@ def main(args, plugins=None):
                 crate::planner::WorkUnit {
                     target: "tests/test_numpy.py".to_string(),
                     estimated_secs: 3.0,
-                    affinity_imports: vec!["numpy".to_string()],
+                    affinity_imports: std::sync::Arc::from(["numpy".to_string()]),
                     conftest_dir: String::new(),
                 },
                 crate::planner::WorkUnit {
                     target: "tests/test_polars_1.py".to_string(),
                     estimated_secs: 2.0,
-                    affinity_imports: vec!["polars".to_string(), "openpyxl".to_string()],
+                    affinity_imports: std::sync::Arc::from([
+                        "polars".to_string(),
+                        "openpyxl".to_string(),
+                    ]),
                     conftest_dir: String::new(),
                 },
                 crate::planner::WorkUnit {
                     target: "tests/test_polars_2.py".to_string(),
                     estimated_secs: 1.0,
-                    affinity_imports: vec!["polars".to_string(), "openpyxl".to_string()],
+                    affinity_imports: std::sync::Arc::from([
+                        "polars".to_string(),
+                        "openpyxl".to_string(),
+                    ]),
                     conftest_dir: String::new(),
                 },
             ],
@@ -2465,7 +2528,7 @@ def main(args, plugins=None):
             work_units: vec![crate::planner::WorkUnit {
                 target: "tests/test_slow.py".to_string(),
                 estimated_secs: 5.0,
-                affinity_imports: vec![],
+                affinity_imports: std::sync::Arc::from([]),
                 conftest_dir: String::new(),
             }],
             gui_files: vec!["tests/test_gui.py".to_string()],

@@ -1096,6 +1096,9 @@ collect_ignore_glob = ["test_glob_*.py"]
         assert "=== test session starts ===" in decoded_fail, decoded_fail
         assert "\n\nplatform " not in decoded_fail, repr(decoded_fail[:400])
         assert "\n\nrootdir: " not in decoded_fail, repr(decoded_fail[:400])
+        # Piped (non-TTY) runs must keep stderr free of interactive spinner/carriage-return noise.
+        assert b"\r" not in raw_fail.stderr, repr(raw_fail.stderr[:400])
+        assert b"PROG " not in raw_fail.stdout, repr(raw_fail.stdout[:400])
 
         print("All E2E tests passed!")
     finally:

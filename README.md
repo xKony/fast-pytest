@@ -99,6 +99,8 @@ fast-pytest --static
 fast-pytest -j 4 -- -q --maxfail=1
 ```
 
+See [docs/](docs/README.md) for the full [CLI & configuration reference](docs/cli.md), [building & testing guide](docs/building.md), [architecture overview](docs/architecture.md), and [dependency policy](docs/dependencies.md).
+
 ## Benchmarks
 
 ### Real-world open-source repos
@@ -169,10 +171,16 @@ Measured on Windows (Python 3.15):
 
 - **Zero third-party Rust dependencies** (`Cargo.lock` contains only `fast-pytest`).
 - **PyPI Trusted Publishing** (OIDC, no stored API tokens) with **PEP 740 / Sigstore provenance attestations**.
-- **Release verification**: SHA-256 checksums (`SHA256SUMS.txt`) and SLSA build provenance attestations (`gh attestation verify fast-pytest-<target>.tar.gz --owner xKony`) for GitHub Release archives.
+- **Release verification**: SHA-256 checksums (`SHA256SUMS.txt`) and SLSA build provenance attestations (`gh attestation verify fast-pytest-<target>.tar.gz --repo xKony/fast-pytest --signer-workflow xKony/fast-pytest/.github/workflows/release.yml`) for GitHub Release archives.
 - **Hardened CI/CD**: full commit SHA-pinned GitHub Actions, least-privilege token permissions, Dependabot, GitHub Code Scanning, and OpenSSF Scorecard.
 
-See [SECURITY.md](SECURITY.md) for supported versions, verification commands, and private vulnerability reporting.
+See [SECURITY.md](SECURITY.md) for supported versions, verification commands, security assessment, and private vulnerability reporting.
+
+## Contributing & Support
+
+- Report bugs or request features on [GitHub Issues](https://github.com/xKony/fast-pytest/issues).
+- Read [CONTRIBUTING.md](CONTRIBUTING.md) for governance, test policy, and PR guidelines.
+- See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 ## License
 

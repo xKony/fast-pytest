@@ -63,6 +63,75 @@ class _WinFileTime(ctypes.Structure):
     ]
 
 
+class _WinJobBasicAccountingInfo(ctypes.Structure):
+    _fields_ = [
+        ("TotalUserTime", ctypes.c_longlong),
+        ("TotalKernelTime", ctypes.c_longlong),
+        ("ThisPeriodTotalUserTime", ctypes.c_longlong),
+        ("ThisPeriodTotalKernelTime", ctypes.c_longlong),
+        ("TotalPageFaultCount", wintypes.DWORD),
+        ("TotalProcesses", wintypes.DWORD),
+        ("ActiveProcesses", wintypes.DWORD),
+        ("TotalTerminatedProcesses", wintypes.DWORD),
+    ]
+
+
+class _WinJobBasicLimitInfo(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_longlong),
+        ("PerJobUserTimeLimit", ctypes.c_longlong),
+        ("LimitFlags", wintypes.DWORD),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", wintypes.DWORD),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", wintypes.DWORD),
+        ("SchedulingClass", wintypes.DWORD),
+    ]
+
+
+class _WinIoCounters(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_ulonglong),
+        ("WriteOperationCount", ctypes.c_ulonglong),
+        ("OtherOperationCount", ctypes.c_ulonglong),
+        ("ReadTransferCount", ctypes.c_ulonglong),
+        ("WriteTransferCount", ctypes.c_ulonglong),
+        ("OtherTransferCount", ctypes.c_ulonglong),
+    ]
+
+
+class _WinJobExtendedLimitInfo(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _WinJobBasicLimitInfo),
+        ("IoInfo", _WinIoCounters),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+class _WinProcessMemoryCounters(ctypes.Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD),
+        ("PageFaultCount", wintypes.DWORD),
+        ("PeakWorkingSetSize", ctypes.c_size_t),
+        ("WorkingSetSize", ctypes.c_size_t),
+        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+        ("PagefileUsage", ctypes.c_size_t),
+        ("PeakPagefileUsage", ctypes.c_size_t),
+    ]
+
+
+_JOB_OBJECT_BASIC_ACCOUNTING_INFO = 1
+_JOB_OBJECT_EXTENDED_LIMIT_INFO = 9
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+
+
 class _WinGuid(ctypes.Structure):
     _fields_ = [
         ("Data1", ctypes.c_ulong),
@@ -233,6 +302,420 @@ class CpuSampler:
 def _power_state_changed(before: dict[str, Any], after: dict[str, Any]) -> bool:
     keys = ("ac_online", "plan_name", "overlay_mode", "battery_saver")
     return any(before.get(k) != after.get(k) for k in keys)
+
+
+_MIB = 1024.0 * 1024.0
+
+
+def _win_configure_job_api() -> Any:
+    k32 = ctypes.windll.kernel32
+    k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    k32.CreateJobObjectW.restype = wintypes.HANDLE
+    k32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+    ]
+    k32.SetInformationJobObject.restype = wintypes.BOOL
+    k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    k32.AssignProcessToJobObject.restype = wintypes.BOOL
+    k32.QueryInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    k32.QueryInformationJobObject.restype = wintypes.BOOL
+    k32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_WinFileTime),
+        ctypes.POINTER(_WinFileTime),
+        ctypes.POINTER(_WinFileTime),
+        ctypes.POINTER(_WinFileTime),
+    ]
+    k32.GetProcessTimes.restype = wintypes.BOOL
+    k32.K32GetProcessMemoryInfo.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_WinProcessMemoryCounters),
+        wintypes.DWORD,
+    ]
+    k32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    return k32
+
+
+def _win_query_job_metrics(k32: Any, job_handle: int) -> dict[str, Any]:
+    metrics: dict[str, Any] = {
+        "peak_ram_mb": None,
+        "proc_cpu_seconds": None,
+        "proc_user_seconds": None,
+        "proc_kernel_seconds": None,
+        "proc_metrics_source": None,
+    }
+    ext = _WinJobExtendedLimitInfo()
+    ret_len = wintypes.DWORD(0)
+    if k32.QueryInformationJobObject(
+        job_handle,
+        _JOB_OBJECT_EXTENDED_LIMIT_INFO,
+        ctypes.byref(ext),
+        ctypes.sizeof(ext),
+        ctypes.byref(ret_len),
+    ):
+        peak_bytes = max(int(ext.PeakJobMemoryUsed), int(ext.PeakProcessMemoryUsed))
+        if peak_bytes > 0:
+            metrics["peak_ram_mb"] = round(peak_bytes / _MIB, 1)
+            metrics["proc_metrics_source"] = "win32_job"
+
+    acct = _WinJobBasicAccountingInfo()
+    ret_len = wintypes.DWORD(0)
+    if k32.QueryInformationJobObject(
+        job_handle,
+        _JOB_OBJECT_BASIC_ACCOUNTING_INFO,
+        ctypes.byref(acct),
+        ctypes.sizeof(acct),
+        ctypes.byref(ret_len),
+    ):
+        user_s = max(0.0, int(acct.TotalUserTime) / 1e7)
+        kernel_s = max(0.0, int(acct.TotalKernelTime) / 1e7)
+        metrics["proc_user_seconds"] = round(user_s, 3)
+        metrics["proc_kernel_seconds"] = round(kernel_s, 3)
+        metrics["proc_cpu_seconds"] = round(user_s + kernel_s, 3)
+        metrics["proc_metrics_source"] = "win32_job"
+
+    return metrics
+
+
+def _win_query_process_metrics(k32: Any, proc_handle: int) -> dict[str, Any]:
+    metrics: dict[str, Any] = {
+        "peak_ram_mb": None,
+        "proc_cpu_seconds": None,
+        "proc_user_seconds": None,
+        "proc_kernel_seconds": None,
+        "proc_metrics_source": None,
+    }
+    pmc = _WinProcessMemoryCounters()
+    pmc.cb = ctypes.sizeof(pmc)
+    if k32.K32GetProcessMemoryInfo(proc_handle, ctypes.byref(pmc), pmc.cb):
+        peak_bytes = max(int(pmc.PeakPagefileUsage), int(pmc.PeakWorkingSetSize))
+        if peak_bytes > 0:
+            metrics["peak_ram_mb"] = round(peak_bytes / _MIB, 1)
+            metrics["proc_metrics_source"] = "win32_process"
+
+    created = _WinFileTime()
+    exited = _WinFileTime()
+    kernel = _WinFileTime()
+    user = _WinFileTime()
+    if k32.GetProcessTimes(
+        proc_handle,
+        ctypes.byref(created),
+        ctypes.byref(exited),
+        ctypes.byref(kernel),
+        ctypes.byref(user),
+    ):
+        user_s = max(0.0, _win_filetime_to_int(user) / 1e7)
+        kernel_s = max(0.0, _win_filetime_to_int(kernel) / 1e7)
+        metrics["proc_user_seconds"] = round(user_s, 3)
+        metrics["proc_kernel_seconds"] = round(kernel_s, 3)
+        metrics["proc_cpu_seconds"] = round(user_s + kernel_s, 3)
+        metrics["proc_metrics_source"] = "win32_process"
+
+    return metrics
+
+
+def _sample_linux_tree_rss_mb(root_pid: int) -> float | None:
+    """Sum VmRSS (in MiB) for root_pid and all current descendants via /proc."""
+    children: dict[int, list[int]] = {}
+    alive: set[int] = set()
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return None
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        stat_line = _read_first_line(f"/proc/{pid}/stat")
+        if not stat_line:
+            continue
+        rparen = stat_line.rfind(")")
+        if rparen < 0:
+            continue
+        rest = stat_line[rparen + 2 :].split()
+        if len(rest) < 2:
+            continue
+        try:
+            ppid = int(rest[1])
+        except ValueError:
+            continue
+        alive.add(pid)
+        children.setdefault(ppid, []).append(pid)
+
+    if root_pid not in alive:
+        return None
+
+    tree_pids: list[int] = []
+    stack = [root_pid]
+    seen: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        tree_pids.append(cur)
+        stack.extend(children.get(cur, ()))
+
+    total_kb = 0
+    for pid in tree_pids:
+        try:
+            with open(f"/proc/{pid}/status", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if line.startswith("VmRSS:"):
+                        parts = line.split()
+                        if len(parts) >= 2 and parts[1].isdigit():
+                            total_kb += int(parts[1])
+                        break
+        except OSError:
+            continue
+    return round(total_kb / 1024.0, 1) if total_kb > 0 else None
+
+
+def _sample_macos_tree_rss_mb(root_pid: int) -> float | None:
+    """Sum RSS (in MiB) for root_pid and all current descendants via ps."""
+    out = _run_text(["ps", "-axo", "pid=,ppid=,rss="], timeout=2.0)
+    if not out:
+        return None
+    children: dict[int, list[int]] = {}
+    rss_kb: dict[int, int] = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+            kb = int(parts[2])
+        except ValueError:
+            continue
+        rss_kb[pid] = kb
+        children.setdefault(ppid, []).append(pid)
+
+    if root_pid not in rss_kb:
+        return None
+
+    total_kb = 0
+    stack = [root_pid]
+    seen: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        total_kb += rss_kb.get(cur, 0)
+        stack.extend(children.get(cur, ()))
+    return round(total_kb / 1024.0, 1) if total_kb > 0 else None
+
+
+class _PosixTreeRamSampler:
+    """Background sampler for aggregate process-tree RSS on Linux/macOS."""
+
+    def __init__(self, root_pid: int, interval_secs: float = 0.1) -> None:
+        self._root_pid = root_pid
+        self._interval = interval_secs
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._peak_mb: float | None = None
+        self._lock = threading.Lock()
+
+    def start(self) -> None:
+        if not (sys.platform.startswith("linux") or sys.platform == "darwin"):
+            return
+        self._thread = threading.Thread(
+            target=self._loop, name="ram-tree-sampler", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self) -> float | None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+        with self._lock:
+            return self._peak_mb
+
+    def _sample_once(self) -> float | None:
+        if sys.platform.startswith("linux"):
+            return _sample_linux_tree_rss_mb(self._root_pid)
+        if sys.platform == "darwin":
+            return _sample_macos_tree_rss_mb(self._root_pid)
+        return None
+
+    def _loop(self) -> None:
+        while True:
+            val = self._sample_once()
+            if val is not None:
+                with self._lock:
+                    if self._peak_mb is None or val > self._peak_mb:
+                        self._peak_mb = val
+            if self._stop.wait(self._interval):
+                break
+
+
+def run_monitored_subprocess(
+    cmd: list[str],
+    *,
+    cwd: Path | str,
+    env: dict[str, str] | None = None,
+    timeout_secs: float | None = None,
+) -> tuple[int, str, str, bool, dict[str, Any]]:
+    """Run a command and capture process-tree peak RAM (MiB) and CPU time (seconds).
+
+    Returns ``(exit_code, stdout, stderr, timed_out, proc_metrics)``.
+    """
+    metrics: dict[str, Any] = {
+        "peak_ram_mb": None,
+        "proc_cpu_seconds": None,
+        "proc_user_seconds": None,
+        "proc_kernel_seconds": None,
+        "proc_metrics_source": None,
+    }
+
+    if sys.platform == "win32":
+        k32 = _win_configure_job_api()
+        job_handle: int | None = None
+        assigned_to_job = False
+        try:
+            raw_job = k32.CreateJobObjectW(None, None)
+            if raw_job:
+                job_handle = int(raw_job)
+                lim = _WinJobExtendedLimitInfo()
+                lim.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                k32.SetInformationJobObject(
+                    job_handle,
+                    _JOB_OBJECT_EXTENDED_LIMIT_INFO,
+                    ctypes.byref(lim),
+                    ctypes.sizeof(lim),
+                )
+        except OSError:
+            job_handle = None
+
+        timed_out = False
+        stdout = ""
+        stderr = ""
+        exit_code = -1
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(cwd),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            proc_handle = int(proc._handle)  # type: ignore[attr-defined]
+            if job_handle is not None:
+                try:
+                    assigned_to_job = bool(
+                        k32.AssignProcessToJobObject(job_handle, proc_handle)
+                    )
+                except OSError:
+                    assigned_to_job = False
+
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout_secs)
+                exit_code = proc.returncode if proc.returncode is not None else -1
+            except subprocess.TimeoutExpired as exc:
+                timed_out = True
+                exit_code = -1
+                proc.kill()
+                out_rem, err_rem = proc.communicate()
+                stdout = (
+                    (exc.stdout if isinstance(exc.stdout, str) else "") + (out_rem or "")
+                )
+                stderr = (
+                    (exc.stderr if isinstance(exc.stderr, str) else "") + (err_rem or "")
+                )
+
+            if assigned_to_job and job_handle is not None:
+                metrics = _win_query_job_metrics(k32, job_handle)
+            if metrics.get("peak_ram_mb") is None or metrics.get("proc_cpu_seconds") is None:
+                fallback = _win_query_process_metrics(k32, proc_handle)
+                for key, val in fallback.items():
+                    if metrics.get(key) is None and val is not None:
+                        metrics[key] = val
+        finally:
+            if job_handle is not None:
+                try:
+                    k32.CloseHandle(job_handle)
+                except OSError:
+                    pass
+
+        return exit_code, stdout, stderr, timed_out, metrics
+
+    # POSIX (Linux / macOS)
+    ru_before = None
+    try:
+        import resource
+
+        ru_before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    except (ImportError, OSError):
+        ru_before = None
+
+    timed_out = False
+    stdout = ""
+    stderr = ""
+    exit_code = -1
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    ram_sampler = _PosixTreeRamSampler(proc.pid, interval_secs=0.1)
+    ram_sampler.start()
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_secs)
+        exit_code = proc.returncode if proc.returncode is not None else -1
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        exit_code = -1
+        proc.kill()
+        out_rem, err_rem = proc.communicate()
+        stdout = (exc.stdout if isinstance(exc.stdout, str) else "") + (out_rem or "")
+        stderr = (exc.stderr if isinstance(exc.stderr, str) else "") + (err_rem or "")
+    finally:
+        peak_ram = ram_sampler.stop()
+
+    if peak_ram is not None:
+        metrics["peak_ram_mb"] = peak_ram
+        metrics["proc_metrics_source"] = (
+            "linux_proc" if sys.platform.startswith("linux") else "macos_ps"
+        )
+
+    if ru_before is not None:
+        try:
+            import resource
+
+            ru_after = resource.getrusage(resource.RUSAGE_CHILDREN)
+            user_s = max(0.0, ru_after.ru_utime - ru_before.ru_utime)
+            kernel_s = max(0.0, ru_after.ru_stime - ru_before.ru_stime)
+            metrics["proc_user_seconds"] = round(user_s, 3)
+            metrics["proc_kernel_seconds"] = round(kernel_s, 3)
+            metrics["proc_cpu_seconds"] = round(user_s + kernel_s, 3)
+            if metrics["proc_metrics_source"] is None:
+                metrics["proc_metrics_source"] = "posix_rusage"
+        except (ImportError, OSError):
+            pass
+
+    return exit_code, stdout, stderr, timed_out, metrics
 
 
 def _capture_windows_power() -> dict[str, Any]:

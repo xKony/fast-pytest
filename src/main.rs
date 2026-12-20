@@ -5,6 +5,7 @@ mod gui;
 mod imports;
 mod planner;
 mod process;
+mod progress;
 mod pytest_config;
 mod reports;
 mod runner;
@@ -28,6 +29,7 @@ use planner::{
     choose_workers_and_build_plan, ExecutionPlan, JobsSource, SplitOptions, DEFAULT_SPLIT_THRESHOLD,
 };
 use process::is_cancelled;
+use progress::{ProgressReporter, UnitKind};
 use pytest_config::load_fast_pytest_config_with_source;
 use reports::{extract_coverage_config, extract_junitxml_arg};
 use runner::{
@@ -201,9 +203,24 @@ fn run() -> Result<ExitCode, String> {
     };
 
     let verbose = opts.verbose;
-    let summary = run_plan(&plan, &config, Some(&dynamic_dispatch), |sr| {
-        print_shard_result(sr, verbose)
-    })?;
+    let total_workers = plan.parallel_buckets.len() + usize::from(!plan.gui_files.is_empty());
+    let (total_units, unit_kind) = if dynamic_enabled {
+        (
+            plan.work_units.len() + usize::from(!plan.gui_files.is_empty()),
+            UnitKind::Units,
+        )
+    } else {
+        (total_workers, UnitKind::Shards)
+    };
+    let progress = ProgressReporter::start_if_tty(total_workers, total_units, unit_kind);
+    let summary = run_plan(
+        &plan,
+        &config,
+        Some(&dynamic_dispatch),
+        Some(&progress),
+        |sr| progress.suspend(|| print_shard_result(sr, verbose)),
+    )?;
+    progress.finish();
 
     if record_timings
         && (!summary.updated_timings.is_empty()
@@ -1160,19 +1177,19 @@ pytest = "python -m pytest"
                 planner::WorkUnit {
                     target: "tests/test_a.py".to_string(),
                     estimated_secs: 2.0,
-                    affinity_imports: vec!["pandas".to_string()],
+                    affinity_imports: std::sync::Arc::from(["pandas".to_string()]),
                     conftest_dir: String::new(),
                 },
                 planner::WorkUnit {
                     target: "tests/test_b.py".to_string(),
                     estimated_secs: 1.0,
-                    affinity_imports: Vec::new(),
+                    affinity_imports: std::sync::Arc::from([]),
                     conftest_dir: "tests".to_string(),
                 },
                 planner::WorkUnit {
                     target: "tests/test_c.py".to_string(),
                     estimated_secs: 0.5,
-                    affinity_imports: Vec::new(),
+                    affinity_imports: std::sync::Arc::from([]),
                     conftest_dir: String::new(),
                 },
             ],

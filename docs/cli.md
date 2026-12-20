@@ -1,0 +1,105 @@
+# CLI & Configuration Reference
+
+## Usage
+
+```text
+fast-pytest [OPTIONS] [PATHS...] [-- <PYTEST_ARGS>...]
+```
+
+Options accept both `--flag value` and `--flag=value` forms. `-j` also accepts `-jN` and `-j=N`. Arguments after `--` are forwarded verbatim to every `pytest` worker invocation (except `--junitxml` and `--cov*` flags handled by `fast-pytest` for merging/isolation).
+
+## Options
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `-j, --jobs <N>` | Auto-tuned from cache (cold fallback: `min(cores, 4)` on Windows, `min(cores, 8)` on Unix) | Number of parallel `pytest` workers (must be `>= 1`). |
+| `--root <DIR>` | Current directory | Project root directory used for discovery, config loading, and Git commands. |
+| `--changed` | `false` | Only run test files affected by uncommitted Git changes (Python imports + non-Python fixtures). |
+| `--base <REF>` | None | Implies `--changed`; also include changes since `<REF>...HEAD`. Leading `-` and control characters are rejected. |
+| `--serial-pattern <PAT>` | None | Glob pattern for tests that must run sequentially in the serial lane (repeatable). |
+| `--pytest <CMD>` | Auto-detected | Override the `pytest` command (e.g. `"python -m pytest"` or `"uv run pytest"`). |
+| `--cache-file <PATH>` | `<root>/.fast-pytest-cache.json` | Path to the timing cache JSON file. |
+| `--no-cache` | `false` | Disable reading and writing the timing cache. |
+| `--no-split` | `false` | Disable splitting slow outlier files into individual pytest node IDs. |
+| `--split-threshold <F>` | `1.25` | Outlier multiplier over target shard time to trigger file splitting (must be finite and `>= 1.0`). |
+| `--scheduler <MODE>` | `auto` | Parallel scheduling mode: `auto`, `dynamic`, or `static`. |
+| `--static` | — | Alias for `--scheduler static` (pre-assigned LPT shards). |
+| `--dynamic` | — | Alias for `--scheduler dynamic` (persistent warm workers with guided micro-batching). |
+| `--junitxml <PATH>`, `--junit-xml <PATH>` | None | Write a merged JUnit XML report across all shards. Also detected when passed after `--`. |
+| `--dry-run` | `false` | Print planned shards/work queue and exit without running `pytest`. |
+| `-v, --verbose` | `false` | Show full worker stdout/stderr even for passing shards, plus plan details. |
+| `-V, --version` | — | Print version information and exit. |
+| `-h, --help` | — | Print help message and exit. |
+
+### `pytest` Command Auto-Detection
+
+When `--pytest` (or `pytest` in `[tool.fast-pytest]`) is not set, `fast-pytest` checks in order:
+
+1. `<root>/.venv` or `<root>/venv` (`Scripts/pytest.exe` on Windows, `bin/pytest` on Unix)
+2. Active `VIRTUAL_ENV` environment variable
+3. `uv run --no-sync pytest` if `<root>/uv.lock` exists and `uv` is on `PATH`
+4. `pytest` on `PATH`
+
+### Forwarded Flags with Special Handling
+
+- `--junitxml <PATH>`: per-shard XML files are written in the private temp directory and merged into `<PATH>`.
+- `--cov`: `COVERAGE_FILE` is isolated per shard/worker and combined into a single coverage report at the end (honoring `fail_under`).
+- `-x`, `--exitfirst`, `--maxfail=1`: cancels sibling parallel workers and skips the serial lane on the first failure.
+- Partial-run filters (`-k`, `-m`, `--deselect`, `--ignore`, `--ignore-glob`, `--stepwise`): disable timing cache updates so filtered runs do not skew cached durations.
+
+## Configuration (`pyproject.toml`)
+
+Project defaults can be set under `[tool.fast-pytest]` in `<root>/pyproject.toml`. CLI flags always take precedence over config file values (except `serial_patterns`, which are appended). Hyphenated aliases (e.g. `no-cache`) are accepted where listed.
+
+| Key | Alias | Type | Default | Description |
+| --- | --- | --- | --- | --- |
+| `jobs` | — | integer (`>= 1`) | auto-tuned | Default `-j` worker count. |
+| `serial_patterns` | `serial-patterns` | string or array of strings | `[]` | Glob patterns forced into the serial lane. |
+| `cache_file` | `cache-file` | string | `.fast-pytest-cache.json` | Timing cache path (relative to `--root`). |
+| `no_cache` | `no-cache` | boolean | `false` | Disable reading/writing the timing cache. |
+| `junitxml` | `junit-xml` | string | none | Output path for merged JUnit XML (relative to `--root`). |
+| `pytest` | — | string | auto-detected | Override `pytest` command. |
+| `split_outliers` | `split-outliers` | boolean | `true` | Enable/disable splitting slow outlier files. |
+| `split_threshold` | `split-threshold` | float (`>= 1.0`) | `1.25` | Outlier multiplier over target shard time. |
+| `scheduler` | — | string (`"auto"`, `"dynamic"`, `"static"`) | `"auto"` | Default parallel scheduling mode. |
+
+Unknown keys emit a non-fatal warning to stderr so configs stay forward-compatible across versions.
+
+Example:
+
+```toml
+[tool.fast-pytest]
+jobs = 4
+scheduler = "auto"
+serial_patterns = ["tests/db/*", "*excel*"]
+split_threshold = 1.5
+```
+
+`fast-pytest` also reads `testpaths` and `norecursedirs` from `pytest.ini`, `pyproject.toml` (`[tool.pytest]` and `[tool.pytest.ini_options]`), `tox.ini`, or `setup.cfg`.
+
+## Exit Codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | All collected tests passed, `--dry-run` / `--help` / `--version` succeeded, or `--changed` found no affected test files. |
+| `1` | One or more test failures or `pytest`/worker errors occurred. |
+| `2` | CLI/configuration/runtime error reported by `fast-pytest` before completing a test run. |
+| `5` | No tests were collected (matches `pytest`'s exit code `5`), including when every shard deselected all tests via `-k`/`-m`. |
+| `130` | Interrupted by `SIGINT`/`SIGTERM`/`Ctrl+C`. |
+
+## Environment Variables
+
+### Set by `fast-pytest` on every worker
+
+| Variable | Value |
+| --- | --- |
+| `PYTEST_SHARD_ID` | Zero-based shard/worker index (or `serial` / `gui` lane identifier as assigned by the runner). |
+| `PYTEST_SHARD_COUNT` | Total number of parallel workers configured for the run. |
+| `COVERAGE_FILE` | Unique per-worker coverage data path inside the temp directory (set only when `--cov` is passed). |
+
+### Read by `fast-pytest`
+
+- `VIRTUAL_ENV`: checked for an activated virtual environment's `pytest` binary.
+- `PATH`: used when resolving `uv` and `pytest`.
+- `WT_SESSION`, `TERM`, `LC_ALL`, `LC_CTYPE`, `LANG`: used by the TTY progress indicator to detect ANSI/Unicode support.
+- `DISPLAY`, `WAYLAND_DISPLAY`, `QT_QPA_PLATFORM`: inspected by the GUI guard to detect headless/offscreen execution before isolating live-display GUI tests.

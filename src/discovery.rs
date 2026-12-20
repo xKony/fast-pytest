@@ -341,9 +341,11 @@ pub fn discover_test_files_with_config(
     for res in file_results {
         let (test, import_targets) = res?;
         for target in &import_targets {
-            if !pending_targets.contains_key(target) {
+            if !pending_targets.contains_key(target) && !resolver.is_cached(target) {
                 if let Some((path, key)) = resolver.probe_candidate_path(target) {
                     pending_targets.insert(target.clone(), (path, key));
+                } else {
+                    resolver.seed_module_imports(target, None);
                 }
             }
         }
@@ -386,54 +388,84 @@ const TOP_PKG_ROOT_DIR: u8 = 1 << 1;
 const TOP_PKG_SRC_FILE: u8 = 1 << 2;
 const TOP_PKG_SRC_DIR: u8 = 1 << 3;
 
+/// Cached entries of a single directory scanned on demand by [`LocalModuleResolver`].
+struct DirListing {
+    /// Stems of `.py` files in this directory (e.g. `"foo"` for `foo.py`, `"__init__"` for `__init__.py`).
+    py_stems: HashSet<String>,
+    /// Non-ignored subdirectory names in this directory.
+    subdirs: HashSet<String>,
+}
+
 /// Demand-driven, memoized resolver for local Python module imports.
 ///
 /// Indexes top-level entries of `root` and `root/src` once up front so third-party
-/// imports require zero `stat()` syscalls, then probes exact candidate module paths
-/// (respecting `IGNORED_DIRS` and pytest's `norecursedirs`) instead of walking entire
-/// package directory trees.
+/// imports require zero `stat()` syscalls, then lazily caches `read_dir()` listings
+/// per traversed package directory so probing non-module imported symbols (functions,
+/// classes, constants) requires zero filesystem syscalls.
 pub(crate) struct LocalModuleResolver<'a> {
     root: &'a Path,
     norecursedirs: &'a [String],
     top_pkgs: HashMap<String, u8>,
+    dir_cache: HashMap<String, Option<DirListing>>,
     module_imports: HashMap<String, Option<Rc<BTreeSet<String>>>>,
 }
 
 impl<'a> LocalModuleResolver<'a> {
     pub(crate) fn new(root: &'a Path, norecursedirs: &'a [String]) -> Self {
         let mut top_pkgs: HashMap<String, u8> = HashMap::new();
-        Self::scan_top_level(
-            &mut top_pkgs,
-            root,
-            norecursedirs,
-            TOP_PKG_ROOT_FILE,
-            TOP_PKG_ROOT_DIR,
-        );
-        Self::scan_top_level(
-            &mut top_pkgs,
-            &root.join("src"),
-            norecursedirs,
-            TOP_PKG_SRC_FILE,
-            TOP_PKG_SRC_DIR,
-        );
+        let mut dir_cache: HashMap<String, Option<DirListing>> = HashMap::new();
+
+        if let Some(root_listing) = Self::read_dir_listing(root, norecursedirs) {
+            Self::record_top_pkgs(
+                &mut top_pkgs,
+                &root_listing,
+                TOP_PKG_ROOT_FILE,
+                TOP_PKG_ROOT_DIR,
+            );
+            dir_cache.insert(String::new(), Some(root_listing));
+        } else {
+            dir_cache.insert(String::new(), None);
+        }
+
+        if let Some(src_listing) = Self::read_dir_listing(&root.join("src"), norecursedirs) {
+            Self::record_top_pkgs(
+                &mut top_pkgs,
+                &src_listing,
+                TOP_PKG_SRC_FILE,
+                TOP_PKG_SRC_DIR,
+            );
+            dir_cache.insert("src".to_string(), Some(src_listing));
+        } else {
+            dir_cache.insert("src".to_string(), None);
+        }
+
         Self {
             root,
             norecursedirs,
             top_pkgs,
+            dir_cache,
             module_imports: HashMap::new(),
         }
     }
 
-    fn scan_top_level(
+    fn record_top_pkgs(
         top_pkgs: &mut HashMap<String, u8>,
-        dir: &Path,
-        norecursedirs: &[String],
+        listing: &DirListing,
         file_bit: u8,
         dir_bit: u8,
     ) {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
-        };
+        for dir_name in &listing.subdirs {
+            *top_pkgs.entry(dir_name.clone()).or_insert(0) |= dir_bit;
+        }
+        for stem in &listing.py_stems {
+            *top_pkgs.entry(stem.clone()).or_insert(0) |= file_bit;
+        }
+    }
+
+    fn read_dir_listing(dir: &Path, norecursedirs: &[String]) -> Option<DirListing> {
+        let entries = fs::read_dir(dir).ok()?;
+        let mut py_stems = HashSet::new();
+        let mut subdirs = HashSet::new();
         for entry in entries.flatten() {
             let Ok(ft) = entry.file_type() else {
                 continue;
@@ -444,109 +476,123 @@ impl<'a> LocalModuleResolver<'a> {
                 if !IGNORED_DIRS.contains(&name.as_ref())
                     && !norecursedirs.iter().any(|pat| wildcard_match(pat, &name))
                 {
-                    *top_pkgs.entry(name.into_owned()).or_insert(0) |= dir_bit;
+                    subdirs.insert(name.into_owned());
                 }
             } else if ft.is_file() || (ft.is_symlink() && entry.path().is_file()) {
                 if let Some(stem) = name.strip_suffix(".py") {
                     if !stem.is_empty() {
-                        *top_pkgs.entry(stem.to_string()).or_insert(0) |= file_bit;
+                        py_stems.insert(stem.to_string());
                     }
                 }
             }
         }
+        Some(DirListing { py_stems, subdirs })
     }
 
-    fn is_ignored_dir(&self, seg: &str) -> bool {
-        IGNORED_DIRS.contains(&seg)
-            || self
-                .norecursedirs
-                .iter()
-                .any(|pat| wildcard_match(pat, seg))
+    fn get_dir_listing(&mut self, rel_dir: &str) -> Option<&DirListing> {
+        if !self.dir_cache.contains_key(rel_dir) {
+            let full_dir = if rel_dir.is_empty() {
+                self.root.to_path_buf()
+            } else {
+                self.root.join(rel_dir)
+            };
+            let listing = Self::read_dir_listing(&full_dir, self.norecursedirs);
+            self.dir_cache.insert(rel_dir.to_string(), listing);
+        }
+        self.dir_cache.get(rel_dir).and_then(Option::as_ref)
     }
 
-    /// Directly probe candidate `.py` / `__init__.py` paths for `target` under `root` and
-    /// `root/src` without walking the full package directory.
-    pub(crate) fn probe_candidate_path(&self, target: &str) -> Option<(PathBuf, String)> {
-        let mut parts = target.split('.');
-        let top = parts.next()?;
+    fn probe_in_base(&mut self, base_prefix: &str, parts: &[&str]) -> Option<(PathBuf, String)> {
+        let (&last, parents) = parts.split_last()?;
+        let mut dir_key = String::from(base_prefix);
+        for &seg in parents {
+            let has_subdir = self
+                .get_dir_listing(&dir_key)
+                .is_some_and(|listing| listing.subdirs.contains(seg));
+            if !has_subdir {
+                return None;
+            }
+            if !dir_key.is_empty() {
+                dir_key.push('/');
+            }
+            dir_key.push_str(seg);
+        }
+
+        let listing = self.get_dir_listing(&dir_key)?;
+        let (has_py, has_subdir) = (
+            listing.py_stems.contains(last),
+            listing.subdirs.contains(last),
+        );
+
+        if has_py {
+            let rel_key = if dir_key.is_empty() {
+                format!("{last}.py")
+            } else {
+                format!("{dir_key}/{last}.py")
+            };
+            let full_path = self.root.join(&rel_key);
+            return Some((full_path, rel_key));
+        }
+
+        if has_subdir {
+            let sub_dir_key = if dir_key.is_empty() {
+                last.to_string()
+            } else {
+                format!("{dir_key}/{last}")
+            };
+            let has_init = self
+                .get_dir_listing(&sub_dir_key)
+                .is_some_and(|listing| listing.py_stems.contains("__init__"));
+            if has_init {
+                let rel_key = format!("{sub_dir_key}/__init__.py");
+                let full_path = self.root.join(&rel_key);
+                return Some((full_path, rel_key));
+            }
+        }
+
+        None
+    }
+
+    /// Probe candidate `.py` / `__init__.py` paths for `target` under `root` and
+    /// `root/src` using cached per-directory listings.
+    pub(crate) fn probe_candidate_path(&mut self, target: &str) -> Option<(PathBuf, String)> {
+        let parts: Vec<&str> = target.split('.').collect();
+        let &top = parts.first()?;
         let &mask = self.top_pkgs.get(top)?;
-        let rest: Vec<&str> = parts.collect();
-        if std::iter::once(top)
-            .chain(rest.iter().copied())
-            .any(|p| p.is_empty() || p == "." || p == ".." || p.contains(['/', '\\']))
+        if parts
+            .iter()
+            .any(|p| p.is_empty() || *p == "." || *p == ".." || p.contains(['/', '\\']))
         {
             return None;
         }
 
-        if rest.is_empty() {
-            if mask & TOP_PKG_ROOT_FILE != 0 {
-                let path = self.root.join(format!("{top}.py"));
-                if path.is_file() {
-                    return Some((path, format!("{top}.py")));
-                }
+        let check_root = if parts.len() == 1 {
+            mask & (TOP_PKG_ROOT_FILE | TOP_PKG_ROOT_DIR) != 0
+        } else {
+            mask & TOP_PKG_ROOT_DIR != 0
+        };
+        if check_root {
+            if let Some(found) = self.probe_in_base("", &parts) {
+                return Some(found);
             }
-            if mask & TOP_PKG_ROOT_DIR != 0 {
-                let path = self.root.join(top).join("__init__.py");
-                if path.is_file() {
-                    return Some((path, format!("{top}/__init__.py")));
-                }
-            }
-            if mask & TOP_PKG_SRC_FILE != 0 {
-                let path = self.root.join("src").join(format!("{top}.py"));
-                if path.is_file() {
-                    return Some((path, format!("src/{top}.py")));
-                }
-            }
-            if mask & TOP_PKG_SRC_DIR != 0 {
-                let path = self.root.join("src").join(top).join("__init__.py");
-                if path.is_file() {
-                    return Some((path, format!("src/{top}/__init__.py")));
-                }
-            }
-            return None;
         }
 
-        let (last, parents) = rest.split_last()?;
-        if parents.iter().any(|seg| self.is_ignored_dir(seg)) {
-            return None;
+        let check_src = if parts.len() == 1 {
+            mask & (TOP_PKG_SRC_FILE | TOP_PKG_SRC_DIR) != 0
+        } else {
+            mask & TOP_PKG_SRC_DIR != 0
+        };
+        if check_src {
+            if let Some(found) = self.probe_in_base("src", &parts) {
+                return Some(found);
+            }
         }
-        let last_ignored = self.is_ignored_dir(last);
-        let mut parent_rel = PathBuf::from(top);
-        for seg in parents {
-            parent_rel.push(seg);
-        }
-        let rel_key = std::iter::once(top)
-            .chain(rest.iter().copied())
-            .collect::<Vec<_>>()
-            .join("/");
-        let mod_filename = format!("{last}.py");
 
-        if mask & TOP_PKG_ROOT_DIR != 0 {
-            let file_path = self.root.join(&parent_rel).join(&mod_filename);
-            if file_path.is_file() {
-                return Some((file_path, format!("{rel_key}.py")));
-            }
-            if !last_ignored {
-                let init_path = self.root.join(&parent_rel).join(last).join("__init__.py");
-                if init_path.is_file() {
-                    return Some((init_path, format!("{rel_key}/__init__.py")));
-                }
-            }
-        }
-        if mask & TOP_PKG_SRC_DIR != 0 {
-            let src_root = self.root.join("src");
-            let file_path = src_root.join(&parent_rel).join(&mod_filename);
-            if file_path.is_file() {
-                return Some((file_path, format!("src/{rel_key}.py")));
-            }
-            if !last_ignored {
-                let init_path = src_root.join(&parent_rel).join(last).join("__init__.py");
-                if init_path.is_file() {
-                    return Some((init_path, format!("src/{rel_key}/__init__.py")));
-                }
-            }
-        }
         None
+    }
+
+    pub(crate) fn is_cached(&self, target: &str) -> bool {
+        self.module_imports.contains_key(target)
     }
 
     pub(crate) fn seed_module_imports(&mut self, target: &str, imports: Option<BTreeSet<String>>) {
@@ -1614,6 +1660,10 @@ class TestGroup:
 
         // Non-module symbol returns None and caches miss.
         assert!(resolver.lookup("pkg.valid.mod.some_func").is_none());
+        assert!(resolver.is_cached("pkg.valid.mod.some_func"));
+        // Probing a symbol under a `.py` file never inserts a dir_cache entry for `pkg/valid/mod`.
+        assert!(!resolver.dir_cache.contains_key("pkg/valid/mod"));
+        assert!(resolver.dir_cache.contains_key("pkg/valid"));
 
         // Root module takes precedence over src/ module of the same name.
         let shadow = resolver.lookup("shadow").expect("shadow module");

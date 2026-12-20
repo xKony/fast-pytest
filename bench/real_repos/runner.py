@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .env_info import CpuSampler, capture_env_snapshot
+from .env_info import CpuSampler, capture_env_snapshot, run_monitored_subprocess
 from .parity import (
     counts_signature,
     diff_junit_reports,
@@ -341,30 +341,20 @@ def _execute_step(
     exit_code: int | None = None
 
     with CpuSampler(interval_secs=0.25) as sampler:
-        try:
-            proc = subprocess.run(
-                cmd,
-                cwd=str(cwd),
-                env=proc_env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_secs,
-                check=False,
-            )
-            exit_code = proc.returncode
-            stdout = proc.stdout
-            stderr = proc.stderr
-        except subprocess.TimeoutExpired as exc:
-            timed_out = True
-            exit_code = -1
-            stdout = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
-            stderr = (exc.stderr or "") if isinstance(exc.stderr, str) else ""
+        exit_code, stdout, stderr, timed_out, proc_metrics = run_monitored_subprocess(
+            cmd,
+            cwd=cwd,
+            env=proc_env,
+            timeout_secs=timeout_secs,
+        )
 
     elapsed = round(time.perf_counter() - start_wall, 3)
     cache_after = _inspect_cache(cache_file)
     telemetry = sampler.summary
+    proc_cpu = proc_metrics.get("proc_cpu_seconds")
+    proc_metrics["proc_cpu_avg_cores"] = (
+        round(proc_cpu / elapsed, 2) if proc_cpu is not None and elapsed > 0 else None
+    )
 
     log_dir.mkdir(parents=True, exist_ok=True)
     log_file = log_dir / f"{_safe_filename(label)}.log"
@@ -398,6 +388,7 @@ def _execute_step(
         "junit_file": str(junit_path) if junit_parsed is not None and junit_path else None,
         "log_file": str(log_file),
         **telemetry,
+        **proc_metrics,
     }
     if cache_before is not None:
         result["cache_before"] = cache_before
@@ -505,6 +496,10 @@ def _run_with_repeats(
     cpu_avgs = [t["cpu_avg_pct"] for t in trials if t.get("cpu_avg_pct") is not None]
     cpu_peaks = [t["cpu_peak_pct"] for t in trials if t.get("cpu_peak_pct") is not None]
     cpu_meds = [t["cpu_median_pct"] for t in trials if t.get("cpu_median_pct") is not None]
+    ram_peaks = [t["peak_ram_mb"] for t in trials if t.get("peak_ram_mb") is not None]
+    proc_cpus = [t["proc_cpu_seconds"] for t in trials if t.get("proc_cpu_seconds") is not None]
+    proc_users = [t["proc_user_seconds"] for t in trials if t.get("proc_user_seconds") is not None]
+    proc_kernels = [t["proc_kernel_seconds"] for t in trials if t.get("proc_kernel_seconds") is not None]
     # Use the trial closest to the median as the representative record.
     rep = min(trials, key=lambda t: abs(t["wall_seconds"] - median_time)).copy()
     rep["label"] = label
@@ -515,6 +510,16 @@ def _run_with_repeats(
         rep["cpu_median_pct"] = round(statistics.median(cpu_meds), 1)
     if cpu_peaks:
         rep["cpu_peak_pct"] = round(max(cpu_peaks), 1)
+    if ram_peaks:
+        rep["peak_ram_mb"] = round(max(ram_peaks), 1)
+    if proc_cpus:
+        med_proc_cpu = round(statistics.median(proc_cpus), 3)
+        rep["proc_cpu_seconds"] = med_proc_cpu
+        rep["proc_cpu_avg_cores"] = round(med_proc_cpu / median_time, 2) if median_time > 0 else None
+    if proc_users:
+        rep["proc_user_seconds"] = round(statistics.median(proc_users), 3)
+    if proc_kernels:
+        rep["proc_kernel_seconds"] = round(statistics.median(proc_kernels), 3)
     rep["power_changed"] = any(t.get("power_changed") for t in trials)
     if any(t.get("not_warm") for t in trials):
         rep["not_warm"] = True
@@ -541,6 +546,8 @@ def _run_with_repeats(
         "runs": times,
         "exit_codes": [t["exit_code"] for t in trials],
         "cpu_avg_runs": cpu_avgs,
+        "peak_ram_mb_runs": ram_peaks,
+        "proc_cpu_runs": proc_cpus,
     }
     rep["_trials"] = trials
     return rep
@@ -1147,10 +1154,18 @@ def _evaluate_step_parity(step: dict[str, Any], baseline: dict[str, Any] | None)
 def _print_step_line(step: dict[str, Any]) -> None:
     status = "OK" if step.get("exit_code") == 0 else ("TIMEOUT" if step.get("timed_out") else f"FAIL({step.get('exit_code')})")
     cpu = (
-        f"cpu avg {step['cpu_avg_pct']}% / peak {step['cpu_peak_pct']}%"
+        f"sys cpu {step['cpu_avg_pct']}%/{step['cpu_peak_pct']}%"
         if step.get("cpu_avg_pct") is not None
-        else "cpu n/a"
+        else "sys cpu n/a"
     )
+    proc_bits: list[str] = []
+    if step.get("proc_cpu_seconds") is not None:
+        cores = step.get("proc_cpu_avg_cores")
+        cores_str = f" ({cores:.2f}c)" if cores is not None else ""
+        proc_bits.append(f"proc cpu {step['proc_cpu_seconds']:.2f}s{cores_str}")
+    if step.get("peak_ram_mb") is not None:
+        proc_bits.append(f"peak ram {step['peak_ram_mb']:.1f} MB")
+    res_str = " | ".join([cpu, *proc_bits])
     spread = ""
     if step.get("repeat_stats"):
         rs = step["repeat_stats"]
@@ -1176,7 +1191,7 @@ def _print_step_line(step: dict[str, Any]) -> None:
     if ss.get("imbalance_ratio") is not None:
         parity_str += f" | skew {ss['imbalance_ratio']:.2f}x ({ss['min_seconds']:.1f}-{ss['max_seconds']:.1f}s)"
     drift = " [POWER CHANGED!]" if step.get("power_changed") else ""
-    print(f"    [{status}] {step['wall_seconds']:.2f}s{spread} | {cpu}{parity_str}{drift}", flush=True)
+    print(f"    [{status}] {step['wall_seconds']:.2f}s{spread} | {res_str}{parity_str}{drift}", flush=True)
 
 
 def parse_extra_pytest_args(raw: str | None) -> list[str]:
