@@ -106,6 +106,10 @@ const DEFAULT_UNIX_STARTUP_SECS: f64 = 0.35;
 const WINDOWS_CONTENTION_FACTOR: f64 = 0.35;
 const UNIX_CONTENTION_FACTOR: f64 = 0.20;
 
+/// Minimum percentage of non-ubiquitous imports with cached costs required to enable
+/// the per-library import-cost auto-tuning model.
+const MIN_IMPORT_COST_COVERAGE_PCT: usize = 50;
+
 /// Minimum absolute and relative wall-clock improvement required before adding more workers.
 const MIN_MARGINAL_GAIN_SECS: f64 = 0.15;
 const MIN_MARGINAL_GAIN_RATIO: f64 = 0.05;
@@ -294,14 +298,32 @@ fn choose_worker_count_internal<'a>(
     };
 
     let import_costs = cached_import_costs(cache);
-    let distinct_imports: HashSet<&str> = parallel_tests
-        .iter()
-        .flat_map(|t| t.affinity_imports.iter().map(String::as_str))
-        .collect();
-    let use_import_cost_model = !distinct_imports.is_empty()
-        && distinct_imports
-            .iter()
-            .all(|imp| import_costs.contains_key(*imp));
+    let mut import_doc_freq: HashMap<&str, usize> = HashMap::new();
+    for t in &parallel_tests {
+        for imp in &t.affinity_imports {
+            *import_doc_freq.entry(imp.as_str()).or_insert(0) += 1;
+        }
+    }
+    let distinct_imports: HashSet<&str> = import_doc_freq.keys().copied().collect();
+    let total_parallel_files = parallel_tests.len();
+    let mut non_ubiq_total = 0usize;
+    let mut non_ubiq_known = 0usize;
+    for (&imp, &df) in &import_doc_freq {
+        if df < total_parallel_files {
+            non_ubiq_total += 1;
+            if import_costs.contains_key(imp) {
+                non_ubiq_known += 1;
+            }
+        }
+    }
+    let use_import_cost_model = if non_ubiq_total > 0 {
+        non_ubiq_known > 0 && non_ubiq_known * 100 >= non_ubiq_total * MIN_IMPORT_COST_COVERAGE_PCT
+    } else {
+        !distinct_imports.is_empty()
+            && distinct_imports
+                .iter()
+                .any(|imp| import_costs.contains_key(*imp))
+    };
 
     let max_workers = core_cap.min(max_work_units.max(1));
     let mut best_p = 1usize;
@@ -797,6 +819,33 @@ fn estimate_target_bucket_secs(
     ((test_total_est + est_total_import_secs) / worker_count as f64).max(0.1)
 }
 
+fn dominant_unknown_import<'a>(
+    unit: &PlanUnit<'a>,
+    import_weights: &HashMap<&'a str, f64>,
+    import_costs: &BTreeMap<String, f64>,
+) -> Option<&'a str> {
+    let mut best: Option<(&'a str, f64)> = None;
+    for &imp in unit.affinity_imports {
+        if import_costs.contains_key(imp) {
+            continue;
+        }
+        let weight = import_weights.get(imp).copied().unwrap_or(0.0);
+        if weight <= 0.0 {
+            continue;
+        }
+        let replace = match best {
+            None => true,
+            Some((best_imp, best_w)) => {
+                weight > best_w + 1e-12 || ((weight - best_w).abs() <= 1e-12 && imp < best_imp)
+            }
+        };
+        if replace {
+            best = Some((imp, weight));
+        }
+    }
+    best.map(|(imp, _)| imp)
+}
+
 fn pack_work_units<'a>(
     work_units: &[PlanUnit<'a>],
     worker_count: usize,
@@ -826,14 +875,74 @@ fn pack_work_units<'a>(
         })
         .collect();
     let mut claimed_imports: HashSet<&str> = HashSet::new();
+    let mut remaining_by_family: HashMap<&'a str, (usize, f64)> = HashMap::new();
+    let unit_families: Vec<Option<&'a str>> = work_units
+        .iter()
+        .map(|unit| {
+            let fam = dominant_unknown_import(unit, import_weights, import_costs);
+            if let Some(name) = fam {
+                let entry = remaining_by_family.entry(name).or_insert((0, 0.0));
+                entry.0 += 1;
+                entry.1 += unit.estimated_secs;
+            }
+            fam
+        })
+        .collect();
 
-    for unit in work_units {
+    for (unit, &unit_family) in work_units.iter().zip(&unit_families) {
+        if let Some(name) = unit_family {
+            if let Some(entry) = remaining_by_family.get_mut(name) {
+                entry.0 -= 1;
+                entry.1 = (entry.1 - unit.estimated_secs).max(0.0);
+                if entry.0 == 0 {
+                    remaining_by_family.remove(name);
+                }
+            }
+        }
+
+        let empty_bucket_count = states.iter().filter(|s| s.files.is_empty()).count();
+        let min_reserved_secs = target_bucket_secs * 0.25;
+        let unclaimed_buckets_needed: usize = remaining_by_family
+            .iter()
+            .filter(|(fam, &(_, secs))| {
+                !claimed_imports.contains(**fam) && secs >= min_reserved_secs
+            })
+            .map(|(_, &(_, secs))| (secs / balance_budget.max(0.1)).ceil().max(1.0) as usize)
+            .sum();
+        let is_unclaimed_family = unit_family.is_some_and(|fam| !claimed_imports.contains(fam));
+        let reserve_empty = empty_bucket_count > 0
+            && empty_bucket_count <= unclaimed_buckets_needed
+            && !is_unclaimed_family
+            && states.iter().any(|s| {
+                if s.files.is_empty() {
+                    return false;
+                }
+                let matches_family = match unit_family {
+                    Some(fam) => s.imports.contains(fam),
+                    None => true,
+                };
+                if !matches_family {
+                    return false;
+                }
+                let added_known: f64 = unit
+                    .affinity_imports
+                    .iter()
+                    .filter(|imp| !s.imports.contains(**imp))
+                    .filter_map(|imp| import_costs.get(*imp))
+                    .sum();
+                s.estimated_secs + s.import_secs + unit.estimated_secs + added_known
+                    <= balance_budget + 1e-9
+            });
+
         let mut best_idx = 0usize;
         let mut best_score = f64::INFINITY;
         let mut best_load = f64::INFINITY;
         let mut best_len = usize::MAX;
 
         for (idx, state) in states.iter().enumerate() {
+            if reserve_empty && state.files.is_empty() {
+                continue;
+            }
             let current_load = state.estimated_secs + state.import_secs;
             let score = bucket_score(
                 current_load,
@@ -1004,7 +1113,7 @@ fn verified_split_nodes<'a>(
 const FAIR_SHARE_BASE_CREDIT: f64 = 0.50;
 const OVER_TARGET_CREDIT_WEIGHT: f64 = 0.20;
 const OVER_BUDGET_CREDIT_WEIGHT: f64 = 0.05;
-const DUPLICATE_IMPORT_PENALTY_WEIGHT: f64 = 0.15;
+const DUPLICATE_IMPORT_PENALTY_WEIGHT: f64 = 0.35;
 
 #[allow(clippy::too_many_arguments)]
 fn bucket_score(
@@ -1020,9 +1129,11 @@ fn bucket_score(
 ) -> f64 {
     let mut empty_import_secs = 0.0_f64;
     let mut added_import_secs = 0.0_f64;
+    let mut import_overlap = 0.0_f64;
     let mut overlap = 0.0_f64;
     let mut total_weight = 0.0_f64;
     let mut new_claimed_unknown_weight = 0.0_f64;
+    let mut has_unknown_positive_import = false;
     if !unit.affinity_imports.is_empty() {
         let mut shared_weight = 0.0_f64;
         for &imp_str in unit.affinity_imports {
@@ -1033,6 +1144,9 @@ fn bucket_score(
             let weight = import_weights.get(imp_str).copied().unwrap_or(0.0);
             if weight > 0.0 {
                 total_weight += weight;
+                if known_cost.is_none() {
+                    has_unknown_positive_import = true;
+                }
             }
             if bucket_imports.contains(imp_str) {
                 if weight > 0.0 {
@@ -1045,7 +1159,8 @@ fn bucket_score(
             }
         }
         if total_weight > 0.0 {
-            overlap += shared_weight / total_weight;
+            import_overlap = shared_weight / total_weight;
+            overlap += import_overlap;
         }
     }
 
@@ -1064,9 +1179,15 @@ fn bucket_score(
     let within_fair_share = projected_load <= target_bucket_secs + 1e-9;
 
     let credit = if overlap > 0.0 {
-        if within_fair_share && empty_import_secs > 0.0 && added_import_secs < empty_import_secs {
-            // Ensure a warm bucket with real saved import cost and headroom beats an empty
-            // bucket (which scores `empty_import_secs`) while keeping lighter warm buckets preferred.
+        let prefer_warm_within_fair_share = within_fair_share
+            && ((empty_import_secs > 0.0 && added_import_secs < empty_import_secs)
+                || (import_overlap > 0.0
+                    && has_unknown_positive_import
+                    && added_import_secs <= empty_import_secs));
+        if prefer_warm_within_fair_share {
+            // Ensure a warm bucket with matching imports and fair-share headroom beats an
+            // empty bucket (including 0.0 when import costs are missing) while keeping
+            // lighter warm buckets preferred.
             overlap * target_bucket_secs
         } else {
             let weight = if within_fair_share {
@@ -2164,5 +2285,110 @@ mod tests {
                 "tests/test_unit_b.py",
             ]
         );
+    }
+
+    #[test]
+    fn choose_worker_count_should_support_partial_import_cost_coverage() {
+        let mut tests = Vec::new();
+        let mut cache = TimingCache::new();
+        for i in 0..16 {
+            let key = format!("tests/pandas/test_p_{i:02}.py");
+            tests.push(make_test(&key, &["bizapp", "pandas"], "", false));
+            cache.insert(key, 1.0);
+        }
+        for i in 0..18 {
+            let key = format!("tests/polars/test_l_{i:02}.py");
+            tests.push(make_test(&key, &["bizapp", "polars"], "", false));
+            cache.insert(key, 0.31);
+        }
+        for i in 0..12 {
+            let key = format!("tests/ref/test_r_{i:02}.py");
+            tests.push(make_test(&key, &["bizapp", "openpyxl"], "", false));
+            cache.insert(key, 0.14);
+        }
+        // Add one file with an uncached library plus ubiquitous uncached `bizapp`.
+        tests.push(make_test(
+            "tests/misc/test_new.py",
+            &["bizapp", "newlib"],
+            "",
+            false,
+        ));
+        cache.insert("tests/misc/test_new.py".to_string(), 0.20);
+        cache.insert(crate::cache::WORKER_STARTUP_KEY.to_string(), 0.47);
+        cache.insert(crate::cache::BASE_COLLECTION_KEY.to_string(), 0.04);
+        cache.insert(format!("{}pandas", crate::cache::IMPORT_COST_PREFIX), 0.92);
+        cache.insert(format!("{}polars", crate::cache::IMPORT_COST_PREFIX), 1.04);
+        cache.insert(
+            format!("{}openpyxl", crate::cache::IMPORT_COST_PREFIX),
+            0.50,
+        );
+
+        let sel_partial = choose_worker_count(&tests, &cache, None, 16, true);
+        let mut full_cache = cache.clone();
+        full_cache.insert(format!("{}newlib", crate::cache::IMPORT_COST_PREFIX), 0.0);
+        let sel_full = choose_worker_count(&tests, &full_cache, None, 16, true);
+
+        // 3 of 4 non-ubiquitous imports are cached (75% >= 50%), and ubiquitous `bizapp`
+        // is ignored in the denominator, so the import-cost model remains active.
+        assert_eq!(sel_partial.jobs, sel_full.jobs);
+        assert!(sel_partial.describe().contains("import/collection"));
+    }
+
+    #[test]
+    fn build_plan_should_not_mix_distinct_heavy_families_without_import_costs() {
+        let mut tests = Vec::new();
+        let mut cache = TimingCache::new();
+        for i in 0..16 {
+            let key = format!("tests/pandas/test_pandas_report_{i:02}.py");
+            tests.push(make_test(&key, &["bizapp", "pandas"], "tests", false));
+            cache.insert(key, 1.75 + (i as f64) * 0.09);
+        }
+        for i in 0..18 {
+            let key = format!("tests/polars/test_polars_pipeline_{i:02}.py");
+            tests.push(make_test(&key, &["bizapp", "polars"], "tests", false));
+            cache.insert(key, 0.55 + (i as f64) * 0.02);
+        }
+        for i in 0..12 {
+            let key = format!("tests/ref/test_ref_verify_{i:02}.py");
+            tests.push(make_test(&key, &["bizapp", "openpyxl"], "tests", false));
+            cache.insert(key, 0.25);
+        }
+        for i in 0..24 {
+            let key = format!("tests/unit/test_unit_{i:02}.py");
+            tests.push(make_test(&key, &["bizapp"], "tests", false));
+            cache.insert(key, 0.08);
+        }
+
+        // At 9 shards (matching bench/.excel-suite auto), pandas/polars/openpyxl each have
+        // room for dedicated shards and must never spill stray files across families.
+        let plan_9 = build_plan(&tests, &cache, 9);
+        assert_eq!(plan_9.parallel_buckets.len(), 9);
+        for bucket in &plan_9.parallel_buckets {
+            let families = [
+                bucket.files.iter().any(|f| f.contains("/pandas/")),
+                bucket.files.iter().any(|f| f.contains("/polars/")),
+                bucket.files.iter().any(|f| f.contains("/ref/")),
+            ]
+            .into_iter()
+            .filter(|present| *present)
+            .count();
+            assert!(
+                families <= 1,
+                "expected no cross-family heavy-import mixing at 9 shards: {bucket:?}"
+            );
+        }
+
+        // At 4 shards, pandas and polars must stay cleanly separated instead of spilling
+        // stray single files onto each other's shards.
+        let plan_4 = build_plan(&tests, &cache, 4);
+        assert_eq!(plan_4.parallel_buckets.len(), 4);
+        for bucket in &plan_4.parallel_buckets {
+            let has_pandas = bucket.files.iter().any(|f| f.contains("/pandas/"));
+            let has_polars = bucket.files.iter().any(|f| f.contains("/polars/"));
+            assert!(
+                !(has_pandas && has_polars),
+                "expected pandas and polars separated at 4 shards: {bucket:?}"
+            );
+        }
     }
 }

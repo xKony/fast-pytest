@@ -224,6 +224,7 @@ pub(crate) struct RunContext<'a> {
     pub abort: &'a AtomicBool,
     pub static_plugin: Option<StaticPlugin<'a>>,
     pub affinity_by_file: Option<&'a std::collections::HashMap<&'a str, &'a [String]>>,
+    pub serial_affinity_imports: Option<&'a [String]>,
 }
 
 /// Accumulates outcomes, test counts, timings, and report artifacts across all shards.
@@ -371,6 +372,8 @@ where
         abort: &fail_fast_triggered,
         static_plugin,
         affinity_by_file: (!affinity_by_file.is_empty()).then_some(&affinity_by_file),
+        serial_affinity_imports: (!plan.serial_files.is_empty())
+            .then_some(plan.serial_affinity_imports.as_slice()),
     };
 
     let mut serial_worker: Option<WarmWorker> = None;
@@ -518,7 +521,12 @@ where
     if !plan.serial_files.is_empty() && !fail_fast_triggered.load(Ordering::SeqCst) {
         let serial_junit = temp_dir.path().join("junit-serial.xml");
         let res = if let Some(worker) = serial_worker.take() {
-            worker.run_serial(&plan.serial_files, &serial_junit, &ctx)?
+            worker.run_serial(
+                &plan.serial_files,
+                &plan.serial_affinity_imports,
+                &serial_junit,
+                &ctx,
+            )?
         } else {
             run_shard_process(
                 "serial".to_string(),
@@ -897,25 +905,36 @@ fn run_shard_process(
                     }
                 }
                 if has_plugin_counts {
-                    if let Some(affinity_map) = ctx.affinity_by_file {
-                        if !chunk_files.is_empty()
-                            && chunk_files
-                                .iter()
-                                .all(|t| affinity_map.contains_key(target_file_key(t)))
-                        {
-                            let mut imports: Vec<String> = Vec::new();
-                            for t in chunk_files {
-                                if let Some(&imps) = affinity_map.get(target_file_key(t)) {
-                                    imports.extend(imps.iter().cloned());
+                    let chunk_imports: Option<Vec<String>> = if shard_id == "serial" {
+                        // Only emit when all serial files ran in one invocation so the
+                        // aggregated union matches the measured collection step.
+                        ctx.serial_affinity_imports
+                            .filter(|_| !multi_chunk)
+                            .map(<[String]>::to_vec)
+                    } else {
+                        ctx.affinity_by_file.and_then(|affinity_map| {
+                            (!chunk_files.is_empty()
+                                && chunk_files
+                                    .iter()
+                                    .all(|t| affinity_map.contains_key(target_file_key(t))))
+                            .then(|| {
+                                let mut imports: Vec<String> = Vec::new();
+                                for t in chunk_files {
+                                    if let Some(&imps) = affinity_map.get(target_file_key(t)) {
+                                        imports.extend(imps.iter().cloned());
+                                    }
                                 }
-                            }
-                            imports.sort_unstable();
-                            imports.dedup();
-                            collection_samples.push(CollectionSample {
-                                imports,
-                                secs: payload.collection_secs,
-                            });
-                        }
+                                imports.sort_unstable();
+                                imports.dedup();
+                                imports
+                            })
+                        })
+                    };
+                    if let Some(imports) = chunk_imports {
+                        collection_samples.push(CollectionSample {
+                            imports,
+                            secs: payload.collection_secs,
+                        });
                     }
                 }
             }
@@ -1217,6 +1236,7 @@ exit "$EXIT_CODE"
             abort: &abort,
             static_plugin: None,
             affinity_by_file: None,
+            serial_affinity_imports: None,
         };
 
         // Force 1 file per chunk with a tiny command-line budget.
@@ -1259,6 +1279,7 @@ exit "$EXIT_CODE"
             abort: &abort,
             static_plugin: None,
             affinity_by_file: None,
+            serial_affinity_imports: None,
         };
 
         let sr = run_shard_process("shard-0".to_string(), "0", 1, &files, &junit_path, &ctx)
@@ -2128,7 +2149,11 @@ def main(args, plugins=None):
             ],
             gui_files: Vec::new(),
             serial_files: vec!["tests/test_serial.py".to_string()],
-            serial_affinity_imports: vec!["openpyxl".to_string(), "polars".to_string()],
+            serial_affinity_imports: vec![
+                "openpyxl".to_string(),
+                "polars".to_string(),
+                "sqlalchemy".to_string(),
+            ],
             split_files: 0,
             split_test_count: 0,
         };
@@ -2173,5 +2198,66 @@ def main(args, plugins=None):
                 && serial_json.contains("done-test_polars_2.txt"),
             "all parallel units must finish before serial starts: {serial_json}"
         );
+        assert!(
+            summary
+                .collection_samples
+                .iter()
+                .any(|s| s.imports == vec!["sqlalchemy"]),
+            "warm serial lane must emit only uncached serial imports: {:?}",
+            summary.collection_samples
+        );
+    }
+
+    #[test]
+    fn run_plan_static_should_emit_collection_sample_for_serial_lane() {
+        let tmp = TempDir::create().expect("create test temp dir");
+        let python = find_test_python();
+        let stub_pytest = r#"class _FakeReport:
+    def __init__(self, nodeid, when, outcome, duration):
+        self.nodeid = nodeid
+        self.when = when
+        self.outcome = outcome
+        self.duration = duration
+
+
+def main(args, plugins=None):
+    assert plugins, "expected _TimingPlugin"
+    plugin = plugins[0]
+    plugin.pytest_configure(None)
+    plugin.pytest_sessionstart(None)
+    plugin.pytest_collection_finish(None)
+    plugin.pytest_runtest_logreport(_FakeReport("tests/test_serial.py::test_one", "call", "passed", 0.12))
+    plugin.pytest_sessionfinish(None, 0)
+    return 0
+"#;
+        fs::write(tmp.path().join("pytest.py"), stub_pytest).expect("write stub pytest.py");
+
+        let plan = ExecutionPlan {
+            parallel_buckets: vec![],
+            work_units: vec![],
+            gui_files: vec![],
+            serial_files: vec!["tests/test_serial.py".to_string()],
+            serial_affinity_imports: vec!["openpyxl".to_string()],
+            split_files: 0,
+            split_test_count: 0,
+        };
+        let config = RunConfig {
+            root: tmp.path().to_path_buf(),
+            pytest_cmd: PytestCmd::new(python, vec!["-m".to_string(), "pytest".to_string()]),
+            extra_args: vec![],
+            record_timings: true,
+            junit_output: None,
+            coverage: None,
+            fail_fast: false,
+            scheduler: SchedulerMode::Static,
+        };
+        let cancel = AtomicBool::new(false);
+
+        let summary = run_plan_with_options(&plan, &config, MAX_CMDLINE_LEN, &cancel, None, |_| {})
+            .expect("static serial run");
+
+        assert_eq!(summary.outcome, RunOutcome::Passed);
+        assert_eq!(summary.collection_samples.len(), 1);
+        assert_eq!(summary.collection_samples[0].imports, vec!["openpyxl"]);
     }
 }

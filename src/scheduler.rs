@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use crate::cache::{target_file_key, TimingCache};
 use crate::discovery::TestFile;
 use crate::imports::import_idf_weight;
-use crate::planner::{ExecutionPlan, WorkUnit};
+use crate::planner::{Bucket, ExecutionPlan, WorkUnit};
 
 /// Minimum percentage of parallel test files with cached timings required for `auto` mode
 /// to pick static pre-assigned shards.
@@ -168,12 +168,78 @@ pub fn resolve_scheduler_mode(
                 };
             }
 
+            let has_import_costs = plan
+                .parallel_buckets
+                .iter()
+                .any(|b| b.import_overhead_secs > 0.0);
+            if !has_import_costs {
+                if let Some((min_heavy, max_heavy)) =
+                    bucket_heavy_import_spread(tests, &plan.parallel_buckets)
+                {
+                    if max_heavy >= 2 && max_heavy >= min_heavy + 2 {
+                        return SchedulerSelection {
+                            mode: SchedulerMode::Dynamic,
+                            reason: format!(
+                                "auto: skewed heavy-import mix across shards ({max_heavy} vs {min_heavy})"
+                            ),
+                        };
+                    }
+                }
+            }
+
             SchedulerSelection {
                 mode: SchedulerMode::Static,
                 reason: format!("auto: warm cache {cached}/{total} files, balanced shards"),
             }
         }
     }
+}
+
+/// Return `(min_distinct, max_distinct)` counts of specialized (non-ubiquitous, `df <= 50%`)
+/// affinity imports per shard bucket when measured import costs are unavailable.
+fn bucket_heavy_import_spread(tests: &[TestFile], buckets: &[Bucket]) -> Option<(usize, usize)> {
+    if buckets.is_empty() {
+        return None;
+    }
+    let mut file_imports: HashMap<&str, &std::collections::BTreeSet<String>> = HashMap::new();
+    let mut doc_freq: HashMap<&str, usize> = HashMap::new();
+    for test in tests.iter().filter(|t| !t.is_serial && !t.is_gui_serial) {
+        file_imports.insert(test.key.as_str(), &test.affinity_imports);
+        for imp in &test.affinity_imports {
+            *doc_freq.entry(imp.as_str()).or_insert(0) += 1;
+        }
+    }
+    let total_docs = file_imports.len();
+    if total_docs < 2 {
+        return None;
+    }
+    let specialized: HashSet<&str> = doc_freq
+        .into_iter()
+        .filter(|&(_, df)| df < total_docs && df * 2 <= total_docs)
+        .map(|(imp, _)| imp)
+        .collect();
+    if specialized.is_empty() {
+        return None;
+    }
+    let mut min_count = usize::MAX;
+    let mut max_count = 0usize;
+    let mut seen: HashSet<&str> = HashSet::new();
+    for bucket in buckets {
+        seen.clear();
+        for target in &bucket.files {
+            if let Some(&imps) = file_imports.get(target_file_key(target)) {
+                for imp in imps {
+                    if specialized.contains(imp.as_str()) {
+                        seen.insert(imp.as_str());
+                    }
+                }
+            }
+        }
+        let count = seen.len();
+        min_count = min_count.min(count);
+        max_count = max_count.max(count);
+    }
+    Some((min_count, max_count))
 }
 
 /// Weight applied to a worker's own warm import/conftest overlap relative to the
@@ -988,6 +1054,70 @@ mod tests {
         assert_eq!(sel.mode, SchedulerMode::Dynamic);
         assert!(
             sel.describe().contains("skewed shard spread"),
+            "{}",
+            sel.describe()
+        );
+    }
+
+    #[test]
+    fn resolve_scheduler_mode_should_pick_dynamic_when_heavy_import_mix_is_skewed_without_costs() {
+        let mut tests = Vec::new();
+        let mut cache = TimingCache::new();
+        for i in 0..8 {
+            let key = format!("tests/test_{i}.py");
+            let imps = match i {
+                0..=2 => vec!["bizapp", "pandas"],
+                3 | 4 => vec!["bizapp", "polars"],
+                5 => vec!["bizapp", "openpyxl"],
+                _ => vec!["bizapp"],
+            };
+            tests.push(TestFile {
+                key: key.clone(),
+                affinity_imports: imps.into_iter().map(String::from).collect(),
+                gui_imports: std::collections::BTreeSet::new(),
+                conftest_dir: String::new(),
+                is_serial: false,
+                is_gui_serial: false,
+                split_safe: false,
+                test_nodes: std::collections::BTreeSet::new(),
+            });
+            cache.insert(key, 1.0);
+        }
+        // Both buckets look identical on `estimated_secs` with missing import costs,
+        // but shard-1 imports 3 specialized stacks vs 1 on shard-0.
+        let plan = ExecutionPlan {
+            parallel_buckets: vec![
+                crate::planner::Bucket {
+                    id: 0,
+                    files: vec!["tests/test_0.py".to_string(), "tests/test_1.py".to_string()],
+                    estimated_secs: 4.0,
+                    import_overhead_secs: 0.0,
+                    affinity_groups: vec!["pandas".to_string()],
+                },
+                crate::planner::Bucket {
+                    id: 1,
+                    files: vec![
+                        "tests/test_2.py".to_string(),
+                        "tests/test_3.py".to_string(),
+                        "tests/test_5.py".to_string(),
+                    ],
+                    estimated_secs: 4.0,
+                    import_overhead_secs: 0.0,
+                    affinity_groups: vec!["pandas".to_string(), "polars".to_string()],
+                },
+            ],
+            work_units: tests.iter().map(|t| unit(&t.key, 1.0, &[], "")).collect(),
+            serial_files: vec![],
+            gui_files: vec![],
+            serial_affinity_imports: vec![],
+            split_files: 0,
+            split_test_count: 0,
+        };
+
+        let sel = resolve_scheduler_mode(SchedulerMode::Auto, &tests, &cache, &plan, 2);
+        assert_eq!(sel.mode, SchedulerMode::Dynamic);
+        assert!(
+            sel.describe().contains("skewed heavy-import mix"),
             "{}",
             sel.describe()
         );

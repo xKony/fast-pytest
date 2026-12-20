@@ -487,6 +487,7 @@ pub(crate) struct WarmWorker {
     out_path: PathBuf,
     err_path: PathBuf,
     extra_pytest_args: Vec<String>,
+    warmed_imports: HashSet<String>,
 }
 
 impl WarmWorker {
@@ -508,6 +509,7 @@ impl WarmWorker {
     pub(crate) fn run_serial(
         mut self,
         files: &[String],
+        serial_affinity_imports: &[String],
         junit_path: &Path,
         ctx: &RunContext<'_>,
     ) -> Result<ShardResult, String> {
@@ -619,6 +621,7 @@ impl WarmWorker {
         }
 
         let mut total_counts = TestCounts::default();
+        let had_plugin_payload = done.counts.is_some();
         if let Some(counts) = done.counts {
             total_counts.merge(&counts);
         } else if let Some(ref out_str) = batch_stdout {
@@ -627,6 +630,7 @@ impl WarmWorker {
 
         let mut file_durations = BTreeMap::new();
         let mut test_durations = BTreeMap::new();
+        let mut collection_samples = Vec::new();
         if outcome == RunOutcome::Passed && config.record_timings {
             record_filtered_durations(
                 files,
@@ -635,6 +639,19 @@ impl WarmWorker {
                 &mut file_durations,
                 &mut test_durations,
             );
+            if had_plugin_payload {
+                let mut new_imports: Vec<String> = serial_affinity_imports
+                    .iter()
+                    .filter(|imp| !self.warmed_imports.contains(imp.as_str()))
+                    .cloned()
+                    .collect();
+                new_imports.sort_unstable();
+                new_imports.dedup();
+                collection_samples.push(CollectionSample {
+                    imports: new_imports,
+                    secs: done.collection_secs,
+                });
+            }
         }
 
         let mut junit_xmls = Vec::new();
@@ -660,7 +677,7 @@ impl WarmWorker {
             test_durations,
             worker_startups: Vec::new(),
             startup_overheads: Vec::new(),
-            collection_samples: Vec::new(),
+            collection_samples,
             junit_xmls,
             coverage_files: cov_file.into_iter().collect(),
         })
@@ -1018,6 +1035,7 @@ fn run_persistent_worker(
                     out_path: out_path.clone(),
                     err_path: err_path.clone(),
                     extra_pytest_args: python_cmd.extra_pytest_args.clone(),
+                    warmed_imports,
                 });
             } else {
                 let _ = writeln!(stdin, r#"{{"cmd":"shutdown"}}"#);
