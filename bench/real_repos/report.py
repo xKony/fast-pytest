@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from .env_info import format_env_summary, redact_env_for_sharing, sanitize_path_str
+from .parity import format_parity_diff_summary, render_parity_diff_markdown
 
 
 def _redact_text_fields(obj: Any) -> Any:
@@ -31,11 +32,31 @@ def _fmt_counts(counts: dict[str, int] | None) -> str:
     if not counts:
         return "-"
     parts = []
-    for key in ("passed", "failed", "errors", "skipped", "xfailed", "xpassed"):
+    for key in (
+        "passed",
+        "failed",
+        "errors",
+        "skipped",
+        "xfailed",
+        "xpassed",
+        "subtests_passed",
+        "subtests_failed",
+    ):
         val = counts.get(key)
         if val:
-            parts.append(f"{val} {key}")
+            label = key.replace("_", " ")
+            parts.append(f"{val} {label}")
     return ", ".join(parts) if parts else "-"
+
+
+def _fmt_cache_state(state: dict[str, Any] | None) -> str:
+    if not state:
+        return "-"
+    if not state.get("exists"):
+        return "missing"
+    if state.get("parse_error"):
+        return "invalid"
+    return f"{state.get('file_entries', 0)}f/{state.get('test_entries', 0)}t"
 
 
 def render_markdown_report(record: dict[str, Any], *, redact: bool = True) -> str:
@@ -58,6 +79,15 @@ def render_markdown_report(record: dict[str, Any], *, redact: bool = True) -> st
         f"- **Repo**: `{repo.get('slug')}` @ `{repo.get('short_sha')}` ({repo.get('branch')})",
         f"- **Python / pytest**: `{py_vers.get('python')}` / `{py_vers.get('pytest')}` (xdist: `{py_vers.get('pytest_xdist') or 'none'}`)",
     ]
+    plugins = py_vers.get("pytest_plugins") or {}
+    if isinstance(plugins, dict) and plugins:
+        shown = [f"{k} {v}" for k, v in list(plugins.items())[:15]]
+        extra = f" (+{len(plugins) - 15} more)" if len(plugins) > 15 else ""
+        lines.append(f"- **Pytest plugins**: {', '.join(shown)}{extra}")
+    env_overrides = data.get("config", {}).get("env_overrides") or {}
+    if isinstance(env_overrides, dict) and env_overrides:
+        pairs = [f"`{k}={v}`" for k, v in sorted(env_overrides.items())]
+        lines.append(f"- **Env overrides**: {', '.join(pairs)}")
     if data.get("notes"):
         lines.append(f"- **Notes**: {data['notes']}")
 
@@ -105,12 +135,30 @@ def render_markdown_report(record: dict[str, Any], *, redact: bool = True) -> st
                 else "-"
             )
             match_val = r.get("count_match")
-            parity = "OK" if match_val is True else ("MISMATCH" if match_val is False else "-")
+            if r.get("baseline_flaky"):
+                parity = "FLAKY"
+            elif match_val is True:
+                parity = "OK"
+            elif match_val is False:
+                parity = format_parity_diff_summary(r.get("parity_diff")) if r.get("parity_diff") else "MISMATCH"
+            else:
+                parity = "-"
             flags: list[str] = []
             if r.get("timed_out"):
                 flags.append("TIMEOUT")
             if r.get("power_changed"):
                 flags.append("POWER_CHANGED")
+            if r.get("not_warm"):
+                flags.append("NOT_WARM")
+            if r.get("worker_crashed"):
+                flags.append("WORKER_CRASH")
+            if r.get("stdout_summary_mismatch"):
+                flags.append("STDOUT_SUMMARY_MISMATCH")
+            if r.get("non_median_mismatch"):
+                flags.append("NON_MEDIAN_MISMATCH")
+            ss = (r.get("scheduler_info") or {}).get("shard_stats") or {}
+            if ss.get("imbalance_ratio") is not None:
+                flags.append(f"skew {ss['imbalance_ratio']:.2f}x")
             if r.get("repeat_stats"):
                 rs = r["repeat_stats"]
                 flags.append(
@@ -119,6 +167,122 @@ def render_markdown_report(record: dict[str, Any], *, redact: bool = True) -> st
             exit_str = str(r.get("exit_code"))
             lines.append(
                 f"| {r['label']} | {r['wall_seconds']:.2f} | {speedup} | {exit_str} | {cpu} | {_fmt_counts(r.get('counts'))} | {parity} | {', '.join(flags) or '-'} |"
+            )
+
+        sched_rows: list[str] = []
+        for r in results:
+            si = r.get("scheduler_info")
+            if not si and r.get("cache_before") is None and r.get("cache_after") is None:
+                continue
+            si = si or {}
+            sched_used = si.get("scheduler_used") or "-"
+            notes_parts: list[str] = []
+            if si.get("split_summary"):
+                notes_parts.append(si["split_summary"])
+            if si.get("serial_file_count"):
+                notes_parts.append(f"{si['serial_file_count']} serial files")
+            if r.get("not_warm"):
+                notes_parts.append("NOT_WARM")
+            cache_str = f"{_fmt_cache_state(r.get('cache_before'))} -> {_fmt_cache_state(r.get('cache_after'))}"
+            ss = si.get("shard_stats") or {}
+            if ss.get("min_seconds") is not None and ss.get("max_seconds") is not None:
+                skew = f" ({ss['imbalance_ratio']:.2f}x)" if ss.get("imbalance_ratio") is not None else ""
+                bal_str = f"{ss['min_seconds']:.2f}–{ss['max_seconds']:.2f}s{skew}"
+            else:
+                bal_str = "-"
+            serial_str = f"{ss['serial_seconds']:.2f}s" if ss.get("serial_seconds") is not None else "-"
+            crash_str = f"{len(r['worker_crashes'])} crash(es)" if r.get("worker_crashes") else "-"
+            sched_rows.append(
+                f"| {r['label']} | {sched_used} | {', '.join(notes_parts) or '-'} | {cache_str} | {bal_str} | {serial_str} | {crash_str} |"
+            )
+        if sched_rows:
+            lines.extend(
+                [
+                    "",
+                    "## Scheduler & Shard Balance",
+                    "",
+                    "| Step | Actual Scheduler | Details | Cache (before → after) | Parallel min–max (skew) | Serial | Crashes |",
+                    "| --- | --- | --- | --- | ---: | ---: | --- |",
+                    *sched_rows,
+                ]
+            )
+
+        diag_sections: list[str] = []
+        for r in results:
+            if r.get("baseline_flaky") or r.get("count_match") is False:
+                diff = r.get("parity_diff")
+                if diff is not None:
+                    heading = (
+                        f"{r['label']} (baseline flaky across trials)"
+                        if r.get("baseline_flaky")
+                        else r["label"]
+                    )
+                    diag_sections.extend(
+                        render_parity_diff_markdown(
+                            heading,
+                            diff,
+                            junit_file=r.get("parity_junit_file"),
+                            baseline_junit_file=r.get("baseline_junit_file"),
+                        )
+                    )
+                else:
+                    diag_sections.extend(
+                        [
+                            f"### {r['label']}",
+                            "",
+                            f"- **Summary**: `{'BASELINE FLAKY' if r.get('baseline_flaky') else 'COUNT MISMATCH'}` (no per-test JUnit XML diff available)",
+                        ]
+                    )
+                    if r.get("parity_trials"):
+                        diag_sections.append(f"- **Trials**: {', '.join(r['parity_trials'])}")
+                    diag_sections.append("")
+                if r.get("parity_trials") and diff is not None:
+                    # Insert per-trial summary line right after the heading bullet block.
+                    diag_sections.insert(len(diag_sections) - 1, f"- **Trials**: {', '.join(r['parity_trials'])}")
+
+            if r.get("stdout_summary_mismatch"):
+                sd = r.get("stdout_summary_diff") or {}
+                diag_sections.extend(
+                    [
+                        f"### {r['label']} (stdout summary != JUnit XML)",
+                        "",
+                        f"- **Trial**: run {sd.get('trial_index', '?')} of {sd.get('trial_count', '?')}",
+                        f"- **Stdout line**: `{sd.get('stdout_line') or '-'}`",
+                        f"- **Stdout counts**: {_fmt_counts(sd.get('stdout_counts'))}",
+                        f"- **JUnit XML counts**: {_fmt_counts(sd.get('junit_counts'))}",
+                    ]
+                )
+                if sd.get("log_file"):
+                    diag_sections.append(f"- **Log**: `{sd['log_file']}`")
+                if sd.get("junit_file"):
+                    diag_sections.append(f"- **JUnit XML**: `{sd['junit_file']}`")
+                diag_sections.append("")
+
+            if r.get("not_warm"):
+                diag_sections.extend(
+                    [
+                        f"### {r['label']} (not warm)",
+                        "",
+                        f"- **Reason**: {r.get('not_warm_reason') or 'cache missing or empty before warm run'}",
+                        "",
+                    ]
+                )
+
+            if r.get("worker_crashes"):
+                diag_sections.extend([f"### {r['label']} (worker crash)", ""])
+                for line in r["worker_crashes"]:
+                    diag_sections.append(f"- `{line}`")
+                if r.get("log_file"):
+                    diag_sections.append(f"- **Log**: `{r['log_file']}`")
+                diag_sections.append("")
+        if diag_sections:
+            lines.extend(["", "## Parity Diagnostics", "", *diag_sections])
+        elif data.get("config", {}).get("verify_junit") is False:
+            lines.extend(
+                [
+                    "",
+                    "> Note: `--no-verify-junit` was set; parity was checked by aggregate counts only.",
+                ]
             )
 
     lines.append("")
@@ -243,6 +407,10 @@ def compare_runs(run_a: dict[str, Any], run_b: dict[str, Any]) -> str:
         drift_warnings.append(
             f"Python/pytest differs: A=({py_a.get('python')}/{py_a.get('pytest')}) vs B=({py_b.get('python')}/{py_b.get('pytest')})."
         )
+    env_ov_a = run_a.get("config", {}).get("env_overrides") or {}
+    env_ov_b = run_b.get("config", {}).get("env_overrides") or {}
+    if env_ov_a != env_ov_b:
+        drift_warnings.append(f"Env overrides differ: A={env_ov_a} vs B={env_ov_b}.")
 
     if drift_warnings:
         lines.append("")
@@ -274,6 +442,14 @@ def compare_runs(run_a: dict[str, Any], run_b: dict[str, Any]) -> str:
         ea = sa.get("exit_code") if sa else "-"
         eb = sb.get("exit_code") if sb else "-"
         status = f"exit {ea}->{eb}"
+        if sb and sb.get("count_match") is False:
+            status += " [B parity mismatch]"
+        if sb and sb.get("stdout_summary_mismatch"):
+            status += " [B stdout!=junit]"
+        if (sa and sa.get("not_warm")) or (sb and sb.get("not_warm")):
+            status += " [NOT_WARM]"
+        if sb and sb.get("worker_crashed"):
+            status += " [B crash]"
         if sa and sb and sa.get("counts") != sb.get("counts"):
             status += " [counts differ]"
         lines.append(f"{k:<48} {ta_str:>8} {tb_str:>8} {delta_str:>10} {pct_str:>9}  {status}")

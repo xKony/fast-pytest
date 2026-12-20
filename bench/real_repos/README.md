@@ -63,5 +63,16 @@ python bench/real_repos/orchestrator.py compare bench/.repos/_results/<run_a>.js
   - Linux: `/sys/class/power_supply/*`, CPU `scaling_governor`, `energy_performance_preference`, and ACPI `platform_profile`.
   - macOS: `pmset -g batt` and `lowpowermode`.
   - Flags mid-run power changes (`POWER_CHANGED`) if AC is unplugged or the power plan changes during a step.
-- **Hardware & environment**: OS/version/arch, CPU model, physical/logical core count, nominal MHz, total/available RAM, Python/pytest/pytest-xdist versions, target repo SHA, and `fast-pytest` `--version` + SHA-256. Reports redact `hostname` and replace your home directory with `~` by default so Markdown/JSON output is safe to paste directly into GitHub issues, PRs, or the README (pass `--no-redact` to keep raw local values).
-- **Per-step telemetry**: wall time (median/min/max with `--repeat`), average & peak system CPU %, exit code, timeout flag, test counts (parsed from stdout or `--junitxml` with `--verify-junit`), baseline count parity check, and full per-step logs in `bench/.repos/_results/_logs/`.
+- **Hardware & environment**: OS/version/arch, CPU model, physical/logical core count, nominal MHz, total/available RAM, Python/pytest/pytest-xdist versions, installed `pytest` plugins (via `pytest11` entry points), env overrides (`--env` / manifest `env`), target repo SHA, and `fast-pytest` `--version` + SHA-256. Reports redact `hostname` and replace your home directory with `~` by default so Markdown/JSON output is safe to paste directly into GitHub issues, PRs, or the README (pass `--no-redact` to keep raw local values).
+- **Per-step telemetry & per-test parity**: wall time (median/min/max with `--repeat`), average & peak system CPU %, exit code, timeout flag, test counts (including pytest 9 `subtests passed`), cache before/after state, actual scheduler used, split count, per-shard/worker min/max skew ratio, serial lane duration, and full per-step logs in `bench/.repos/_results/_logs/`.
+- **Exact per-test parity & bug-surface diagnostics (on by default)**: saves per-trial JUnit XML reports under `bench/.repos/_results/_logs/<run>/_junit/` and compares **every trial** (not just the median) against the sequential `pytest` baseline. Reports flag:
+  - missing tests, extra tests, duplicate executions, and fewer executions than baseline
+  - outcome flips (`passed -> failed`, `passed -> error`, `skipped -> passed`, `xfailed`, etc.) even when aggregate counts happen to match
+  - `STDOUT_SUMMARY_MISMATCH`: `fast-pytest`'s stdout summary disagrees with its own JUnit XML core counts (e.g. pytest 9 subtests counted as regular tests)
+  - `NOT_WARM`: a step marked `warm` ran with a missing or empty timing cache (e.g. `-m`/`-k` disabled cache recording)
+  - `WORKER_CRASH`: worker crash lines extracted directly from step logs
+  - non-median trial mismatches (`NON_MEDIAN_MISMATCH`) and baseline flakiness across sequential repeat trials (`FLAKY`)
+  - pass `--no-verify-junit` to disable JUnit XML injection and fall back to aggregate stdout count parity.
+- **Modern repo setup & manifest options**:
+  - Auto-detects both `[project.optional-dependencies]` and PEP 735 `[dependency-groups]` (following `include-group`), and runs `uv` from a neutral cwd so repo-local `uv` version pins don't block setup.
+  - Per-repo manifest entries (and matching CLI flags) support `env` (`--env KEY=VAL`), `timeout` (`--timeout`), `pip_packages` (`--pip-package`), `dependency_groups` (`--dependency-groups`), and `skip_seq` (`--skip-seq`).

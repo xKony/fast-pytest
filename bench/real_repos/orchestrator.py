@@ -115,6 +115,19 @@ def _parse_csv_list(raw: str) -> list[str]:
     return [item.strip() for item in raw.split(",") if item.strip()]
 
 
+def _parse_env_pairs(raw_pairs: list[str] | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for item in raw_pairs or []:
+        if "=" not in item:
+            raise ValueError(f"Invalid --env value '{item}': expected KEY=VAL")
+        key, val = item.split("=", 1)
+        key = key.strip()
+        if not key:
+            raise ValueError(f"Invalid --env value '{item}': key cannot be empty")
+        out[key] = val
+    return out
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     targets: list[dict[str, Any]] = []
     if args.manifest:
@@ -176,6 +189,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
     work_dir = Path(args.work_dir).resolve()
     results_dir = Path(args.results_dir).resolve()
     cli_pytest_args = parse_extra_pytest_args(args.pytest_args)
+    try:
+        cli_env = _parse_env_pairs(args.env)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
     failures = 0
     for entry in targets:
@@ -189,11 +207,21 @@ def _cmd_run(args: argparse.Namespace) -> int:
         spec = parse_repo_spec(repo_raw, ref_override=ref)
         serial_patterns = [*(entry.get("serial_patterns") or []), *(args.serial_pattern or [])]
         extras = args.extras if args.extras is not None else entry.get("extras")
+        dependency_groups = (
+            args.dependency_groups
+            if args.dependency_groups is not None
+            else entry.get("dependency_groups")
+        )
         requirements = args.requirements if args.requirements is not None else entry.get("requirements")
+        pip_packages = [*(entry.get("pip_packages") or []), *(args.pip_package or [])]
         pytest_args = cli_pytest_args or list(entry.get("pytest_args") or [])
+        manifest_env = {str(k): str(v) for k, v in (entry.get("env") or {}).items()}
+        env_overrides = {**manifest_env, **cli_env}
         changed_file = args.changed_file if args.changed_file is not None else entry.get("changed_file")
         jobs = args.jobs if args.jobs is not None else int(entry.get("jobs", 4))
         high_jobs = args.high_jobs if args.high_jobs is not None else entry.get("high_jobs")
+        timeout_secs = args.timeout if args.timeout is not None else float(entry.get("timeout", 600.0))
+        skip_seq = args.skip_seq or bool(entry.get("skip_seq", False))
 
         cfg = RunConfig(
             repo=spec,
@@ -208,18 +236,21 @@ def _cmd_run(args: argparse.Namespace) -> int:
             xdist_modes=xdist_modes,
             xdist_jobs=xdist_jobs,
             include_no_split=args.include_no_split,
-            skip_seq=args.skip_seq,
+            skip_seq=skip_seq,
             skip_setup=args.skip_setup,
             update_repo=args.update,
             python_version=args.python_version,
             extras=extras,
+            dependency_groups=dependency_groups,
             requirements=requirements,
+            pip_packages=pip_packages,
             installer=args.installer,
             serial_patterns=serial_patterns,
             pytest_args=pytest_args,
+            env_overrides=env_overrides,
             changed_file=changed_file,
-            verify_junit=args.verify_junit,
-            timeout_secs=args.timeout,
+            verify_junit=not args.no_verify_junit,
+            timeout_secs=timeout_secs,
             dry_run_only=args.dry_run_only,
             require_ac=args.require_ac,
             run_label=args.label,
@@ -236,7 +267,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
             print(f"Saved MD:   {sanitize_path_str(str(md_path)) if redact else md_path}")
             print("")
             if any(
-                (r.get("exit_code") not in (0, None)) or (r.get("count_match") is False)
+                (r.get("exit_code") not in (0, None))
+                or (r.get("count_match") is False)
+                or bool(r.get("stdout_summary_mismatch"))
+                or bool(r.get("worker_crashed"))
                 for r in record.get("results", [])
             ):
                 failures += 1
@@ -308,13 +342,45 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--skip-setup", action="store_true", help="Skip pip/uv install (reuse existing .venv).")
     p_run.add_argument("--python-version", help="Python version to request from uv/venv (e.g. 3.13).")
     p_run.add_argument("--extras", nargs="*", help="Override pyproject extras to install (e.g. test dev).")
+    p_run.add_argument(
+        "--dependency-groups",
+        nargs="*",
+        help="Override PEP 735 [dependency-groups] to install (e.g. tests dev).",
+    )
     p_run.add_argument("--requirements", nargs="*", help="Override requirements*.txt files to install.")
+    p_run.add_argument(
+        "--pip-package",
+        action="append",
+        default=[],
+        help="Extra package spec to install in target venv (repeatable).",
+    )
     p_run.add_argument("--installer", choices=("auto", "uv", "pip"), default="auto")
     p_run.add_argument("--serial-pattern", action="append", default=[], help="Extra --serial-pattern (repeatable).")
     p_run.add_argument("--pytest-args", help="Quoted extra args forwarded to pytest (default: '-q').")
+    p_run.add_argument(
+        "--env",
+        action="append",
+        default=[],
+        help="Environment variable override KEY=VAL for test runs (repeatable).",
+    )
     p_run.add_argument("--changed-file", help="Relative file path to touch for a --changed smoke test (auto-restored).")
-    p_run.add_argument("--verify-junit", action="store_true", help="Pass --junitxml to verify exact test counts.")
-    p_run.add_argument("--timeout", type=float, default=600.0, help="Per-step timeout in seconds (default: 600).")
+    p_run.add_argument(
+        "--verify-junit",
+        action="store_true",
+        default=True,
+        help="Verify per-test parity via saved JUnit XML reports (enabled by default).",
+    )
+    p_run.add_argument(
+        "--no-verify-junit",
+        action="store_true",
+        help="Disable JUnit XML injection and fall back to aggregate stdout count parity.",
+    )
+    p_run.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Per-step timeout in seconds (overrides manifest 'timeout'; default: 600).",
+    )
     p_run.add_argument("--dry-run-only", action="store_true", help="Clone, setup, and run --dry-run only.")
     p_run.add_argument("--require-ac", action="store_true", help="Abort if running on battery power.")
     p_run.add_argument("--label", help="Optional tag saved in the report filename and header (e.g. v0.2.2).")

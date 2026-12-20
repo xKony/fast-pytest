@@ -1,0 +1,240 @@
+"""Unit tests for bench/real_repos telemetry, cache checks, stdout cross-checks, and PEP 735 setup."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+_PKG_PARENT = Path(__file__).resolve().parent.parent
+if str(_PKG_PARENT) not in sys.path:
+    sys.path.insert(0, str(_PKG_PARENT))
+
+from real_repos.orchestrator import _parse_env_pairs  # noqa: E402
+from real_repos.repo_setup import _detect_dependency_groups, resolve_dependency_groups  # noqa: E402
+from real_repos.report import compare_runs, render_markdown_report  # noqa: E402
+from real_repos.runner import (  # noqa: E402
+    _evaluate_step_parity,
+    _execute_step,
+    _inspect_cache,
+    _parse_counts_from_text,
+    _parse_fast_run_telemetry,
+    _strip_internal_fields,
+)
+
+
+class TestTelemetryAndSetup(unittest.TestCase):
+    def test_parse_counts_handles_pytest9_subtests(self) -> None:
+        counts, line = _parse_counts_from_text(
+            "collected 779 items\n779 passed, 21217 subtests passed in 33.05s\n"
+        )
+        self.assertEqual(counts, {"passed": 779, "subtests_passed": 21217})
+        self.assertEqual(line, "779 passed, 21217 subtests passed in 33.05s")
+
+        fp_counts, fp_line = _parse_counts_from_text(
+            "fast-pytest: PASSED (21996 passed) in 58.07s wall time\n"
+        )
+        self.assertEqual(fp_counts, {"passed": 21996})
+        self.assertEqual(fp_line, "fast-pytest: PASSED (21996 passed) in 58.07s wall time")
+
+    def test_inspect_cache_counts_meta_file_and_test_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            missing = _inspect_cache(d / "nope.json")
+            self.assertEqual(missing, {"exists": False, "file_entries": 0, "test_entries": 0, "meta_entries": 0})
+
+            cache_path = d / "cache.json"
+            cache_path.write_text(
+                json.dumps(
+                    {
+                        "__meta__/startup_overhead_secs": 1.2,
+                        "__meta__/worker_startup_secs": 0.4,
+                        "tests/test_a.py": 2.0,
+                        "tests/test_a.py::test_one": 0.5,
+                        "tests/test_b.py": 1.0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                _inspect_cache(cache_path),
+                {"exists": True, "file_entries": 2, "test_entries": 1, "meta_entries": 2},
+            )
+
+    def test_parse_fast_run_telemetry_static_dynamic_and_crash(self) -> None:
+        static_out = "\n".join(
+            [
+                "fast-pytest: planned 35 test file(s) (1 split into 85 tests) into 4 parallel shard(s) in 162.3 ms",
+                "[PASS] shard-3 (15.23s)",
+                "[PASS] shard-2 (55.30s)",
+                "[PASS] shard-0 (67.37s)",
+                "[PASS] shard-1 (67.67s)",
+                "fast-pytest: PASSED (64243 passed, 1 skipped, 446 deselected) in 67.68s wall time",
+            ]
+        )
+        si = _parse_fast_run_telemetry(static_out)
+        self.assertEqual(si["scheduler_used"], "static")
+        self.assertEqual(si["split_summary"], "1 split into 85 tests")
+        self.assertEqual(si["shard_stats"]["min_seconds"], 15.23)
+        self.assertEqual(si["shard_stats"]["max_seconds"], 67.67)
+        self.assertEqual(si["shard_stats"]["imbalance_ratio"], 4.44)
+        self.assertIsNone(si["shard_stats"]["serial_seconds"])
+
+        dyn_out = "\n".join(
+            [
+                "fast-pytest: planned 31 test file(s) across 4 dynamic worker(s) + 10 serial file(s) in 99.9 ms",
+                "[PASS] worker-0 (5 units) (9.68s)",
+                "[FAIL] worker-2 (5 units, aborted) (14.40s)",
+                "[FAIL] serial (10.30s)",
+                "fast-pytest: error: worker-0 crashed while running `tests/test_relational.py`",
+            ]
+        )
+        di = _parse_fast_run_telemetry(dyn_out)
+        self.assertEqual(di["scheduler_used"], "dynamic")
+        self.assertEqual(di["serial_file_count"], 10)
+        self.assertEqual(di["shard_stats"]["serial_seconds"], 10.3)
+        self.assertEqual(di["shard_stats"]["count"], 2)
+        self.assertEqual(len(di["worker_crashes"]), 1)
+
+    def test_stdout_vs_junit_mismatch_detected_for_subtest_bug(self) -> None:
+        junit_ok = {
+            "counts": {"total": 779, "passed": 779, "failed": 0, "errors": 0, "skipped": 0, "xfailed": 0},
+            "cases": {f"m::t{i}": ["passed"] for i in range(5)},
+            "details": {},
+            "duplicates": {},
+        }
+        base = {
+            "label": "pytest (sequential)",
+            "kind": "baseline",
+            "exit_code": 0,
+            "wall_seconds": 33.0,
+            "counts": dict(junit_ok["counts"]),
+            "stdout_counts": {"passed": 779, "subtests_passed": 21217},
+            "junit_counts": dict(junit_ok["counts"]),
+            "_junit_parsed": junit_ok,
+            "_trials": [
+                {
+                    "counts": dict(junit_ok["counts"]),
+                    "stdout_counts": {"passed": 779, "subtests_passed": 21217},
+                    "junit_counts": dict(junit_ok["counts"]),
+                    "_junit_parsed": junit_ok,
+                }
+            ],
+        }
+        fp_step = {
+            "label": "fast-pytest[dev] -j 4 (auto, warm)",
+            "kind": "fast-pytest",
+            "exit_code": 0,
+            "wall_seconds": 25.0,
+            "counts": dict(junit_ok["counts"]),
+            "stdout_counts": {"passed": 21996},
+            "stdout_summary_line": "fast-pytest: PASSED (21996 passed) in 25.00s wall time",
+            "junit_counts": dict(junit_ok["counts"]),
+            "not_warm": True,
+            "not_warm_reason": "cache file missing before warm run",
+            "worker_crashed": True,
+            "worker_crashes": ["worker-0 crashed while running `tests/test_a.py`"],
+            "scheduler_info": {
+                "scheduler_used": "dynamic",
+                "shard_stats": {"min_seconds": 5.0, "max_seconds": 12.5, "imbalance_ratio": 2.5, "serial_seconds": 3.0},
+            },
+            "cache_before": {"exists": False, "file_entries": 0, "test_entries": 0, "meta_entries": 0},
+            "cache_after": {"exists": False, "file_entries": 0, "test_entries": 0, "meta_entries": 0},
+            "_junit_parsed": junit_ok,
+            "_trials": [
+                {
+                    "counts": dict(junit_ok["counts"]),
+                    "stdout_counts": {"passed": 21996},
+                    "stdout_summary_line": "fast-pytest: PASSED (21996 passed) in 25.00s wall time",
+                    "junit_counts": dict(junit_ok["counts"]),
+                    "_junit_parsed": junit_ok,
+                }
+            ],
+        }
+        _evaluate_step_parity(base, base)
+        _evaluate_step_parity(fp_step, base)
+        _strip_internal_fields(base)
+        _strip_internal_fields(fp_step)
+
+        self.assertFalse(base.get("stdout_summary_mismatch", False))
+        self.assertTrue(fp_step["count_match"])
+        self.assertTrue(fp_step["stdout_summary_mismatch"])
+        self.assertEqual(fp_step["stdout_summary_diff"]["stdout_counts"], {"passed": 21996})
+
+        record = {
+            "repo": {"slug": "more-itertools/more-itertools", "short_sha": "abc", "branch": "main"},
+            "env": {"timestamp_utc": "2026-01-01T00:00:00+00:00", "power": {}, "cpu": {}, "memory": {}},
+            "venv": {"versions": {"python": "3.13", "pytest": "9.2.0", "pytest_plugins": {"pytest-xdist": "3.9.0"}}},
+            "config": {"verify_junit": True, "env_overrides": {"MPLBACKEND": "Agg"}, "binaries": []},
+            "results": [base, fp_step],
+        }
+        md = render_markdown_report(record, redact=False)
+        self.assertIn("Pytest plugins", md)
+        self.assertIn("`MPLBACKEND=Agg`", md)
+        self.assertIn("## Scheduler & Shard Balance", md)
+        self.assertIn("NOT_WARM", md)
+        self.assertIn("STDOUT_SUMMARY_MISMATCH", md)
+        self.assertIn("WORKER_CRASH", md)
+        self.assertIn("21996 passed", md)
+
+        cmp_out = compare_runs(
+            {**record, "config": {"env_overrides": {}}},
+            record,
+        )
+        self.assertIn("Env overrides differ", cmp_out)
+        self.assertIn("[B stdout!=junit]", cmp_out)
+        self.assertIn("[NOT_WARM]", cmp_out)
+        self.assertIn("[B crash]", cmp_out)
+
+    def test_execute_step_env_override_and_not_warm_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            cache = d / "missing_cache.json"
+            res = _execute_step(
+                "env_check",
+                [sys.executable, "-c", "import os; print(os.environ['FP_TEST_VAR'])"],
+                cwd=d,
+                timeout_secs=15.0,
+                log_dir=d / "logs",
+                cache_file=cache,
+                expect_warm=True,
+                env_overrides={"FP_TEST_VAR": "hello_bench"},
+                meta={"kind": "fast-pytest"},
+            )
+            self.assertEqual(res["exit_code"], 0)
+            self.assertTrue(res["not_warm"])
+            self.assertIn("hello_bench", Path(res["log_file"]).read_text(encoding="utf-8"))
+
+    def test_resolve_dependency_groups_with_include_and_cycle(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "pyproject.toml").write_text(
+                '[dependency-groups]\n'
+                'base = ["pytest>=9", {include-group = "tests"}]\n'
+                'tests = [{include-group = "base"}, "hypothesis>=6", "pytest>=9"]\n'
+                'dev = ["ruff"]\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(_detect_dependency_groups(repo), ["tests"])
+            specs = resolve_dependency_groups(
+                {
+                    "dependency-groups": {
+                        "base": ["pytest>=9", {"include-group": "tests"}],
+                        "tests": [{"include-group": "base"}, "hypothesis>=6", "pytest>=9"],
+                        "dev": ["ruff"],
+                    }
+                },
+                ["tests"],
+            )
+            self.assertEqual(specs, ["pytest>=9", "hypothesis>=6"])
+
+    def test_parse_env_pairs(self) -> None:
+        self.assertEqual(_parse_env_pairs(["MPLBACKEND=Agg", "FOO=a=b"]), {"MPLBACKEND": "Agg", "FOO": "a=b"})
+        with self.assertRaises(ValueError):
+            _parse_env_pairs(["NO_EQUALS"])
+
+
+if __name__ == "__main__":
+    unittest.main()

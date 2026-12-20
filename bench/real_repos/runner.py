@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import re
 import shlex
 import shutil
@@ -11,22 +13,40 @@ import subprocess
 import sys
 import tempfile
 import time
-import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from .env_info import CpuSampler, capture_env_snapshot
+from .parity import (
+    counts_signature,
+    diff_junit_reports,
+    format_parity_diff_summary,
+    has_junitxml_flag,
+    parse_junit_report,
+)
 from .repo_setup import RepoSpec, clone_or_update_repo, ensure_venv
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _COUNT_RE = re.compile(
-    r"(\d+)\s+(passed|failed|errors?|skipped|xfailed|xpassed|deselected|rerun)"
+    r"\b(\d+)\s+(?:(subtests?)\s+)?(passed|failed|errors?|skipped|xfailed|xpassed|deselected|rerun|reruns)\b",
+    re.IGNORECASE,
 )
 _DRY_RUN_HEADER_RE = re.compile(
     r"(\d+)\s+test files?.*?(\d+)\s+parallel.*?(\d+)\s+serial", re.IGNORECASE
 )
-_FAST_SUMMARY_RE = re.compile(r"^fast-pytest:\s+.*?\(([^)]+)\)\s+in\s+([\d.]+)s", re.MULTILINE)
+_FAST_SUMMARY_RE = re.compile(r"^fast-pytest:\s+.*?\(([^)]+)\)\s+in\s+([\d.]+)s.*$", re.MULTILINE)
+_FAST_PLANNED_RE = re.compile(r"^fast-pytest:\s+planned\s+(.+)$", re.MULTILINE)
+_FAST_SPLIT_RE = re.compile(r"\((\d+\s+split\s+into\s+\d+\s+tests?)\)", re.IGNORECASE)
+_FAST_SCHED_DYNAMIC_RE = re.compile(r"across\s+\d+\s+dynamic\s+worker", re.IGNORECASE)
+_FAST_SCHED_STATIC_RE = re.compile(r"into\s+\d+\s+parallel\s+shard", re.IGNORECASE)
+_FAST_SERIAL_COUNT_RE = re.compile(r"\+\s*(\d+)\s+serial\s+file", re.IGNORECASE)
+_FAST_SHARD_LINE_RE = re.compile(
+    r"^\[(PASS|FAIL|SKIP|TIMEOUT)\]\s+(shard-\d+|worker-\d+|serial|gui)"
+    r"(?:\s+\((\d+)\s+units?(?:,\s*(aborted))?\))?\s+\(([\d.]+)s\)",
+    re.MULTILINE,
+)
+_FAST_CRASH_RE = re.compile(r"worker-\d+\s+crashed.*$", re.MULTILINE | re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -56,12 +76,15 @@ class RunConfig:
     update_repo: bool = False
     python_version: str | None = None
     extras: list[str] | None = None
+    dependency_groups: list[str] | None = None
     requirements: list[str] | None = None
+    pip_packages: list[str] = field(default_factory=list)
     installer: str = "auto"
     serial_patterns: list[str] = field(default_factory=list)
     pytest_args: list[str] = field(default_factory=list)
+    env_overrides: dict[str, str] = field(default_factory=dict)
     changed_file: str | None = None
-    verify_junit: bool = False
+    verify_junit: bool = True
     timeout_secs: float = 600.0
     dry_run_only: bool = False
     require_ac: bool = False
@@ -135,66 +158,131 @@ def _strip_ansi(text: str) -> str:
     return _ANSI_RE.sub("", text)
 
 
-def _parse_counts_from_text(text: str) -> dict[str, int] | None:
+def _parse_counts_from_text(text: str) -> tuple[dict[str, int] | None, str | None]:
     clean = _strip_ansi(text)
-    fast_match = _FAST_SUMMARY_RE.findall(clean)
+    lines = [ln.strip() for ln in clean.splitlines() if ln.strip()]
+    fast_match = list(_FAST_SUMMARY_RE.finditer(clean))
     if fast_match:
-        return _extract_count_dict(fast_match[-1][0])
+        m = fast_match[-1]
+        return _extract_count_dict(m.group(1)), m.group(0).strip()
 
     # Fall back to the last pytest summary line (e.g. "=== 12 passed, 1 skipped in 0.42s ===").
-    lines = [ln.strip() for ln in clean.splitlines() if ln.strip()]
     for line in reversed(lines[-20:]):
+        if line.startswith("collected "):
+            continue
         if " in " in line and _COUNT_RE.search(line):
             counts = _extract_count_dict(line)
             if counts:
-                return counts
-    return None
+                return counts, line
+    return None, None
 
 
 def _extract_count_dict(fragment: str) -> dict[str, int] | None:
     counts: dict[str, int] = {}
-    for num_str, key in _COUNT_RE.findall(fragment):
-        norm = "errors" if key.startswith("error") else key
+    for num_str, subtest_prefix, key in _COUNT_RE.findall(fragment):
+        key_low = key.lower()
+        norm = "errors" if key_low.startswith("error") else ("rerun" if key_low.startswith("rerun") else key_low)
+        if subtest_prefix:
+            norm = f"subtests_{norm}"
         counts[norm] = counts.get(norm, 0) + int(num_str)
     return counts or None
 
 
-def _parse_junit_counts(junit_path: Path) -> dict[str, int] | None:
-    if not junit_path.is_file():
+def _inspect_cache(cache_file: Path | None) -> dict[str, Any] | None:
+    if cache_file is None:
         return None
+    if not cache_file.is_file():
+        return {"exists": False, "file_entries": 0, "test_entries": 0, "meta_entries": 0}
     try:
-        tree = ET.parse(junit_path)
-    except (OSError, ET.ParseError):
-        return None
-    root = tree.getroot()
-    suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
-    if not suites:
-        return None
-    total = failures = errors = skipped = 0
-    for suite in suites:
-        total += int(suite.attrib.get("tests", 0))
-        failures += int(suite.attrib.get("failures", 0))
-        errors += int(suite.attrib.get("errors", 0))
-        skipped += int(suite.attrib.get("skipped", 0))
-    passed = max(0, total - failures - errors - skipped)
+        data = json.loads(cache_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"exists": True, "parse_error": True, "file_entries": 0, "test_entries": 0, "meta_entries": 0}
+    if not isinstance(data, dict):
+        return {"exists": True, "parse_error": True, "file_entries": 0, "test_entries": 0, "meta_entries": 0}
+    meta_entries = 0
+    file_entries = 0
+    test_entries = 0
+    for key in data:
+        if key.startswith("__meta__/"):
+            meta_entries += 1
+        elif "::" in key:
+            test_entries += 1
+        else:
+            file_entries += 1
     return {
-        "total": total,
-        "passed": passed,
-        "failed": failures,
-        "errors": errors,
-        "skipped": skipped,
+        "exists": True,
+        "file_entries": file_entries,
+        "test_entries": test_entries,
+        "meta_entries": meta_entries,
     }
 
 
-def _counts_signature(counts: dict[str, int] | None) -> tuple[int, int, int, int] | None:
-    if not counts:
-        return None
-    return (
-        counts.get("passed", 0),
-        counts.get("failed", 0),
-        counts.get("errors", 0),
-        counts.get("skipped", 0),
-    )
+def _parse_fast_run_telemetry(text: str) -> dict[str, Any]:
+    clean = _strip_ansi(text)
+    info: dict[str, Any] = {}
+
+    planned_match = _FAST_PLANNED_RE.search(clean)
+    if planned_match:
+        planned = planned_match.group(0).strip()
+        info["planned_line"] = planned
+        split_m = _FAST_SPLIT_RE.search(planned)
+        if split_m:
+            info["split_summary"] = split_m.group(1)
+        serial_m = _FAST_SERIAL_COUNT_RE.search(planned)
+        if serial_m:
+            info["serial_file_count"] = int(serial_m.group(1))
+        if _FAST_SCHED_DYNAMIC_RE.search(planned):
+            info["scheduler_used"] = "dynamic"
+        elif _FAST_SCHED_STATIC_RE.search(planned):
+            info["scheduler_used"] = "static"
+
+    for line in clean.splitlines():
+        s = line.strip()
+        if s.startswith("scheduler:"):
+            raw_sched = s.split(":", 1)[1].strip()
+            info["scheduler_line"] = raw_sched
+            if "(" in raw_sched and raw_sched.endswith(")"):
+                mode_part, reason_part = raw_sched.split("(", 1)
+                info.setdefault("scheduler_used", mode_part.strip())
+                info["scheduler_reason"] = reason_part[:-1].strip()
+            else:
+                info.setdefault("scheduler_used", raw_sched)
+            break
+
+    shards: list[dict[str, Any]] = []
+    parallel_secs: list[float] = []
+    serial_secs: float | None = None
+    for m in _FAST_SHARD_LINE_RE.finditer(clean):
+        status, name, units_str, aborted, secs_str = m.groups()
+        secs = float(secs_str)
+        entry: dict[str, Any] = {"name": name, "status": status, "seconds": secs}
+        if units_str is not None:
+            entry["units"] = int(units_str)
+        if aborted:
+            entry["aborted"] = True
+        shards.append(entry)
+        if name == "serial":
+            serial_secs = secs
+        elif name.startswith(("shard-", "worker-")):
+            parallel_secs.append(secs)
+
+    if shards:
+        info["shards"] = shards
+        stats: dict[str, Any] = {"serial_seconds": serial_secs}
+        if parallel_secs:
+            min_s = round(min(parallel_secs), 3)
+            max_s = round(max(parallel_secs), 3)
+            stats["count"] = len(parallel_secs)
+            stats["min_seconds"] = min_s
+            stats["max_seconds"] = max_s
+            stats["imbalance_ratio"] = round(max_s / min_s, 2) if min_s > 0 else None
+        info["shard_stats"] = stats
+
+    crashes = [m.group(0).strip() for m in _FAST_CRASH_RE.finditer(clean)]
+    if crashes:
+        info["worker_crashes"] = crashes
+
+    return info
 
 
 def _tail(text: str, max_lines: int = 25) -> str:
@@ -216,6 +304,10 @@ def _parse_dry_run_info(output: str) -> dict[str, Any]:
             info["workers"] = s.split(":", 1)[1].strip()
         elif s.startswith("scheduler:"):
             info["scheduler"] = s.split(":", 1)[1].strip()
+    tele = _parse_fast_run_telemetry(clean)
+    for k in ("planned_line", "split_summary", "serial_file_count", "scheduler_used", "scheduler_reason"):
+        if k in tele and k not in info:
+            info[k] = tele[k]
     return info
 
 
@@ -231,8 +323,17 @@ def _execute_step(
     timeout_secs: float,
     log_dir: Path,
     junit_path: Path | None = None,
+    cache_file: Path | None = None,
+    expect_warm: bool = False,
+    env_overrides: dict[str, str] | None = None,
     meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    proc_env = None
+    if env_overrides:
+        proc_env = os.environ.copy()
+        proc_env.update(env_overrides)
+
+    cache_before = _inspect_cache(cache_file)
     start_wall = time.perf_counter()
     timed_out = False
     stdout = ""
@@ -244,6 +345,7 @@ def _execute_step(
             proc = subprocess.run(
                 cmd,
                 cwd=str(cwd),
+                env=proc_env,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -261,22 +363,26 @@ def _execute_step(
             stderr = (exc.stderr or "") if isinstance(exc.stderr, str) else ""
 
     elapsed = round(time.perf_counter() - start_wall, 3)
+    cache_after = _inspect_cache(cache_file)
     telemetry = sampler.summary
 
     log_dir.mkdir(parents=True, exist_ok=True)
     log_file = log_dir / f"{_safe_filename(label)}.log"
     try:
+        env_header = f"ENV: {json.dumps(env_overrides, sort_keys=True)}\n" if env_overrides else ""
         log_file.write_text(
-            f"$ {' '.join(cmd)}\n\n--- STDOUT ---\n{stdout}\n\n--- STDERR ---\n{stderr}\n",
+            f"{env_header}$ {' '.join(cmd)}\n\n--- STDOUT ---\n{stdout}\n\n--- STDERR ---\n{stderr}\n",
             encoding="utf-8",
         )
     except OSError:
         pass
 
-    counts = _parse_junit_counts(junit_path) if junit_path else None
-    counts_source = "junitxml" if counts is not None else "stdout"
-    if counts is None:
-        counts = _parse_counts_from_text(stdout + "\n" + stderr)
+    combined_out = stdout + "\n" + stderr
+    stdout_counts, stdout_summary_line = _parse_counts_from_text(combined_out)
+    junit_parsed = parse_junit_report(junit_path) if junit_path else None
+    junit_counts = dict(junit_parsed["counts"]) if junit_parsed is not None else None
+    counts = junit_counts if junit_counts is not None else stdout_counts
+    counts_source = "junitxml" if junit_counts is not None else ("stdout" if stdout_counts else None)
 
     result: dict[str, Any] = {
         "label": label,
@@ -285,10 +391,38 @@ def _execute_step(
         "wall_seconds": elapsed,
         "timed_out": timed_out,
         "counts": counts,
-        "counts_source": counts_source if counts else None,
+        "counts_source": counts_source,
+        "stdout_counts": stdout_counts,
+        "stdout_summary_line": stdout_summary_line,
+        "junit_counts": junit_counts,
+        "junit_file": str(junit_path) if junit_parsed is not None and junit_path else None,
         "log_file": str(log_file),
         **telemetry,
     }
+    if cache_before is not None:
+        result["cache_before"] = cache_before
+    if cache_after is not None:
+        result["cache_after"] = cache_after
+    if expect_warm and cache_before is not None:
+        if not cache_before.get("exists"):
+            result["not_warm"] = True
+            result["not_warm_reason"] = (
+                "cache file missing before warm run (e.g. partial-run flags like -m/-k disabled recording)"
+            )
+        elif cache_before.get("file_entries", 0) == 0:
+            result["not_warm"] = True
+            result["not_warm_reason"] = "cache file contained 0 file timing entries before warm run"
+
+    if meta and meta.get("kind") in ("fast-pytest", "changed"):
+        sched_info = _parse_fast_run_telemetry(combined_out)
+        if sched_info:
+            result["scheduler_info"] = sched_info
+            if sched_info.get("worker_crashes"):
+                result["worker_crashed"] = True
+                result["worker_crashes"] = sched_info["worker_crashes"]
+
+    if junit_parsed is not None:
+        result["_junit_parsed"] = junit_parsed
     if meta:
         result.update(meta)
     if exit_code != 0 or timed_out:
@@ -305,25 +439,41 @@ def _run_with_repeats(
     cwd: Path,
     timeout_secs: float,
     log_dir: Path,
+    junit_dir: Path | None = None,
     before_each: Any | None = None,
     junit_enabled: bool = False,
+    cache_file: Path | None = None,
+    expect_warm: bool = False,
+    env_overrides: dict[str, str] | None = None,
     meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    def _junit_path_for(step_label: str) -> Path | None:
+        if not junit_enabled:
+            return None
+        if junit_dir is not None:
+            junit_dir.mkdir(parents=True, exist_ok=True)
+            return junit_dir / f"{_safe_filename(step_label)}.xml"
+        return Path(tempfile.mkdtemp(prefix="fp-junit-")) / "junit.xml"
+
     if repeat <= 1:
         if before_each:
             before_each()
-        with tempfile.TemporaryDirectory(prefix="fp-junit-") as td:
-            junit_path = Path(td) / "junit.xml" if junit_enabled else None
-            cmd = cmd_factory(junit_path)
-            return _execute_step(
-                label,
-                cmd,
-                cwd=cwd,
-                timeout_secs=timeout_secs,
-                log_dir=log_dir,
-                junit_path=junit_path,
-                meta=meta,
-            )
+        junit_path = _junit_path_for(label)
+        cmd = cmd_factory(junit_path)
+        res = _execute_step(
+            label,
+            cmd,
+            cwd=cwd,
+            timeout_secs=timeout_secs,
+            log_dir=log_dir,
+            junit_path=junit_path,
+            cache_file=cache_file,
+            expect_warm=expect_warm,
+            env_overrides=env_overrides,
+            meta=meta,
+        )
+        res["_trials"] = [res]
+        return res
 
     trials: list[dict[str, Any]] = []
     for idx in range(1, repeat + 1):
@@ -331,19 +481,21 @@ def _run_with_repeats(
             before_each()
         trial_label = f"{label} [run {idx}/{repeat}]"
         print(f"    -> {trial_label}", flush=True)
-        with tempfile.TemporaryDirectory(prefix="fp-junit-") as td:
-            junit_path = Path(td) / "junit.xml" if junit_enabled else None
-            cmd = cmd_factory(junit_path)
-            res = _execute_step(
-                trial_label,
-                cmd,
-                cwd=cwd,
-                timeout_secs=timeout_secs,
-                log_dir=log_dir,
-                junit_path=junit_path,
-                meta=meta,
-            )
-            trials.append(res)
+        junit_path = _junit_path_for(trial_label)
+        cmd = cmd_factory(junit_path)
+        res = _execute_step(
+            trial_label,
+            cmd,
+            cwd=cwd,
+            timeout_secs=timeout_secs,
+            log_dir=log_dir,
+            junit_path=junit_path,
+            cache_file=cache_file,
+            expect_warm=expect_warm,
+            env_overrides=env_overrides,
+            meta=meta,
+        )
+        trials.append(res)
 
     times = [t["wall_seconds"] for t in trials]
     median_time = round(statistics.median(times), 3)
@@ -364,6 +516,20 @@ def _run_with_repeats(
     if cpu_peaks:
         rep["cpu_peak_pct"] = round(max(cpu_peaks), 1)
     rep["power_changed"] = any(t.get("power_changed") for t in trials)
+    if any(t.get("not_warm") for t in trials):
+        rep["not_warm"] = True
+        rep["not_warm_reason"] = next(
+            (t.get("not_warm_reason") for t in trials if t.get("not_warm_reason")),
+            "cache empty before warm trial",
+        )
+    all_crashes: list[str] = []
+    for t in trials:
+        for line in t.get("worker_crashes") or []:
+            if line not in all_crashes:
+                all_crashes.append(line)
+    if all_crashes:
+        rep["worker_crashed"] = True
+        rep["worker_crashes"] = all_crashes
     rep["repeat_stats"] = {
         "count": repeat,
         "median_seconds": median_time,
@@ -376,6 +542,7 @@ def _run_with_repeats(
         "exit_codes": [t["exit_code"] for t in trials],
         "cpu_avg_runs": cpu_avgs,
     }
+    rep["_trials"] = trials
     return rep
 
 
@@ -425,6 +592,7 @@ def _run_changed_smoke(
     pytest_args: list[str],
     timeout_secs: float,
     log_dir: Path,
+    env_overrides: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
     target = repo_dir / rel_file
     if not target.is_file():
@@ -465,6 +633,8 @@ def _run_changed_smoke(
             cwd=repo_dir,
             timeout_secs=timeout_secs,
             log_dir=log_dir,
+            cache_file=cache_file,
+            env_overrides=env_overrides,
             meta={
                 "kind": "changed",
                 "binary_label": binary.label,
@@ -504,7 +674,9 @@ def run_repo_benchmark(cfg: RunConfig) -> dict[str, Any]:
         repo_dir,
         python_version=cfg.python_version,
         extras=cfg.extras,
+        dependency_groups=cfg.dependency_groups,
         requirements=cfg.requirements,
+        pip_packages=cfg.pip_packages,
         with_xdist=cfg.with_xdist,
         skip_install=cfg.skip_setup,
         installer=cfg.installer,
@@ -518,10 +690,15 @@ def run_repo_benchmark(cfg: RunConfig) -> dict[str, Any]:
 
     run_stamp = env["timestamp_utc"].replace(":", "").replace("-", "").replace("+0000", "Z")
     log_dir = cfg.results_dir / "_logs" / f"{run_stamp}_{cfg.repo.dir_name}_{repo_info['short_sha']}"
+    junit_dir = log_dir / "_junit"
     cache_dir = log_dir / "_caches"
     cache_dir.mkdir(parents=True, exist_ok=True)
+    proc_env = None
+    if cfg.env_overrides:
+        proc_env = os.environ.copy()
+        proc_env.update(cfg.env_overrides)
 
-    # Dry-run discovery report for the first binary.
+    # Dry-run discovery report for each binary.
     dry_runs: dict[str, Any] = {}
     for binary in cfg.binaries:
         dry_cmd = [str(binary.path), "-j", str(cfg.jobs), "--dry-run"]
@@ -530,6 +707,7 @@ def run_repo_benchmark(cfg: RunConfig) -> dict[str, Any]:
         proc = subprocess.run(
             dry_cmd,
             cwd=str(repo_dir),
+            env=proc_env,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -541,8 +719,10 @@ def run_repo_benchmark(cfg: RunConfig) -> dict[str, Any]:
         dry_runs[binary.label]["exit_code"] = proc.returncode
 
     steps: list[dict[str, Any]] = []
+    baseline_step: dict[str, Any] | None = None
     if not cfg.dry_run_only:
         base_pytest_args = cfg.pytest_args or ["-q"]
+        junit_enabled = cfg.verify_junit and not has_junitxml_flag(base_pytest_args)
 
         # 1. Sequential pytest baseline
         if not cfg.skip_seq:
@@ -561,9 +741,13 @@ def run_repo_benchmark(cfg: RunConfig) -> dict[str, Any]:
                 cwd=repo_dir,
                 timeout_secs=cfg.timeout_secs,
                 log_dir=log_dir,
-                junit_enabled=cfg.verify_junit,
+                junit_dir=junit_dir,
+                junit_enabled=junit_enabled,
+                env_overrides=cfg.env_overrides,
                 meta={"kind": "baseline"},
             )
+            baseline_step = seq_res
+            _evaluate_step_parity(seq_res, baseline_step)
             steps.append(seq_res)
             _print_step_line(seq_res)
 
@@ -594,13 +778,16 @@ def run_repo_benchmark(cfg: RunConfig) -> dict[str, Any]:
                             cwd=repo_dir,
                             timeout_secs=cfg.timeout_secs,
                             log_dir=log_dir,
-                            junit_enabled=cfg.verify_junit,
+                            junit_dir=junit_dir,
+                            junit_enabled=junit_enabled,
+                            env_overrides=cfg.env_overrides,
                             meta={
                                 "kind": "xdist",
                                 "jobs": jobs_val,
                                 "dist_mode": dist_mode,
                             },
                         )
+                        _evaluate_step_parity(xdist_res, baseline_step)
                         steps.append(xdist_res)
                         _print_step_line(xdist_res)
             else:
@@ -636,10 +823,14 @@ def run_repo_benchmark(cfg: RunConfig) -> dict[str, Any]:
                     cwd=repo_dir,
                     timeout_secs=cfg.timeout_secs,
                     log_dir=log_dir,
+                    junit_dir=junit_dir,
                     before_each=lambda cf=cache_file: cf.unlink(missing_ok=True),
-                    junit_enabled=cfg.verify_junit,
+                    junit_enabled=junit_enabled,
+                    cache_file=cache_file,
+                    env_overrides=cfg.env_overrides,
                     meta={**meta_base, "jobs": cfg.jobs, "cache": "cold"},
                 )
+                _evaluate_step_parity(cold_res, baseline_step)
                 steps.append(cold_res)
                 _print_step_line(cold_res)
 
@@ -661,9 +852,14 @@ def run_repo_benchmark(cfg: RunConfig) -> dict[str, Any]:
                     cwd=repo_dir,
                     timeout_secs=cfg.timeout_secs,
                     log_dir=log_dir,
-                    junit_enabled=cfg.verify_junit,
+                    junit_dir=junit_dir,
+                    junit_enabled=junit_enabled,
+                    cache_file=cache_file,
+                    expect_warm=True,
+                    env_overrides=cfg.env_overrides,
                     meta={**meta_base, "jobs": cfg.jobs, "cache": "warm"},
                 )
+                _evaluate_step_parity(warm_res, baseline_step)
                 steps.append(warm_res)
                 _print_step_line(warm_res)
 
@@ -687,9 +883,14 @@ def run_repo_benchmark(cfg: RunConfig) -> dict[str, Any]:
                         cwd=repo_dir,
                         timeout_secs=cfg.timeout_secs,
                         log_dir=log_dir,
-                        junit_enabled=cfg.verify_junit,
+                        junit_dir=junit_dir,
+                        junit_enabled=junit_enabled,
+                        cache_file=cache_file,
+                        expect_warm=True,
+                        env_overrides=cfg.env_overrides,
                         meta={**meta_base, "jobs": cfg.jobs, "cache": "warm", "no_split": True},
                     )
+                    _evaluate_step_parity(ns_res, baseline_step)
                     steps.append(ns_res)
                     _print_step_line(ns_res)
 
@@ -712,9 +913,14 @@ def run_repo_benchmark(cfg: RunConfig) -> dict[str, Any]:
                         cwd=repo_dir,
                         timeout_secs=cfg.timeout_secs,
                         log_dir=log_dir,
-                        junit_enabled=cfg.verify_junit,
+                        junit_dir=junit_dir,
+                        junit_enabled=junit_enabled,
+                        cache_file=cache_file,
+                        expect_warm=True,
+                        env_overrides=cfg.env_overrides,
                         meta={**meta_base, "jobs": cfg.high_jobs, "cache": "warm"},
                     )
+                    _evaluate_step_parity(hi_res, baseline_step)
                     steps.append(hi_res)
                     _print_step_line(hi_res)
 
@@ -731,15 +937,16 @@ def run_repo_benchmark(cfg: RunConfig) -> dict[str, Any]:
                     pytest_args=base_pytest_args,
                     timeout_secs=cfg.timeout_secs,
                     log_dir=log_dir,
+                    env_overrides=cfg.env_overrides,
                 )
                 if chg_res is not None:
+                    _evaluate_step_parity(chg_res, baseline_step)
                     steps.append(chg_res)
                     _print_step_line(chg_res)
 
-    # Compute speedups and parity checks vs sequential baseline.
+    # Compute speedups and strip internal parsed JUnit payloads before serializing.
     baseline = next((s for s in steps if s.get("kind") == "baseline"), None)
     base_secs = baseline["wall_seconds"] if baseline else None
-    base_sig = _counts_signature(baseline.get("counts")) if baseline else None
 
     for step in steps:
         secs = step.get("wall_seconds") or 0.0
@@ -747,12 +954,9 @@ def run_repo_benchmark(cfg: RunConfig) -> dict[str, Any]:
             step["speedup_vs_seq"] = round(base_secs / secs, 2)
         else:
             step["speedup_vs_seq"] = 1.0 if step is baseline else None
-
-        if step.get("kind") == "changed" or baseline is None:
-            step["count_match"] = None
-        else:
-            step_sig = _counts_signature(step.get("counts"))
-            step["count_match"] = (step_sig == base_sig) if (step_sig and base_sig) else None
+        if "count_match" not in step:
+            _evaluate_step_parity(step, baseline)
+        _strip_internal_fields(step)
 
     return {
         "schema_version": 1,
@@ -772,6 +976,10 @@ def run_repo_benchmark(cfg: RunConfig) -> dict[str, Any]:
             "include_no_split": cfg.include_no_split,
             "serial_patterns": cfg.serial_patterns,
             "pytest_args": cfg.pytest_args,
+            "env_overrides": dict(sorted(cfg.env_overrides.items())),
+            "skip_seq": cfg.skip_seq,
+            "dependency_groups": cfg.dependency_groups,
+            "pip_packages": cfg.pip_packages,
             "changed_file": cfg.changed_file,
             "verify_junit": cfg.verify_junit,
             "timeout_secs": cfg.timeout_secs,
@@ -798,6 +1006,144 @@ def _unique_ints(values: list[int | None]) -> list[int]:
     return out
 
 
+def _strip_internal_fields(step: dict[str, Any]) -> None:
+    step.pop("_junit_parsed", None)
+    trials = step.pop("_trials", None)
+    if isinstance(trials, list):
+        for t in trials:
+            t.pop("_junit_parsed", None)
+            t.pop("_trials", None)
+
+
+def _check_stdout_vs_junit(step: dict[str, Any], trials: list[dict[str, Any]]) -> None:
+    """Flag when a step's stdout summary disagrees with its own JUnit XML core counts."""
+    trial_count = len(trials)
+    for idx, t in enumerate(trials, start=1):
+        stdout_counts = t.get("stdout_counts")
+        junit_counts = t.get("junit_counts")
+        if stdout_counts is None or junit_counts is None:
+            continue
+        if counts_signature(stdout_counts) != counts_signature(junit_counts):
+            step["stdout_summary_mismatch"] = True
+            if "stdout_summary_diff" not in step:
+                step["stdout_summary_diff"] = {
+                    "trial_index": idx,
+                    "trial_count": trial_count,
+                    "stdout_line": t.get("stdout_summary_line"),
+                    "stdout_counts": stdout_counts,
+                    "junit_counts": junit_counts,
+                    "junit_file": t.get("junit_file"),
+                    "log_file": t.get("log_file"),
+                }
+
+
+def _evaluate_step_parity(step: dict[str, Any], baseline: dict[str, Any] | None) -> None:
+    """Compare every trial of `step` against `baseline` using per-test JUnit XML (or counts)."""
+    trials = step.get("_trials") or [step]
+    _check_stdout_vs_junit(step, trials)
+
+    if step.get("kind") == "changed" or baseline is None:
+        step["count_match"] = None
+        return
+
+    trial_count = len(trials)
+    base_trials = baseline.get("_trials") or [baseline]
+    base_ref = next((t for t in base_trials if t.get("_junit_parsed") is not None), base_trials[0])
+    base_parsed = base_ref.get("_junit_parsed")
+    base_sig = counts_signature(base_ref.get("counts") or baseline.get("counts"))
+
+    # For baseline itself, check internal consistency across repeat trials to surface flakiness.
+    if step is baseline:
+        if trial_count <= 1:
+            step["count_match"] = True
+            return
+        trial_statuses: list[str] = []
+        first_diff: dict[str, Any] | None = None
+        first_diff_junit: str | None = None
+        flaky = False
+        for idx, t in enumerate(trials, start=1):
+            t_parsed = t.get("_junit_parsed")
+            if base_parsed is not None and t_parsed is not None:
+                diff = diff_junit_reports(base_parsed, t_parsed)
+                trial_statuses.append(format_parity_diff_summary(diff))
+                if not diff["exact_match"]:
+                    flaky = True
+                    if first_diff is None:
+                        diff["trial_index"] = idx
+                        diff["trial_count"] = trial_count
+                        first_diff = diff
+                        first_diff_junit = t.get("junit_file")
+            else:
+                t_sig = counts_signature(t.get("counts"))
+                if t_sig is not None and base_sig is not None:
+                    ok = t_sig == base_sig
+                    trial_statuses.append("OK" if ok else "COUNT MISMATCH")
+                    if not ok:
+                        flaky = True
+                else:
+                    trial_statuses.append("-")
+        step["count_match"] = True
+        step["baseline_flaky"] = flaky
+        if flaky:
+            step["parity_trials"] = trial_statuses
+            step["baseline_junit_file"] = base_ref.get("junit_file")
+            if first_diff is not None:
+                step["parity_diff"] = first_diff
+                step["parity_junit_file"] = first_diff_junit
+        return
+
+    all_matched: list[bool] = []
+    trial_statuses = []
+    first_diff = None
+    first_diff_junit = None
+    saw_junit_diff = False
+    rep_junit_file = step.get("junit_file")
+    median_trial_matched: bool | None = None
+
+    for idx, t in enumerate(trials, start=1):
+        t_parsed = t.get("_junit_parsed")
+        if base_parsed is not None and t_parsed is not None:
+            saw_junit_diff = True
+            diff = diff_junit_reports(base_parsed, t_parsed)
+            ok = bool(diff["exact_match"])
+            all_matched.append(ok)
+            trial_statuses.append(format_parity_diff_summary(diff))
+            if t.get("junit_file") == rep_junit_file:
+                median_trial_matched = ok
+            if not ok and first_diff is None:
+                diff["trial_index"] = idx
+                diff["trial_count"] = trial_count
+                first_diff = diff
+                first_diff_junit = t.get("junit_file")
+        else:
+            t_sig = counts_signature(t.get("counts"))
+            if t_sig is not None and base_sig is not None:
+                ok = t_sig == base_sig
+                all_matched.append(ok)
+                trial_statuses.append("OK" if ok else "COUNT MISMATCH")
+                if t.get("junit_file") == rep_junit_file:
+                    median_trial_matched = ok
+            else:
+                trial_statuses.append("-")
+
+    if not all_matched:
+        step["count_match"] = None
+        return
+
+    overall_ok = all(all_matched)
+    step["count_match"] = overall_ok
+    step["parity_mode"] = "junitxml" if saw_junit_diff else "counts"
+    if trial_count > 1:
+        step["parity_trials"] = trial_statuses
+    if not overall_ok:
+        step["baseline_junit_file"] = base_ref.get("junit_file")
+        if first_diff is not None:
+            step["parity_diff"] = first_diff
+            step["parity_junit_file"] = first_diff_junit
+        if median_trial_matched is True:
+            step["non_median_mismatch"] = True
+
+
 def _print_step_line(step: dict[str, Any]) -> None:
     status = "OK" if step.get("exit_code") == 0 else ("TIMEOUT" if step.get("timed_out") else f"FAIL({step.get('exit_code')})")
     cpu = (
@@ -809,8 +1155,28 @@ def _print_step_line(step: dict[str, Any]) -> None:
     if step.get("repeat_stats"):
         rs = step["repeat_stats"]
         spread = f" (med/{rs['count']}, ±{rs['stdev_seconds']:.2f}s, {rs['min_seconds']:.2f}-{rs['max_seconds']:.2f}s)"
+    parity_str = ""
+    if step.get("baseline_flaky"):
+        parity_str = " | BASELINE FLAKY"
+    elif step.get("count_match") is False:
+        if step.get("parity_diff"):
+            parity_str = f" | PARITY {format_parity_diff_summary(step['parity_diff'])}"
+        else:
+            parity_str = " | PARITY MISMATCH (counts)"
+    elif step.get("count_match") is True:
+        parity_str = " | parity OK"
+    if step.get("stdout_summary_mismatch"):
+        parity_str += " | STDOUT!=JUNIT"
+    if step.get("not_warm"):
+        parity_str += " [NOT WARM!]"
+    if step.get("worker_crashed"):
+        parity_str += " [WORKER CRASH!]"
+    sched_info = step.get("scheduler_info") or {}
+    ss = sched_info.get("shard_stats") or {}
+    if ss.get("imbalance_ratio") is not None:
+        parity_str += f" | skew {ss['imbalance_ratio']:.2f}x ({ss['min_seconds']:.1f}-{ss['max_seconds']:.1f}s)"
     drift = " [POWER CHANGED!]" if step.get("power_changed") else ""
-    print(f"    [{status}] {step['wall_seconds']:.2f}s{spread} | {cpu}{drift}", flush=True)
+    print(f"    [{status}] {step['wall_seconds']:.2f}s{spread} | {cpu}{parity_str}{drift}", flush=True)
 
 
 def parse_extra_pytest_args(raw: str | None) -> list[str]:
