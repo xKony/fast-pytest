@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use crate::imports::for_each_logical_code_line;
 use crate::imports::{
     expand_affinity_and_gui_imports, extract_import_targets,
-    for_each_logical_code_line_with_strings, ImportTargetExtractor, ModulePath,
+    for_each_logical_code_line_with_strings, ImportTargetExtractor,
 };
 use crate::pytest_config::{load_pytest_config_with_cached_pyproject, PytestConfig};
 
@@ -333,10 +333,44 @@ pub fn discover_test_files_with_config(
         },
     );
 
-    let mut resolver = LocalModuleResolver::new(root);
+    let mut resolver = LocalModuleResolver::new(root, &pytest_cfg.norecursedirs);
     let mut results = Vec::with_capacity(file_results.len());
+    let mut analyzed_entries: Vec<(TestFile, BTreeSet<String>)> =
+        Vec::with_capacity(file_results.len());
+    let mut pending_targets: BTreeMap<String, (PathBuf, String)> = BTreeMap::new();
     for res in file_results {
-        let (mut test, import_targets) = res?;
+        let (test, import_targets) = res?;
+        for target in &import_targets {
+            if !pending_targets.contains_key(target) {
+                if let Some((path, key)) = resolver.probe_candidate_path(target) {
+                    pending_targets.insert(target.clone(), (path, key));
+                }
+            }
+        }
+        analyzed_entries.push((test, import_targets));
+    }
+
+    if !pending_targets.is_empty() {
+        let probe_list: Vec<(String, PathBuf, String)> = pending_targets
+            .into_iter()
+            .map(|(target, (path, key))| (target, path, key))
+            .collect();
+        let parsed = map_maybe_parallel(
+            &probe_list,
+            PARALLEL_READ_THRESHOLD,
+            |(target, path, key)| {
+                let imports = read_python_source(path)
+                    .ok()
+                    .map(|source| extract_import_targets(&source, key));
+                (target.as_str(), imports)
+            },
+        );
+        for (target, imports) in parsed {
+            resolver.seed_module_imports(target, imports);
+        }
+    }
+
+    for (mut test, import_targets) in analyzed_entries {
         let (affinity_imports, gui_imports) =
             expand_affinity_and_gui_imports(&import_targets, |target| resolver.lookup(target));
         test.affinity_imports = affinity_imports;
@@ -355,36 +389,48 @@ const TOP_PKG_SRC_DIR: u8 = 1 << 3;
 /// Demand-driven, memoized resolver for local Python module imports.
 ///
 /// Indexes top-level entries of `root` and `root/src` once up front so third-party
-/// imports require zero `stat()` syscalls, and lazily indexes each imported local
-/// package's `.py` files via `read_dir` to eliminate repeated miss probes.
+/// imports require zero `stat()` syscalls, then probes exact candidate module paths
+/// (respecting `IGNORED_DIRS` and pytest's `norecursedirs`) instead of walking entire
+/// package directory trees.
 pub(crate) struct LocalModuleResolver<'a> {
     root: &'a Path,
+    norecursedirs: &'a [String],
     top_pkgs: HashMap<String, u8>,
-    indexed_tops: HashSet<String>,
-    module_paths: HashMap<String, PathBuf>,
     module_imports: HashMap<String, Option<Rc<BTreeSet<String>>>>,
 }
 
 impl<'a> LocalModuleResolver<'a> {
-    pub(crate) fn new(root: &'a Path) -> Self {
+    pub(crate) fn new(root: &'a Path, norecursedirs: &'a [String]) -> Self {
         let mut top_pkgs: HashMap<String, u8> = HashMap::new();
-        Self::scan_top_level(&mut top_pkgs, root, TOP_PKG_ROOT_FILE, TOP_PKG_ROOT_DIR);
+        Self::scan_top_level(
+            &mut top_pkgs,
+            root,
+            norecursedirs,
+            TOP_PKG_ROOT_FILE,
+            TOP_PKG_ROOT_DIR,
+        );
         Self::scan_top_level(
             &mut top_pkgs,
             &root.join("src"),
+            norecursedirs,
             TOP_PKG_SRC_FILE,
             TOP_PKG_SRC_DIR,
         );
         Self {
             root,
+            norecursedirs,
             top_pkgs,
-            indexed_tops: HashSet::new(),
-            module_paths: HashMap::new(),
             module_imports: HashMap::new(),
         }
     }
 
-    fn scan_top_level(top_pkgs: &mut HashMap<String, u8>, dir: &Path, file_bit: u8, dir_bit: u8) {
+    fn scan_top_level(
+        top_pkgs: &mut HashMap<String, u8>,
+        dir: &Path,
+        norecursedirs: &[String],
+        file_bit: u8,
+        dir_bit: u8,
+    ) {
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
@@ -395,7 +441,9 @@ impl<'a> LocalModuleResolver<'a> {
             let file_name = entry.file_name();
             let name = file_name.to_string_lossy();
             if ft.is_dir() {
-                if !IGNORED_DIRS.contains(&name.as_ref()) {
+                if !IGNORED_DIRS.contains(&name.as_ref())
+                    && !norecursedirs.iter().any(|pat| wildcard_match(pat, &name))
+                {
                     *top_pkgs.entry(name.into_owned()).or_insert(0) |= dir_bit;
                 }
             } else if ft.is_file() || (ft.is_symlink() && entry.path().is_file()) {
@@ -408,56 +456,114 @@ impl<'a> LocalModuleResolver<'a> {
         }
     }
 
-    fn ensure_top_indexed(&mut self, top: &str, mask: u8) {
-        if !self.indexed_tops.insert(top.to_string()) {
-            return;
-        }
-        if mask & TOP_PKG_ROOT_FILE != 0 {
-            self.module_paths
-                .entry(top.to_string())
-                .or_insert_with(|| self.root.join(format!("{top}.py")));
-        }
-        if mask & TOP_PKG_ROOT_DIR != 0 {
-            self.index_package_dir(&self.root.join(top));
-        }
-        if mask & TOP_PKG_SRC_FILE != 0 {
-            self.module_paths
-                .entry(top.to_string())
-                .or_insert_with(|| self.root.join("src").join(format!("{top}.py")));
-        }
-        if mask & TOP_PKG_SRC_DIR != 0 {
-            self.index_package_dir(&self.root.join("src").join(top));
-        }
+    fn is_ignored_dir(&self, seg: &str) -> bool {
+        IGNORED_DIRS.contains(&seg)
+            || self
+                .norecursedirs
+                .iter()
+                .any(|pat| wildcard_match(pat, seg))
     }
 
-    fn index_package_dir(&mut self, dir: &Path) {
-        let root = self.root;
-        let _ = walk_files(dir, &[], &mut |path, name| {
-            if !name.ends_with(".py") {
-                return;
-            }
-            if let Ok(rel) = path.strip_prefix(root) {
-                let key = normalize_rel_path(rel);
-                if let Some(mod_path) = ModulePath::from_file_key(&key) {
-                    self.module_paths
-                        .entry(mod_path.canonical())
-                        .or_insert_with(|| path.to_path_buf());
+    /// Directly probe candidate `.py` / `__init__.py` paths for `target` under `root` and
+    /// `root/src` without walking the full package directory.
+    pub(crate) fn probe_candidate_path(&self, target: &str) -> Option<(PathBuf, String)> {
+        let mut parts = target.split('.');
+        let top = parts.next()?;
+        let &mask = self.top_pkgs.get(top)?;
+        let rest: Vec<&str> = parts.collect();
+        if std::iter::once(top)
+            .chain(rest.iter().copied())
+            .any(|p| p.is_empty() || p == "." || p == ".." || p.contains(['/', '\\']))
+        {
+            return None;
+        }
+
+        if rest.is_empty() {
+            if mask & TOP_PKG_ROOT_FILE != 0 {
+                let path = self.root.join(format!("{top}.py"));
+                if path.is_file() {
+                    return Some((path, format!("{top}.py")));
                 }
             }
-        });
+            if mask & TOP_PKG_ROOT_DIR != 0 {
+                let path = self.root.join(top).join("__init__.py");
+                if path.is_file() {
+                    return Some((path, format!("{top}/__init__.py")));
+                }
+            }
+            if mask & TOP_PKG_SRC_FILE != 0 {
+                let path = self.root.join("src").join(format!("{top}.py"));
+                if path.is_file() {
+                    return Some((path, format!("src/{top}.py")));
+                }
+            }
+            if mask & TOP_PKG_SRC_DIR != 0 {
+                let path = self.root.join("src").join(top).join("__init__.py");
+                if path.is_file() {
+                    return Some((path, format!("src/{top}/__init__.py")));
+                }
+            }
+            return None;
+        }
+
+        let (last, parents) = rest.split_last()?;
+        if parents.iter().any(|seg| self.is_ignored_dir(seg)) {
+            return None;
+        }
+        let last_ignored = self.is_ignored_dir(last);
+        let mut parent_rel = PathBuf::from(top);
+        for seg in parents {
+            parent_rel.push(seg);
+        }
+        let rel_key = std::iter::once(top)
+            .chain(rest.iter().copied())
+            .collect::<Vec<_>>()
+            .join("/");
+        let mod_filename = format!("{last}.py");
+
+        if mask & TOP_PKG_ROOT_DIR != 0 {
+            let file_path = self.root.join(&parent_rel).join(&mod_filename);
+            if file_path.is_file() {
+                return Some((file_path, format!("{rel_key}.py")));
+            }
+            if !last_ignored {
+                let init_path = self.root.join(&parent_rel).join(last).join("__init__.py");
+                if init_path.is_file() {
+                    return Some((init_path, format!("{rel_key}/__init__.py")));
+                }
+            }
+        }
+        if mask & TOP_PKG_SRC_DIR != 0 {
+            let src_root = self.root.join("src");
+            let file_path = src_root.join(&parent_rel).join(&mod_filename);
+            if file_path.is_file() {
+                return Some((file_path, format!("src/{rel_key}.py")));
+            }
+            if !last_ignored {
+                let init_path = src_root.join(&parent_rel).join(last).join("__init__.py");
+                if init_path.is_file() {
+                    return Some((init_path, format!("src/{rel_key}/__init__.py")));
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn seed_module_imports(&mut self, target: &str, imports: Option<BTreeSet<String>>) {
+        self.module_imports
+            .insert(target.to_string(), imports.map(Rc::new));
     }
 
     pub(crate) fn lookup(&mut self, target: &str) -> Option<Rc<BTreeSet<String>>> {
         let top = target.split('.').next()?;
-        let &mask = self.top_pkgs.get(top)?;
+        if !self.top_pkgs.contains_key(top) {
+            return None;
+        }
         if let Some(cached) = self.module_imports.get(target) {
             return cached.as_ref().map(Rc::clone);
         }
-        self.ensure_top_indexed(top, mask);
-        let parsed = self.module_paths.get(target).and_then(|path| {
-            let source = read_python_source(path).ok()?;
-            let rel = path.strip_prefix(self.root).ok()?;
-            let key = normalize_rel_path(rel);
+        let parsed = self.probe_candidate_path(target).and_then(|(path, key)| {
+            let source = read_python_source(&path).ok()?;
             Some(Rc::new(extract_import_targets(&source, &key)))
         });
         let result = parsed.as_ref().map(Rc::clone);
@@ -507,7 +613,26 @@ pub(crate) fn analyze_python_source(
     file_key: &str,
     serial_pattern_matched: bool,
 ) -> AnalyzedPythonFile {
-    let mut import_extractor = ImportTargetExtractor::new(file_key);
+    analyze_python_source_inner(source, file_key, serial_pattern_matched, true)
+}
+
+/// Analyze serial marker, fixture scopes, and split-safe test nodes without re-extracting
+/// import targets (used by `--changed` Phase 2 when imports were already extracted in Phase 1).
+pub(crate) fn analyze_python_test_metadata(
+    source: &str,
+    file_key: &str,
+    serial_pattern_matched: bool,
+) -> AnalyzedPythonFile {
+    analyze_python_source_inner(source, file_key, serial_pattern_matched, false)
+}
+
+fn analyze_python_source_inner(
+    source: &str,
+    file_key: &str,
+    serial_pattern_matched: bool,
+    extract_imports: bool,
+) -> AnalyzedPythonFile {
+    let mut import_extractor = extract_imports.then(|| ImportTargetExtractor::new(file_key));
     let check_test_serial = !serial_pattern_matched && source.contains("pytest.mark.serial");
     let check_test_scope = !serial_pattern_matched && source.contains("scope");
     let mut split_analyzer = (!serial_pattern_matched).then(|| SplitAnalyzer::new(file_key));
@@ -518,7 +643,9 @@ pub(crate) fn analyze_python_source(
     for_each_logical_code_line_with_strings(
         source,
         |line| {
-            import_extractor.process_line(line);
+            if let Some(extractor) = import_extractor.as_mut() {
+                extractor.process_line(line);
+            }
             if check_test_serial && !found_serial && line_has_serial_marker(line) {
                 found_serial = true;
             }
@@ -552,7 +679,9 @@ pub(crate) fn analyze_python_source(
     };
 
     AnalyzedPythonFile {
-        import_targets: import_extractor.finish(),
+        import_targets: import_extractor
+            .map(ImportTargetExtractor::finish)
+            .unwrap_or_default(),
         is_serial: found_serial,
         test_nodes,
         split_safe,
@@ -1458,5 +1587,56 @@ class TestGroup:
 
         let src_aff = by_key["tests/test_src.py"];
         assert!(src_aff.contains("sqlalchemy"));
+    }
+
+    #[test]
+    fn local_module_resolver_should_respect_norecursedirs_and_probe_directly() {
+        let guard = crate::process::TempDir::create().expect("create temp dir");
+        let root = guard.path();
+        fs::create_dir_all(root.join("ignored_pkg")).unwrap();
+        fs::create_dir_all(root.join("pkg/sub_ignored")).unwrap();
+        fs::create_dir_all(root.join("pkg/valid")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+
+        fs::write(root.join("ignored_pkg/__init__.py"), "import polars\n").unwrap();
+        fs::write(root.join("pkg/sub_ignored/mod.py"), "import duckdb\n").unwrap();
+        fs::write(root.join("pkg/valid/mod.py"), "import openpyxl\n").unwrap();
+        fs::write(root.join("shadow.py"), "import pandas\n").unwrap();
+        fs::write(root.join("src/shadow.py"), "import numpy\n").unwrap();
+
+        let norecursedirs = vec!["ignored_pkg".to_string(), "sub_ignored".to_string()];
+        let mut resolver = LocalModuleResolver::new(root, &norecursedirs);
+
+        assert!(resolver.lookup("ignored_pkg").is_none());
+        assert!(resolver.lookup("pkg.sub_ignored.mod").is_none());
+        let valid = resolver.lookup("pkg.valid.mod").expect("valid module");
+        assert!(valid.contains("openpyxl"));
+
+        // Non-module symbol returns None and caches miss.
+        assert!(resolver.lookup("pkg.valid.mod.some_func").is_none());
+
+        // Root module takes precedence over src/ module of the same name.
+        let shadow = resolver.lookup("shadow").expect("shadow module");
+        assert!(shadow.contains("pandas"));
+        assert!(!shadow.contains("numpy"));
+    }
+
+    #[test]
+    fn analyze_python_test_metadata_should_skip_import_extraction_and_keep_metadata() {
+        let src = "\
+import pandas
+import openpyxl
+
+def test_one():
+    pass
+
+def test_two():
+    pass
+";
+        let meta = analyze_python_test_metadata(src, "tests/test_meta.py", false);
+        assert!(meta.import_targets.is_empty());
+        assert!(!meta.is_serial);
+        assert!(meta.split_safe);
+        assert_eq!(meta.test_nodes.len(), 2);
     }
 }

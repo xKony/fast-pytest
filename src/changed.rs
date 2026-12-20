@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::discovery::{
-    analyze_python_source, discover_test_files_with_config, find_nearest_conftest, has_ancestor_in,
-    has_conftest_split_blocking_scope, is_test_filename, map_maybe_parallel, normalize_rel_path,
-    read_python_source, resolve_walk_roots, walk_files, wildcard_match, LocalModuleResolver,
+    analyze_python_test_metadata, discover_test_files_with_config, find_nearest_conftest,
+    has_ancestor_in, has_conftest_split_blocking_scope, is_test_filename, map_maybe_parallel,
+    normalize_rel_path, read_python_source, resolve_walk_roots, walk_files, wildcard_match,
     TestFile, PARALLEL_READ_THRESHOLD,
 };
 use crate::imports::{expand_affinity_and_gui_imports, extract_import_targets, ModulePath};
@@ -219,15 +220,37 @@ pub fn discover_changed_tests_with_cached_pyproject(
     });
 
     let mut all_test_ids: Vec<usize> = Vec::new();
-    let mut test_paths: HashMap<usize, PathBuf> = HashMap::new();
+    let mut test_files: HashMap<usize, (PathBuf, Rc<BTreeSet<String>>)> = HashMap::new();
+    let mut module_imports: HashMap<String, (u8, Rc<BTreeSet<String>>)> = HashMap::new();
     for (cand, entry) in candidates.into_iter().zip(analyzed) {
         let (import_targets, direct_hits, dir_hits) = entry?;
         let is_test_in_scope = cand.is_test_in_scope;
         let path = cand.path;
+        let imports_rc = Rc::new(import_targets);
+        let mod_rank = module_precedence(&cand.key);
+        let canonical_mod = ModulePath::from_file_key(&cand.key).map(|m| m.canonical());
         let file_id = interner.intern(cand.key);
 
-        for target in import_targets {
-            target_to_importers.entry(target).or_default().push(file_id);
+        for target in imports_rc.iter() {
+            if let Some(importers) = target_to_importers.get_mut(target) {
+                importers.push(file_id);
+            } else {
+                target_to_importers.insert(target.clone(), vec![file_id]);
+            }
+        }
+
+        if let Some(canonical) = canonical_mod {
+            match module_imports.get_mut(&canonical) {
+                Some((existing_rank, existing_rc)) => {
+                    if mod_rank < *existing_rank {
+                        *existing_rank = mod_rank;
+                        *existing_rc = Rc::clone(&imports_rc);
+                    }
+                }
+                None => {
+                    module_imports.insert(canonical, (mod_rank, Rc::clone(&imports_rc)));
+                }
+            }
         }
 
         for idx in direct_hits {
@@ -239,7 +262,7 @@ pub fn discover_changed_tests_with_cached_pyproject(
             }
         }
 
-        if is_test_in_scope && test_paths.insert(file_id, path).is_none() {
+        if is_test_in_scope && test_files.insert(file_id, (path, imports_rc)).is_none() {
             all_test_ids.push(file_id);
         }
     }
@@ -264,14 +287,20 @@ pub fn discover_changed_tests_with_cached_pyproject(
         return Ok(Vec::new());
     }
 
-    let mut selected_entries: Vec<(String, PathBuf)> = affected_ids
+    let mut selected_ids: Vec<usize> = affected_ids
         .into_iter()
-        .filter_map(|id| {
-            let path = test_paths.remove(&id)?;
-            Some((interner.key(id).to_string(), path))
-        })
+        .filter(|id| test_files.contains_key(id))
         .collect();
-    selected_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    selected_ids.sort_by(|a, b| interner.key(*a).cmp(interner.key(*b)));
+
+    let mut selected_entries: Vec<(String, PathBuf)> = Vec::with_capacity(selected_ids.len());
+    let mut selected_imports: Vec<Rc<BTreeSet<String>>> = Vec::with_capacity(selected_ids.len());
+    for id in selected_ids {
+        if let Some((path, imports)) = test_files.remove(&id) {
+            selected_entries.push((interner.key(id).to_string(), path));
+            selected_imports.push(imports);
+        }
+    }
 
     // Phase 2: check only ancestor conftests of selected tests for split-blocking scopes.
     let mut ancestor_conftests: Vec<(String, PathBuf)> = Vec::new();
@@ -306,40 +335,56 @@ pub fn discover_changed_tests_with_cached_pyproject(
         }
     }
 
+    // Reuse Phase 1 import targets and local module graph so Phase 2 skips re-parsing
+    // imports and performs zero directory re-walks or local-module disk reads.
     let selected_analyzed =
         map_maybe_parallel(&selected_entries, PARALLEL_READ_THRESHOLD, |(key, path)| {
             let src = read_python_source(path)?;
             let pattern_serial = serial_patterns.iter().any(|pat| wildcard_match(pat, key));
-            let analysis = analyze_python_source(&src, key, pattern_serial);
+            let analysis = analyze_python_test_metadata(&src, key, pattern_serial);
             let conftest_dir = find_nearest_conftest(key, &conftest_dirs);
             let split_safe = analysis.split_safe && !has_ancestor_in(key, &blocked_conftest_dirs);
-            Ok::<_, String>((
-                TestFile {
-                    key: key.clone(),
-                    affinity_imports: BTreeSet::new(),
-                    gui_imports: BTreeSet::new(),
-                    is_gui_serial: false,
-                    conftest_dir,
-                    is_serial: analysis.is_serial,
-                    test_nodes: analysis.test_nodes,
-                    split_safe,
-                },
-                analysis.import_targets,
-            ))
+            Ok::<_, String>(TestFile {
+                key: key.clone(),
+                affinity_imports: BTreeSet::new(),
+                gui_imports: BTreeSet::new(),
+                is_gui_serial: false,
+                conftest_dir,
+                is_serial: analysis.is_serial,
+                test_nodes: analysis.test_nodes,
+                split_safe,
+            })
         });
 
-    let mut resolver = LocalModuleResolver::new(root);
     let mut results = Vec::with_capacity(selected_analyzed.len());
-    for entry in selected_analyzed {
-        let (mut test, import_targets) = entry?;
+    for (entry, import_targets) in selected_analyzed.into_iter().zip(selected_imports) {
+        let mut test = entry?;
         let (affinity_imports, gui_imports) =
-            expand_affinity_and_gui_imports(&import_targets, |target| resolver.lookup(target));
+            expand_affinity_and_gui_imports(&import_targets, |target| {
+                module_imports.get(target).map(|(_, rc)| Rc::clone(rc))
+            });
         test.affinity_imports = affinity_imports;
         test.gui_imports = gui_imports;
         results.push(test);
     }
 
     Ok(results)
+}
+
+/// Precedence rank matching `LocalModuleResolver`:
+/// `root/<mod>.py` (0) < `root/<pkg>/...` (1) < `root/src/<mod>.py` (2) < `root/src/<pkg>/...` (3).
+fn module_precedence(key: &str) -> u8 {
+    if let Some(rest) = key.strip_prefix("src/") {
+        if rest.contains('/') {
+            3
+        } else {
+            2
+        }
+    } else if key.contains('/') {
+        1
+    } else {
+        0
+    }
 }
 
 /// Propagate changed files through the interned reverse dotted-import graph and select affected test IDs.
@@ -1503,5 +1548,56 @@ mod tests {
             err.contains("failed to read") && err.contains("conftest.py"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn discover_changed_tests_should_reuse_phase1_imports_with_root_precedence() {
+        let repo = crate::process::TempDir::create().expect("create temp repo");
+        let repo_root = repo.path().to_path_buf();
+
+        let run_git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .env(
+                    "GIT_CONFIG_GLOBAL",
+                    if cfg!(windows) { "NUL" } else { "/dev/null" },
+                )
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .current_dir(&repo_root)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.name", "Test User"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+
+        fs::create_dir_all(repo_root.join("src")).unwrap();
+        fs::create_dir_all(repo_root.join("tests")).unwrap();
+        fs::write(repo_root.join("shared.py"), "import openpyxl\n").unwrap();
+        fs::write(repo_root.join("src/shared.py"), "import polars\n").unwrap();
+        fs::write(
+            repo_root.join("tests/test_shared.py"),
+            "import shared\nimport tkinter\ndef test_a(): pass\ndef test_b(): pass\n",
+        )
+        .unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        // Modify root shared.py so test_shared.py is selected.
+        fs::write(repo_root.join("shared.py"), "import openpyxl\n# touch\n").unwrap();
+
+        let cache_file = repo_root.join(".fast-pytest-cache.json");
+        let tests = discover_changed_tests(&repo_root, &[], &[], None, &cache_file)
+            .expect("discover changed tests");
+        assert_eq!(tests.len(), 1);
+        let test = &tests[0];
+        assert_eq!(test.key, "tests/test_shared.py");
+        assert!(test.affinity_imports.contains("openpyxl"));
+        assert!(!test.affinity_imports.contains("polars"));
+        assert!(test.gui_imports.contains("tkinter"));
+        assert!(test.split_safe);
+        assert_eq!(test.test_nodes.len(), 2);
     }
 }
