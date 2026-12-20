@@ -19,7 +19,12 @@ const UNICODE_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦
 const ASCII_FRAMES: &[&str] = &["-", "\\", "|", "/"];
 const TICK_INTERVAL: Duration = Duration::from_millis(80);
 const DEFAULT_TERM_WIDTH: usize = 100;
-const MIN_TERM_WIDTH: usize = 40;
+const SYNC_BEGIN: &str = "\x1b[?2026h";
+const SYNC_END: &str = "\x1b[?2026l";
+const HIDE_CURSOR: &str = "\x1b[?25l";
+const SHOW_CURSOR: &str = "\x1b[?25h";
+const CLEAR_TO_EOL: &str = "\x1b[K";
+const CLEAR_LINE: &str = "\x1b[2K";
 
 /// Compact subset of test counts displayed live in the status line.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -190,7 +195,7 @@ impl ProgressState {
         let sep = if unicode { " · " } else { " | " };
         let ellipsis = if unicode { "…" } else { "..." };
         let suffix = format!(" [{:.1}s]", elapsed.as_secs_f64());
-        let width_budget = max_width.max(MIN_TERM_WIDTH);
+        let width_budget = max_width.max(1);
 
         let prefix = match self.phase {
             Phase::Starting {
@@ -250,6 +255,9 @@ impl ProgressState {
             line = truncate_chars(&line, max_before_suffix, ellipsis);
         }
         line.push_str(&suffix);
+        if line.chars().count() > width_budget {
+            line = truncate_chars(&line, width_budget, ellipsis);
+        }
         line
     }
 }
@@ -319,22 +327,88 @@ fn truncate_chars(s: &str, max_chars: usize, ellipsis: &str) -> String {
     out
 }
 
+fn build_draw_frame(
+    out: &mut String,
+    line: &str,
+    last_rendered_len: usize,
+    ansi: bool,
+    hide_cursor: bool,
+) {
+    out.clear();
+    if ansi {
+        // Synchronized update + single write prevents mid-frame tearing and cursor strobe.
+        out.push_str(SYNC_BEGIN);
+        if hide_cursor {
+            out.push_str(HIDE_CURSOR);
+        }
+        out.push('\r');
+        out.push_str(line);
+        out.push_str(CLEAR_TO_EOL);
+        out.push_str(SYNC_END);
+    } else {
+        let new_len = line.chars().count();
+        let pad = last_rendered_len.saturating_sub(new_len);
+        out.push('\r');
+        out.push_str(line);
+        for _ in 0..pad {
+            out.push(' ');
+        }
+    }
+}
+
+fn build_clear_frame(out: &mut String, last_rendered_len: usize, ansi: bool, show_cursor: bool) {
+    out.clear();
+    if ansi {
+        out.push_str(SYNC_BEGIN);
+        if last_rendered_len > 0 {
+            out.push('\r');
+            out.push_str(CLEAR_LINE);
+        }
+        if show_cursor {
+            out.push_str(SHOW_CURSOR);
+        }
+        out.push_str(SYNC_END);
+    } else if last_rendered_len > 0 {
+        out.push('\r');
+        for _ in 0..last_rendered_len {
+            out.push(' ');
+        }
+        out.push('\r');
+    }
+}
+
 struct SharedInner {
     state: ProgressState,
+    last_rendered: String,
     last_rendered_len: usize,
+    frame_buf: String,
     paused: bool,
     stopped: bool,
     unicode: bool,
+    ansi: bool,
+    cursor_hidden: bool,
+    prev_console_mode: Option<u32>,
     start: Instant,
 }
 
 impl SharedInner {
-    fn clear_line(&mut self, err: &mut io::StderrLock<'_>) {
-        if self.last_rendered_len > 0 {
-            let spaces = " ".repeat(self.last_rendered_len);
-            let _ = write!(err, "\r{spaces}\r");
-            let _ = err.flush();
-            self.last_rendered_len = 0;
+    fn clear_line(&mut self, err: &mut io::StderrLock<'_>, restore_cursor: bool) {
+        let show_cursor = restore_cursor && self.ansi && self.cursor_hidden;
+        if self.last_rendered_len == 0 && !show_cursor {
+            return;
+        }
+        build_clear_frame(
+            &mut self.frame_buf,
+            self.last_rendered_len,
+            self.ansi,
+            show_cursor,
+        );
+        let _ = err.write_all(self.frame_buf.as_bytes());
+        let _ = err.flush();
+        self.last_rendered.clear();
+        self.last_rendered_len = 0;
+        if show_cursor {
+            self.cursor_hidden = false;
         }
     }
 
@@ -342,20 +416,28 @@ impl SharedInner {
         if self.paused || self.stopped {
             return;
         }
-        let width = terminal_width().saturating_sub(1).max(MIN_TERM_WIDTH);
+        let width = terminal_width().saturating_sub(1).max(1);
         let line = self
             .state
             .render_line(frame_idx, self.start.elapsed(), width, self.unicode);
-        let new_len = line.chars().count();
-        let pad = self.last_rendered_len.saturating_sub(new_len);
-        if pad > 0 {
-            let spaces = " ".repeat(pad);
-            let _ = write!(err, "\r{line}{spaces}");
-        } else {
-            let _ = write!(err, "\r{line}");
+        let hide_cursor = self.ansi && !self.cursor_hidden;
+        if !hide_cursor && line == self.last_rendered {
+            return;
         }
+        build_draw_frame(
+            &mut self.frame_buf,
+            &line,
+            self.last_rendered_len,
+            self.ansi,
+            hide_cursor,
+        );
+        let _ = err.write_all(self.frame_buf.as_bytes());
         let _ = err.flush();
-        self.last_rendered_len = new_len;
+        self.last_rendered_len = line.chars().count();
+        self.last_rendered = line;
+        if hide_cursor {
+            self.cursor_hidden = true;
+        }
     }
 }
 
@@ -381,13 +463,19 @@ impl ProgressReporter {
         }
 
         let unicode = supports_unicode();
+        let (ansi, prev_console_mode) = enable_ansi_mode();
         let shared = Arc::new((
             Mutex::new(SharedInner {
                 state: ProgressState::new(total_workers, total_units, unit_kind),
+                last_rendered: String::new(),
                 last_rendered_len: 0,
+                frame_buf: String::with_capacity(256),
                 paused: false,
                 stopped: false,
                 unicode,
+                ansi,
+                cursor_hidden: false,
+                prev_console_mode,
                 start: Instant::now(),
             }),
             Condvar::new(),
@@ -408,7 +496,7 @@ impl ProgressReporter {
                 loop {
                     if guard.stopped || thread_stopped.load(Ordering::Acquire) {
                         let mut err = io::stderr().lock();
-                        guard.clear_line(&mut err);
+                        guard.clear_line(&mut err, true);
                         break;
                     }
                     if !guard.paused {
@@ -476,7 +564,7 @@ impl ProgressReporter {
         if let Ok(mut guard) = lock.lock() {
             guard.paused = true;
             let mut err = io::stderr().lock();
-            guard.clear_line(&mut err);
+            guard.clear_line(&mut err, false);
         }
         let result = f();
         if let Ok(mut guard) = lock.lock() {
@@ -493,11 +581,17 @@ impl ProgressReporter {
         };
         active.stopped.store(true, Ordering::Release);
         let (lock, cvar) = &*active.shared;
-        if let Ok(mut guard) = lock.lock() {
+        let prev_mode = if let Ok(mut guard) = lock.lock() {
             guard.stopped = true;
             let mut err = io::stderr().lock();
-            guard.clear_line(&mut err);
+            guard.clear_line(&mut err, true);
             cvar.notify_one();
+            guard.prev_console_mode.take()
+        } else {
+            None
+        };
+        if let Some(mode) = prev_mode {
+            restore_console_mode(mode);
         }
         if let Ok(mut handle_guard) = active.handle.lock() {
             if let Some(handle) = handle_guard.take() {
@@ -565,6 +659,66 @@ fn supports_unicode() -> bool {
 }
 
 #[cfg(windows)]
+fn enable_ansi_mode() -> (bool, Option<u32>) {
+    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+    const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+
+    extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> isize;
+        fn GetConsoleMode(h_console_handle: isize, lp_mode: *mut u32) -> i32;
+        fn SetConsoleMode(h_console_handle: isize, dw_mode: u32) -> i32;
+    }
+
+    unsafe {
+        let handle = GetStdHandle(STD_ERROR_HANDLE);
+        if handle == 0 || handle == -1 {
+            return (false, None);
+        }
+        let mut mode: u32 = 0;
+        if GetConsoleMode(handle, &mut mode) == 0 {
+            let ansi = env::var_os("WT_SESSION").is_some()
+                || env::var("TERM")
+                    .map(|t| !t.eq_ignore_ascii_case("dumb"))
+                    .unwrap_or(false);
+            return (ansi, None);
+        }
+        if (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0 {
+            return (true, None);
+        }
+        if SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0 {
+            (true, Some(mode))
+        } else {
+            (false, None)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn restore_console_mode(mode: u32) {
+    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+
+    extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> isize;
+        fn SetConsoleMode(h_console_handle: isize, dw_mode: u32) -> i32;
+    }
+
+    unsafe {
+        let handle = GetStdHandle(STD_ERROR_HANDLE);
+        if handle != 0 && handle != -1 {
+            SetConsoleMode(handle, mode);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn enable_ansi_mode() -> (bool, Option<u32>) {
+    (true, None)
+}
+
+#[cfg(not(windows))]
+fn restore_console_mode(_mode: u32) {}
+
+#[cfg(windows)]
 fn terminal_width() -> usize {
     const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
 
@@ -607,7 +761,7 @@ fn terminal_width() -> usize {
         let mut info = std::mem::zeroed::<ConsoleScreenBufferInfo>();
         if GetConsoleScreenBufferInfo(handle, &mut info) != 0 {
             let cols = (info.window.right - info.window.left + 1).max(0) as usize;
-            if cols >= MIN_TERM_WIDTH {
+            if cols > 0 {
                 return cols;
             }
         }
@@ -649,7 +803,7 @@ fn terminal_width() -> usize {
 
     unsafe {
         let mut ws = std::mem::zeroed::<WinSize>();
-        if ioctl(2, TIOCGWINSZ, &mut ws) == 0 && usize::from(ws.ws_col) >= MIN_TERM_WIDTH {
+        if ioctl(2, TIOCGWINSZ, &mut ws) == 0 && ws.ws_col > 0 {
             return usize::from(ws.ws_col);
         }
     }
@@ -760,5 +914,51 @@ mod tests {
         );
         assert_eq!(shorten_target(r"tests\test_beta.py"), "test_beta.py");
         assert_eq!(shorten_target("test_gamma.py"), "test_gamma.py");
+    }
+
+    #[test]
+    fn render_line_should_respect_narrow_terminal_widths() {
+        let mut state = ProgressState::new(2, 5, UnitKind::Units);
+        state.worker_start_task("worker-0", "tests/test_very_long_name.py::test_fn");
+
+        let line = state.render_line(0, Duration::from_secs(5), 25, true);
+        assert!(
+            line.chars().count() <= 25,
+            "line exceeded narrow budget ({} > 25): {line}",
+            line.chars().count()
+        );
+    }
+
+    #[test]
+    fn build_draw_frame_should_wrap_ansi_updates_and_hide_cursor_once() {
+        let mut buf = String::new();
+        build_draw_frame(&mut buf, "⠋ [1/2]", 12, true, true);
+        assert_eq!(buf, "\x1b[?2026h\x1b[?25l\r⠋ [1/2]\x1b[K\x1b[?2026l");
+
+        build_draw_frame(&mut buf, "⠙ [1/2]", 7, true, false);
+        assert_eq!(buf, "\x1b[?2026h\r⠙ [1/2]\x1b[K\x1b[?2026l");
+    }
+
+    #[test]
+    fn build_clear_frame_should_preserve_or_restore_cursor_appropriately() {
+        let mut buf = String::new();
+        build_clear_frame(&mut buf, 10, true, false);
+        assert_eq!(buf, "\x1b[?2026h\r\x1b[2K\x1b[?2026l");
+
+        build_clear_frame(&mut buf, 10, true, true);
+        assert_eq!(buf, "\x1b[?2026h\r\x1b[2K\x1b[?25h\x1b[?2026l");
+
+        build_clear_frame(&mut buf, 0, true, true);
+        assert_eq!(buf, "\x1b[?2026h\x1b[?25h\x1b[?2026l");
+    }
+
+    #[test]
+    fn build_frames_should_omit_ansi_escapes_when_disabled() {
+        let mut buf = String::new();
+        build_draw_frame(&mut buf, "- [1/2]", 10, false, true);
+        assert_eq!(buf, "\r- [1/2]   ");
+
+        build_clear_frame(&mut buf, 5, false, true);
+        assert_eq!(buf, "\r     \r");
     }
 }
