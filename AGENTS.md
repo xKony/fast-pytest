@@ -1,6 +1,6 @@
 - Use the `rust-best-practices` skill when writing, reviewing, or refactoring Rust code.
 - Work on branch `dev` (open PRs from `dev` to `main`). Use Conventional Commits (`feat`, `fix`, `perf`, `style`, `docs`, `chore`) referencing the issue number.
-- Before pushing, run the full CI-equivalent verification (matching `.github/workflows/ci.yml`):
+- Before committing, run the full CI-equivalent verification (matching `.github/workflows/ci.yml`):
   - `cargo fmt --all -- --check`
   - `cargo clippy --all-targets -- -D warnings`
   - `cargo test`
