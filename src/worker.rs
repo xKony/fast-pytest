@@ -1436,7 +1436,7 @@ fn run_persistent_worker(
 
         let mut batch_new_imports: Vec<String> = Vec::new();
         for unit in &batch {
-            for imp in &unit.affinity_imports {
+            for imp in &*unit.affinity_imports {
                 if !warmed_imports.contains(imp.as_str()) {
                     batch_new_imports.push(imp.clone());
                 }

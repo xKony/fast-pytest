@@ -1177,19 +1177,19 @@ pytest = "python -m pytest"
                 planner::WorkUnit {
                     target: "tests/test_a.py".to_string(),
                     estimated_secs: 2.0,
-                    affinity_imports: vec!["pandas".to_string()],
+                    affinity_imports: std::sync::Arc::from(["pandas".to_string()]),
                     conftest_dir: String::new(),
                 },
                 planner::WorkUnit {
                     target: "tests/test_b.py".to_string(),
                     estimated_secs: 1.0,
-                    affinity_imports: Vec::new(),
+                    affinity_imports: std::sync::Arc::from([]),
                     conftest_dir: "tests".to_string(),
                 },
                 planner::WorkUnit {
                     target: "tests/test_c.py".to_string(),
                     estimated_secs: 0.5,
-                    affinity_imports: Vec::new(),
+                    affinity_imports: std::sync::Arc::from([]),
                     conftest_dir: String::new(),
                 },
             ],

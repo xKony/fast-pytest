@@ -391,7 +391,7 @@ where
     for unit in &plan.work_units {
         affinity_by_file
             .entry(target_file_key(&unit.target))
-            .or_insert(unit.affinity_imports.as_slice());
+            .or_insert(&*unit.affinity_imports);
     }
     let ctx = RunContext {
         config,
@@ -1559,7 +1559,7 @@ exit "$EXIT_CODE"
         crate::planner::WorkUnit {
             target: target.to_string(),
             estimated_secs,
-            affinity_imports: Vec::new(),
+            affinity_imports: std::sync::Arc::from([]),
             conftest_dir: String::new(),
         }
     }
@@ -1879,7 +1879,7 @@ def main(args):
             .map(|i| crate::planner::WorkUnit {
                 target: format!("tests/test_{i}.py"),
                 estimated_secs: 1.0,
-                affinity_imports: Vec::new(),
+                affinity_imports: std::sync::Arc::from([]),
                 conftest_dir: String::new(),
             })
             .collect();
@@ -2144,7 +2144,7 @@ def main(args, plugins=None):
             work_units: vec![crate::planner::WorkUnit {
                 target: "tests/test_a.py".to_string(),
                 estimated_secs: 0.3,
-                affinity_imports: vec!["pandas".to_string()],
+                affinity_imports: std::sync::Arc::from(["pandas".to_string()]),
                 conftest_dir: String::new(),
             }],
             gui_files: vec![],
@@ -2257,19 +2257,25 @@ def main(args, plugins=None):
                 crate::planner::WorkUnit {
                     target: "tests/test_numpy.py".to_string(),
                     estimated_secs: 3.0,
-                    affinity_imports: vec!["numpy".to_string()],
+                    affinity_imports: std::sync::Arc::from(["numpy".to_string()]),
                     conftest_dir: String::new(),
                 },
                 crate::planner::WorkUnit {
                     target: "tests/test_polars_1.py".to_string(),
                     estimated_secs: 2.0,
-                    affinity_imports: vec!["polars".to_string(), "openpyxl".to_string()],
+                    affinity_imports: std::sync::Arc::from([
+                        "polars".to_string(),
+                        "openpyxl".to_string(),
+                    ]),
                     conftest_dir: String::new(),
                 },
                 crate::planner::WorkUnit {
                     target: "tests/test_polars_2.py".to_string(),
                     estimated_secs: 1.0,
-                    affinity_imports: vec!["polars".to_string(), "openpyxl".to_string()],
+                    affinity_imports: std::sync::Arc::from([
+                        "polars".to_string(),
+                        "openpyxl".to_string(),
+                    ]),
                     conftest_dir: String::new(),
                 },
             ],
@@ -2522,7 +2528,7 @@ def main(args, plugins=None):
             work_units: vec![crate::planner::WorkUnit {
                 target: "tests/test_slow.py".to_string(),
                 estimated_secs: 5.0,
-                affinity_imports: vec![],
+                affinity_imports: std::sync::Arc::from([]),
                 conftest_dir: String::new(),
             }],
             gui_files: vec!["tests/test_gui.py".to_string()],

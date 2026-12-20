@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::cache::{
     cached_base_collection, cached_import_costs, cached_startup_overhead,
@@ -361,56 +362,56 @@ fn choose_worker_count_internal<'a>(
         } else {
             DEFAULT_UNIX_STARTUP_SECS
         });
-        let per_file_imports: Vec<Vec<&'a str>> = parallel_tests
+
+        let (ctx, base_units) =
+            build_packing_context_for_tests(&parallel_tests, &profiles, &import_costs);
+        let splittable_indices: Vec<usize> = profiles
             .iter()
-            .map(|t| t.affinity_imports.iter().map(String::as_str).collect())
+            .enumerate()
+            .filter_map(|(idx, p)| p.split.as_ref().map(|_| idx))
             .collect();
+        let mut scratch =
+            PackScratch::new(max_workers, ctx.num_imports(), ctx.num_conftests(), false);
+        let mut units_p: Vec<InternedUnit<'_>> = Vec::with_capacity(max_work_units);
+        let mut last_split_count = usize::MAX;
 
         for p in 2..=max_workers {
             let cutoff = split_cutoff_secs(total_est, p, split_opts.threshold);
-            let mut units_p: Vec<PlanUnit<'_>> = Vec::with_capacity(parallel_tests.len());
-            for ((&test, profile), imports) in
-                parallel_tests.iter().zip(&profiles).zip(&per_file_imports)
-            {
-                if let Some(ref split) = profile.split {
-                    if profile.est > cutoff {
-                        for &(node_id, node_secs) in &split.nodes {
-                            units_p.push(PlanUnit {
-                                target: node_id,
-                                estimated_secs: node_secs.max(0.01),
-                                affinity_imports: imports.as_slice(),
-                                conftest_dir: test.conftest_dir.as_str(),
-                            });
+            // `cutoff` decreases monotonically with `p`, so the set of split files only grows
+            // and `split_count` uniquely identifies when `units_p` must be rebuilt and re-sorted.
+            let split_count = splittable_indices
+                .iter()
+                .filter(|&&idx| profiles[idx].est > cutoff)
+                .count();
+            if split_count != last_split_count {
+                units_p.clear();
+                for (idx, profile) in profiles.iter().enumerate() {
+                    let base = base_units[idx];
+                    if let Some(ref split) = profile.split {
+                        if profile.est > cutoff {
+                            for &(node_id, node_secs) in &split.nodes {
+                                units_p.push(InternedUnit {
+                                    target: node_id,
+                                    estimated_secs: node_secs.max(0.01),
+                                    ..base
+                                });
+                            }
+                            continue;
                         }
-                        continue;
                     }
+                    units_p.push(base);
                 }
-                units_p.push(PlanUnit {
-                    target: test.key.as_str(),
-                    estimated_secs: profile.est,
-                    affinity_imports: imports.as_slice(),
-                    conftest_dir: test.conftest_dir.as_str(),
-                });
+                sort_interned_units_lpt(&mut units_p);
+                last_split_count = split_count;
             }
             if units_p.len() < p {
                 continue;
             }
-            sort_units_lpt(&mut units_p);
-            let import_weights = compute_import_weights(&units_p);
-            let buckets_p = pack_work_units(&units_p, p, &import_weights, &import_costs);
-            let max_projected = buckets_p
-                .iter()
-                .map(Bucket::projected_secs)
-                .fold(0.0_f64, f64::max);
-            let max_import_overhead = buckets_p
-                .iter()
-                .map(|b| b.import_overhead_secs)
-                .fold(0.0_f64, f64::max);
-            let total_bucket_imports: f64 = buckets_p.iter().map(|b| b.import_overhead_secs).sum();
-            let dup_import_secs = (total_bucket_imports - unique_import_secs).max(0.0);
+            let summary = score_work_units_interned(&ctx, &units_p, p, &mut scratch);
+            let dup_import_secs = (summary.total_bucket_imports - unique_import_secs).max(0.0);
             let spawn_cost = spawn_base * (1.0 + contention * (p - 1) as f64);
             let import_contention = dup_import_secs * contention;
-            let pred = max_projected + base_collection + spawn_cost + import_contention;
+            let pred = summary.max_projected + base_collection + spawn_cost + import_contention;
             let gain = best_time - pred;
             if gain >= MIN_MARGINAL_GAIN_SECS
                 && best_time > 0.0
@@ -418,7 +419,8 @@ fn choose_worker_count_internal<'a>(
             {
                 best_p = p;
                 best_time = pred;
-                best_collection_secs = max_import_overhead + base_collection + import_contention;
+                best_collection_secs =
+                    summary.max_import_overhead + base_collection + import_contention;
             }
         }
     } else {
@@ -531,7 +533,7 @@ const MAX_DISPLAY_IMPORTS: usize = 5;
 pub struct WorkUnit {
     pub target: String,
     pub estimated_secs: f64,
-    pub affinity_imports: Vec<String>,
+    pub affinity_imports: Arc<[String]>,
     pub conftest_dir: String,
 }
 
@@ -699,6 +701,7 @@ fn build_plan_internal<'a>(
     let mut split_test_count = 0usize;
 
     for (test, est) in parallel_tests {
+        let shared_imports: Arc<[String]> = test.affinity_imports.iter().cloned().collect();
         if split_opts.enabled && requested_workers > 1 && est > split_cutoff {
             let split_opt = match precomputed_splits.and_then(|map| map.get(test.key.as_str())) {
                 Some(cached) => cached.clone(),
@@ -711,7 +714,7 @@ fn build_plan_internal<'a>(
                     work_units.push(WorkUnit {
                         target: node_id.to_string(),
                         estimated_secs: node_secs.max(0.01),
-                        affinity_imports: test.affinity_imports.iter().cloned().collect(),
+                        affinity_imports: Arc::clone(&shared_imports),
                         conftest_dir: test.conftest_dir.clone(),
                     });
                 }
@@ -721,7 +724,7 @@ fn build_plan_internal<'a>(
         work_units.push(WorkUnit {
             target: test.key.clone(),
             estimated_secs: est,
-            affinity_imports: test.affinity_imports.iter().cloned().collect(),
+            affinity_imports: shared_imports,
             conftest_dir: test.conftest_dir.clone(),
         });
     }
@@ -733,24 +736,11 @@ fn build_plan_internal<'a>(
             .then_with(|| b.affinity_imports.len().cmp(&a.affinity_imports.len()))
             .then_with(|| a.target.cmp(&b.target))
     });
-    let unit_imports: Vec<Vec<&str>> = work_units
-        .iter()
-        .map(|u| u.affinity_imports.iter().map(String::as_str).collect())
-        .collect();
-    let unit_refs: Vec<PlanUnit<'_>> = work_units
-        .iter()
-        .zip(&unit_imports)
-        .map(|(u, imports)| PlanUnit {
-            target: u.target.as_str(),
-            estimated_secs: u.estimated_secs,
-            affinity_imports: imports.as_slice(),
-            conftest_dir: u.conftest_dir.as_str(),
-        })
-        .collect();
-    let import_weights = compute_import_weights(&unit_refs);
     let import_costs = cached_import_costs(cache);
+    let (ctx, interned_units) = build_packing_context_for_units(&work_units, &import_costs);
+    let mut scratch = PackScratch::new(worker_count, ctx.num_imports(), ctx.num_conftests(), true);
     let parallel_buckets =
-        pack_work_units(&unit_refs, worker_count, &import_weights, &import_costs);
+        pack_work_units_interned(&ctx, &interned_units, worker_count, &mut scratch);
 
     ExecutionPlan {
         parallel_buckets,
@@ -764,60 +754,467 @@ fn build_plan_internal<'a>(
     }
 }
 
-#[derive(Clone, Copy)]
-struct PlanUnit<'a> {
-    target: &'a str,
-    estimated_secs: f64,
-    affinity_imports: &'a [&'a str],
-    conftest_dir: &'a str,
+/// Compact, contiguous bit table storing `rows` bitsets of `num_bits` bits each.
+struct BitTable {
+    words_per_row: usize,
+    data: Vec<u64>,
 }
 
-fn sort_units_lpt(units: &mut [PlanUnit<'_>]) {
+impl BitTable {
+    fn new(rows: usize, num_bits: usize) -> Self {
+        let words_per_row = num_bits.div_ceil(64);
+        Self {
+            words_per_row,
+            data: vec![0; rows * words_per_row],
+        }
+    }
+
+    fn clear_prefix(&mut self, rows: usize) {
+        let len = (rows * self.words_per_row).min(self.data.len());
+        self.data[..len].fill(0);
+    }
+
+    fn contains(&self, row: usize, bit: usize) -> bool {
+        let offset = row * self.words_per_row + (bit >> 6);
+        (self.data[offset] & (1_u64 << (bit & 63))) != 0
+    }
+
+    fn insert(&mut self, row: usize, bit: usize) -> bool {
+        let offset = row * self.words_per_row + (bit >> 6);
+        let mask = 1_u64 << (bit & 63);
+        let word = &mut self.data[offset];
+        let is_new = (*word & mask) == 0;
+        *word |= mask;
+        is_new
+    }
+}
+
+/// String-free interned tables shared across bucket-packing calls so scoring uses
+/// dense slice indexing and bit tests instead of repeated string hashing.
+struct PackingContext<'a> {
+    import_names: Vec<&'a str>,
+    conftest_names: Vec<&'a str>,
+    import_weights: Vec<f64>,
+    import_costs: Vec<Option<f64>>,
+    positive_cost_imports: Vec<(usize, f64)>,
+    import_pool: Vec<usize>,
+}
+
+impl PackingContext<'_> {
+    fn num_imports(&self) -> usize {
+        self.import_names.len()
+    }
+
+    fn num_conftests(&self) -> usize {
+        self.conftest_names.len()
+    }
+
+    fn unit_import_ids(&self, unit: &InternedUnit<'_>) -> &[usize] {
+        &self.import_pool[unit.import_start..unit.import_start + unit.import_len]
+    }
+}
+
+#[derive(Clone, Copy)]
+struct InternedUnit<'a> {
+    target: &'a str,
+    estimated_secs: f64,
+    import_start: usize,
+    import_len: usize,
+    raw_import_len: usize,
+    conftest_id: Option<usize>,
+    dominant_unknown: Option<usize>,
+    empty_import_secs: f64,
+    total_weight: f64,
+    has_unknown_positive_import: bool,
+}
+
+struct PendingUnitMeta<'a> {
+    target: &'a str,
+    estimated_secs: f64,
+    import_start: usize,
+    import_len: usize,
+    raw_import_len: usize,
+    conftest_id: Option<usize>,
+}
+
+struct PackingBuilder<'a> {
+    import_ids: HashMap<&'a str, usize>,
+    import_names: Vec<&'a str>,
+    conftest_ids: HashMap<&'a str, usize>,
+    conftest_names: Vec<&'a str>,
+    import_pool: Vec<usize>,
+    file_imports: HashMap<&'a str, HashSet<usize>>,
+}
+
+impl<'a> PackingBuilder<'a> {
+    fn new(estimated_files: usize) -> Self {
+        Self {
+            import_ids: HashMap::new(),
+            import_names: Vec::new(),
+            conftest_ids: HashMap::new(),
+            conftest_names: Vec::new(),
+            import_pool: Vec::new(),
+            file_imports: HashMap::with_capacity(estimated_files),
+        }
+    }
+
+    fn intern_import(&mut self, name: &'a str) -> usize {
+        if let Some(&id) = self.import_ids.get(name) {
+            return id;
+        }
+        let id = self.import_names.len();
+        self.import_names.push(name);
+        self.import_ids.insert(name, id);
+        id
+    }
+
+    fn intern_conftest(&mut self, dir: &'a str) -> Option<usize> {
+        if dir.is_empty() {
+            return None;
+        }
+        if let Some(&id) = self.conftest_ids.get(dir) {
+            return Some(id);
+        }
+        let id = self.conftest_names.len();
+        self.conftest_names.push(dir);
+        self.conftest_ids.insert(dir, id);
+        Some(id)
+    }
+
+    fn push_unit(
+        &mut self,
+        target: &'a str,
+        estimated_secs: f64,
+        imports: impl IntoIterator<Item = &'a str>,
+        conftest_dir: &'a str,
+    ) -> PendingUnitMeta<'a> {
+        let import_start = self.import_pool.len();
+        let mut raw_import_len = 0usize;
+        for imp in imports {
+            let id = self.intern_import(imp);
+            self.import_pool.push(id);
+            raw_import_len += 1;
+        }
+        let slice = &mut self.import_pool[import_start..];
+        slice.sort_unstable();
+        let unique_len = dedup_sorted_prefix(slice);
+        self.import_pool.truncate(import_start + unique_len);
+
+        let seen = self
+            .file_imports
+            .entry(target_file_key(target))
+            .or_default();
+        for &id in &self.import_pool[import_start..import_start + unique_len] {
+            seen.insert(id);
+        }
+
+        let conftest_id = self.intern_conftest(conftest_dir);
+        PendingUnitMeta {
+            target,
+            estimated_secs,
+            import_start,
+            import_len: unique_len,
+            raw_import_len,
+            conftest_id,
+        }
+    }
+
+    fn finish(
+        self,
+        pending: Vec<PendingUnitMeta<'a>>,
+        import_costs_map: &BTreeMap<String, f64>,
+    ) -> (PackingContext<'a>, Vec<InternedUnit<'a>>) {
+        let num_imports = self.import_names.len();
+        let total_docs = self.file_imports.len();
+        let mut import_doc_freq = vec![0usize; num_imports];
+        for seen in self.file_imports.values() {
+            for &id in seen {
+                import_doc_freq[id] += 1;
+            }
+        }
+        // Compute IDF weights across distinct source files so splitting one heavy-import
+        // file into many node IDs does not collapse that library's IDF weight.
+        let import_weights: Vec<f64> = import_doc_freq
+            .into_iter()
+            .map(|df| import_idf_weight(df, total_docs))
+            .collect();
+
+        let mut import_costs = Vec::with_capacity(num_imports);
+        let mut positive_cost_imports = Vec::new();
+        for (id, &name) in self.import_names.iter().enumerate() {
+            let cost = import_costs_map.get(name).copied();
+            if let Some(c) = cost {
+                if c > 0.0 {
+                    positive_cost_imports.push((id, c));
+                }
+            }
+            import_costs.push(cost);
+        }
+
+        let ctx = PackingContext {
+            import_names: self.import_names,
+            conftest_names: self.conftest_names,
+            import_weights,
+            import_costs,
+            positive_cost_imports,
+            import_pool: self.import_pool,
+        };
+
+        let units: Vec<InternedUnit<'a>> = pending
+            .into_iter()
+            .map(|m| {
+                let imp_ids = &ctx.import_pool[m.import_start..m.import_start + m.import_len];
+                let (
+                    dominant_unknown,
+                    empty_import_secs,
+                    total_weight,
+                    has_unknown_positive_import,
+                ) = compute_unit_import_meta(&ctx, imp_ids);
+                InternedUnit {
+                    target: m.target,
+                    estimated_secs: m.estimated_secs,
+                    import_start: m.import_start,
+                    import_len: m.import_len,
+                    raw_import_len: m.raw_import_len,
+                    conftest_id: m.conftest_id,
+                    dominant_unknown,
+                    empty_import_secs,
+                    total_weight,
+                    has_unknown_positive_import,
+                }
+            })
+            .collect();
+
+        (ctx, units)
+    }
+}
+
+fn dedup_sorted_prefix(slice: &mut [usize]) -> usize {
+    if slice.len() <= 1 {
+        return slice.len();
+    }
+    let mut write = 1usize;
+    for read in 1..slice.len() {
+        if slice[read] != slice[write - 1] {
+            slice[write] = slice[read];
+            write += 1;
+        }
+    }
+    write
+}
+
+fn compute_unit_import_meta(
+    ctx: &PackingContext<'_>,
+    imp_ids: &[usize],
+) -> (Option<usize>, f64, f64, bool) {
+    let mut empty_import_secs = 0.0_f64;
+    let mut total_weight = 0.0_f64;
+    let mut has_unknown_positive_import = false;
+    let mut best_unknown: Option<(usize, f64)> = None;
+
+    for &imp_id in imp_ids {
+        let known_cost = ctx.import_costs[imp_id];
+        if let Some(cost) = known_cost {
+            empty_import_secs += cost;
+        }
+        let weight = ctx.import_weights[imp_id];
+        if weight > 0.0 {
+            total_weight += weight;
+            if known_cost.is_none() {
+                has_unknown_positive_import = true;
+                let replace = match best_unknown {
+                    None => true,
+                    Some((best_id, best_w)) => {
+                        weight > best_w + 1e-12
+                            || ((weight - best_w).abs() <= 1e-12
+                                && ctx.import_names[imp_id] < ctx.import_names[best_id])
+                    }
+                };
+                if replace {
+                    best_unknown = Some((imp_id, weight));
+                }
+            }
+        }
+    }
+
+    (
+        best_unknown.map(|(id, _)| id),
+        empty_import_secs,
+        total_weight,
+        has_unknown_positive_import,
+    )
+}
+
+fn build_packing_context_for_tests<'a>(
+    parallel_tests: &[&'a TestFile],
+    profiles: &[FileProfile<'a>],
+    import_costs: &BTreeMap<String, f64>,
+) -> (PackingContext<'a>, Vec<InternedUnit<'a>>) {
+    let mut builder = PackingBuilder::new(parallel_tests.len());
+    let mut pending = Vec::with_capacity(parallel_tests.len());
+    for (&test, profile) in parallel_tests.iter().zip(profiles) {
+        pending.push(builder.push_unit(
+            test.key.as_str(),
+            profile.est,
+            test.affinity_imports.iter().map(String::as_str),
+            test.conftest_dir.as_str(),
+        ));
+    }
+    builder.finish(pending, import_costs)
+}
+
+fn build_packing_context_for_units<'a>(
+    work_units: &'a [WorkUnit],
+    import_costs: &BTreeMap<String, f64>,
+) -> (PackingContext<'a>, Vec<InternedUnit<'a>>) {
+    let mut builder = PackingBuilder::new(work_units.len());
+    let mut pending = Vec::with_capacity(work_units.len());
+    for unit in work_units {
+        pending.push(builder.push_unit(
+            unit.target.as_str(),
+            unit.estimated_secs,
+            unit.affinity_imports.iter().map(String::as_str),
+            unit.conftest_dir.as_str(),
+        ));
+    }
+    builder.finish(pending, import_costs)
+}
+
+fn sort_interned_units_lpt(units: &mut [InternedUnit<'_>]) {
     // LPT order: longest estimated duration first; on ties, place units with more imports
     // first so they seed buckets before pure-unit files.
     units.sort_by(|a, b| {
         b.estimated_secs
             .total_cmp(&a.estimated_secs)
-            .then_with(|| b.affinity_imports.len().cmp(&a.affinity_imports.len()))
+            .then_with(|| b.raw_import_len.cmp(&a.raw_import_len))
             .then_with(|| a.target.cmp(b.target))
     });
 }
 
-fn estimate_target_bucket_secs(
-    work_units: &[PlanUnit<'_>],
-    worker_count: usize,
-    import_costs: &BTreeMap<String, f64>,
-) -> f64 {
-    let test_total_est: f64 = work_units.iter().map(|u| u.estimated_secs).sum();
-    if import_costs.is_empty() {
-        return (test_total_est / worker_count as f64).max(0.1);
+struct BucketSummary {
+    max_projected: f64,
+    max_import_overhead: f64,
+    total_bucket_imports: f64,
+}
+
+/// Reusable scratch buffers across `pack` iterations so auto-tuning performs zero
+/// per-`p` heap allocations inside `for p in 2..=max_workers`.
+struct PackScratch {
+    lib_test_secs: Vec<f64>,
+    bucket_imports: BitTable,
+    bucket_conftests: BitTable,
+    claimed_imports: BitTable,
+    estimated_secs: Vec<f64>,
+    import_secs: Vec<f64>,
+    file_counts: Vec<usize>,
+    remaining_counts: Vec<usize>,
+    remaining_secs: Vec<f64>,
+    active_families: Vec<usize>,
+    active_family_pos: Vec<usize>,
+    // Populated only when `emit_buckets` is true.
+    emit_buckets: bool,
+    bucket_files: Vec<Vec<String>>,
+    bucket_import_counts: Vec<BTreeMap<usize, usize>>,
+    bucket_conftest_lists: Vec<Vec<usize>>,
+}
+
+impl PackScratch {
+    fn new(
+        max_workers: usize,
+        num_imports: usize,
+        num_conftests: usize,
+        emit_buckets: bool,
+    ) -> Self {
+        let workers = max_workers.max(1);
+        Self {
+            lib_test_secs: vec![0.0; num_imports],
+            bucket_imports: BitTable::new(workers, num_imports),
+            bucket_conftests: BitTable::new(workers, num_conftests),
+            claimed_imports: BitTable::new(1, num_imports),
+            estimated_secs: vec![0.0; workers],
+            import_secs: vec![0.0; workers],
+            file_counts: vec![0; workers],
+            remaining_counts: vec![0; num_imports],
+            remaining_secs: vec![0.0; num_imports],
+            active_families: Vec::new(),
+            active_family_pos: vec![usize::MAX; num_imports],
+            emit_buckets,
+            bucket_files: if emit_buckets {
+                (0..workers).map(|_| Vec::new()).collect()
+            } else {
+                Vec::new()
+            },
+            bucket_import_counts: if emit_buckets {
+                (0..workers).map(|_| BTreeMap::new()).collect()
+            } else {
+                Vec::new()
+            },
+            bucket_conftest_lists: if emit_buckets {
+                (0..workers).map(|_| Vec::new()).collect()
+            } else {
+                Vec::new()
+            },
+        }
     }
 
-    let mut unique_imports: HashSet<&str> = HashSet::new();
-    let mut lib_test_secs: HashMap<&str, f64> = HashMap::new();
-    for unit in work_units {
-        for &imp_str in unit.affinity_imports {
-            if import_costs.contains_key(imp_str) {
-                unique_imports.insert(imp_str);
-                *lib_test_secs.entry(imp_str).or_insert(0.0) += unit.estimated_secs;
+    fn reset(&mut self, worker_count: usize) {
+        self.bucket_imports.clear_prefix(worker_count);
+        self.bucket_conftests.clear_prefix(worker_count);
+        self.claimed_imports.clear_prefix(1);
+        self.estimated_secs[..worker_count].fill(0.0);
+        self.import_secs[..worker_count].fill(0.0);
+        self.file_counts[..worker_count].fill(0);
+        for &fam in &self.active_families {
+            self.remaining_counts[fam] = 0;
+            self.remaining_secs[fam] = 0.0;
+            self.active_family_pos[fam] = usize::MAX;
+        }
+        self.active_families.clear();
+        if self.emit_buckets {
+            for idx in 0..worker_count {
+                self.bucket_files[idx].clear();
+                self.bucket_import_counts[idx].clear();
+                self.bucket_conftest_lists[idx].clear();
             }
         }
     }
-    let unique_import_secs: f64 = unique_imports
-        .iter()
-        .filter_map(|imp| import_costs.get(*imp))
-        .sum();
+}
+
+fn estimate_target_bucket_secs_interned(
+    ctx: &PackingContext<'_>,
+    work_units: &[InternedUnit<'_>],
+    worker_count: usize,
+    lib_test_secs: &mut [f64],
+) -> f64 {
+    let test_total_est: f64 = work_units.iter().map(|u| u.estimated_secs).sum();
+    if ctx.positive_cost_imports.is_empty() {
+        return (test_total_est / worker_count as f64).max(0.1);
+    }
+
+    lib_test_secs.fill(0.0);
+    for unit in work_units {
+        for &imp_id in ctx.unit_import_ids(unit) {
+            if ctx.import_costs[imp_id].is_some() {
+                lib_test_secs[imp_id] += unit.estimated_secs;
+            }
+        }
+    }
+
+    let mut unique_import_secs = 0.0_f64;
+    for &(imp_id, cost) in &ctx.positive_cost_imports {
+        if lib_test_secs[imp_id] > 0.0 {
+            unique_import_secs += cost;
+        }
+    }
     if unique_import_secs <= 0.0 {
         return (test_total_est / worker_count as f64).max(0.1);
     }
 
     let initial_avg = ((test_total_est + unique_import_secs) / worker_count as f64).max(0.1);
     let mut est_total_import_secs = 0.0_f64;
-    for (imp, &cost) in import_costs {
-        if cost <= 0.0 {
-            continue;
-        }
-        if let Some(&lib_secs) = lib_test_secs.get(imp.as_str()) {
+    for &(imp_id, cost) in &ctx.positive_cost_imports {
+        let lib_secs = lib_test_secs[imp_id];
+        if lib_secs > 0.0 {
             let per_shard_cap = (initial_avg - cost).max(0.1);
             let min_shards = (lib_secs / per_shard_cap)
                 .ceil()
@@ -828,138 +1225,123 @@ fn estimate_target_bucket_secs(
     ((test_total_est + est_total_import_secs) / worker_count as f64).max(0.1)
 }
 
-fn dominant_unknown_import<'a>(
-    unit: &PlanUnit<'a>,
-    import_weights: &HashMap<&'a str, f64>,
-    import_costs: &BTreeMap<String, f64>,
-) -> Option<&'a str> {
-    let mut best: Option<(&'a str, f64)> = None;
-    for &imp in unit.affinity_imports {
-        if import_costs.contains_key(imp) {
-            continue;
-        }
-        let weight = import_weights.get(imp).copied().unwrap_or(0.0);
-        if weight <= 0.0 {
-            continue;
-        }
-        let replace = match best {
-            None => true,
-            Some((best_imp, best_w)) => {
-                weight > best_w + 1e-12 || ((weight - best_w).abs() <= 1e-12 && imp < best_imp)
-            }
-        };
-        if replace {
-            best = Some((imp, weight));
-        }
-    }
-    best.map(|(imp, _)| imp)
-}
-
-fn pack_work_units<'a>(
-    work_units: &[PlanUnit<'a>],
+fn run_pack_interned(
+    ctx: &PackingContext<'_>,
+    work_units: &[InternedUnit<'_>],
     worker_count: usize,
-    import_weights: &HashMap<&'a str, f64>,
-    import_costs: &BTreeMap<String, f64>,
-) -> Vec<Bucket> {
-    let target_bucket_secs = estimate_target_bucket_secs(work_units, worker_count, import_costs);
+    scratch: &mut PackScratch,
+) {
+    if worker_count == 0 {
+        return;
+    }
+    let target_bucket_secs = estimate_target_bucket_secs_interned(
+        ctx,
+        work_units,
+        worker_count,
+        &mut scratch.lib_test_secs,
+    );
     let balance_budget = target_bucket_secs * 1.15;
+    let min_reserved_secs = target_bucket_secs * 0.25;
+    scratch.reset(worker_count);
 
-    struct BucketState<'a> {
-        files: Vec<String>,
-        estimated_secs: f64,
-        import_secs: f64,
-        imports: HashSet<&'a str>,
-        import_counts: BTreeMap<&'a str, usize>,
-        conftest_dirs: HashSet<&'a str>,
+    for unit in work_units {
+        if let Some(fam) = unit.dominant_unknown {
+            if scratch.remaining_counts[fam] == 0 {
+                scratch.active_family_pos[fam] = scratch.active_families.len();
+                scratch.active_families.push(fam);
+            }
+            scratch.remaining_counts[fam] += 1;
+            scratch.remaining_secs[fam] += unit.estimated_secs;
+        }
     }
 
-    let mut states: Vec<BucketState<'_>> = (0..worker_count)
-        .map(|_| BucketState {
-            files: Vec::new(),
-            estimated_secs: 0.0,
-            import_secs: 0.0,
-            imports: HashSet::new(),
-            import_counts: BTreeMap::new(),
-            conftest_dirs: HashSet::new(),
-        })
-        .collect();
-    let mut claimed_imports: HashSet<&str> = HashSet::new();
-    let mut remaining_by_family: HashMap<&'a str, (usize, f64)> = HashMap::new();
-    let unit_families: Vec<Option<&'a str>> = work_units
-        .iter()
-        .map(|unit| {
-            let fam = dominant_unknown_import(unit, import_weights, import_costs);
-            if let Some(name) = fam {
-                let entry = remaining_by_family.entry(name).or_insert((0, 0.0));
-                entry.0 += 1;
-                entry.1 += unit.estimated_secs;
-            }
-            fam
-        })
-        .collect();
-
-    for (unit, &unit_family) in work_units.iter().zip(&unit_families) {
-        if let Some(name) = unit_family {
-            if let Some(entry) = remaining_by_family.get_mut(name) {
-                entry.0 -= 1;
-                entry.1 = (entry.1 - unit.estimated_secs).max(0.0);
-                if entry.0 == 0 {
-                    remaining_by_family.remove(name);
+    for unit in work_units {
+        if let Some(fam) = unit.dominant_unknown {
+            let count = &mut scratch.remaining_counts[fam];
+            *count -= 1;
+            let secs = &mut scratch.remaining_secs[fam];
+            *secs = (*secs - unit.estimated_secs).max(0.0);
+            if *count == 0 {
+                let pos = scratch.active_family_pos[fam];
+                scratch.active_family_pos[fam] = usize::MAX;
+                let last = scratch.active_families.pop().unwrap_or(fam);
+                if pos < scratch.active_families.len() {
+                    scratch.active_families[pos] = last;
+                    scratch.active_family_pos[last] = pos;
                 }
             }
         }
 
-        let empty_bucket_count = states.iter().filter(|s| s.files.is_empty()).count();
-        let min_reserved_secs = target_bucket_secs * 0.25;
-        let unclaimed_buckets_needed: usize = remaining_by_family
-            .iter()
-            .filter(|(fam, &(_, secs))| {
-                !claimed_imports.contains(**fam) && secs >= min_reserved_secs
-            })
-            .map(|(_, &(_, secs))| (secs / balance_budget.max(0.1)).ceil().max(1.0) as usize)
-            .sum();
-        let is_unclaimed_family = unit_family.is_some_and(|fam| !claimed_imports.contains(fam));
-        let reserve_empty = empty_bucket_count > 0
-            && empty_bucket_count <= unclaimed_buckets_needed
-            && !is_unclaimed_family
-            && states.iter().any(|s| {
-                if s.files.is_empty() {
-                    return false;
+        let mut empty_bucket_count = 0usize;
+        let mut first_empty_bucket: Option<usize> = None;
+        for (idx, &count) in scratch.file_counts.iter().enumerate().take(worker_count) {
+            if count == 0 {
+                if first_empty_bucket.is_none() {
+                    first_empty_bucket = Some(idx);
                 }
-                let matches_family = match unit_family {
-                    Some(fam) => s.imports.contains(fam),
-                    None => true,
-                };
-                if !matches_family {
-                    return false;
+                empty_bucket_count += 1;
+            }
+        }
+
+        let reserve_empty = if empty_bucket_count > 0 && !scratch.active_families.is_empty() {
+            let mut unclaimed_buckets_needed = 0usize;
+            for &fam in &scratch.active_families {
+                let secs = scratch.remaining_secs[fam];
+                if !scratch.claimed_imports.contains(0, fam) && secs >= min_reserved_secs {
+                    unclaimed_buckets_needed +=
+                        (secs / balance_budget.max(0.1)).ceil().max(1.0) as usize;
                 }
-                let added_known: f64 = unit
-                    .affinity_imports
-                    .iter()
-                    .filter(|imp| !s.imports.contains(**imp))
-                    .filter_map(|imp| import_costs.get(*imp))
-                    .sum();
-                s.estimated_secs + s.import_secs + unit.estimated_secs + added_known
-                    <= balance_budget + 1e-9
-            });
+            }
+            let is_unclaimed_family = unit
+                .dominant_unknown
+                .is_some_and(|fam| !scratch.claimed_imports.contains(0, fam));
+            empty_bucket_count <= unclaimed_buckets_needed
+                && !is_unclaimed_family
+                && (0..worker_count).any(|idx| {
+                    if scratch.file_counts[idx] == 0 {
+                        return false;
+                    }
+                    if let Some(fam) = unit.dominant_unknown {
+                        if !scratch.bucket_imports.contains(idx, fam) {
+                            return false;
+                        }
+                    }
+                    let mut added_known = 0.0_f64;
+                    for &imp_id in ctx.unit_import_ids(unit) {
+                        if !scratch.bucket_imports.contains(idx, imp_id) {
+                            if let Some(cost) = ctx.import_costs[imp_id] {
+                                added_known += cost;
+                            }
+                        }
+                    }
+                    scratch.estimated_secs[idx]
+                        + scratch.import_secs[idx]
+                        + unit.estimated_secs
+                        + added_known
+                        <= balance_budget + 1e-9
+                })
+        } else {
+            false
+        };
 
         let mut best_idx = 0usize;
         let mut best_score = f64::INFINITY;
         let mut best_load = f64::INFINITY;
         let mut best_len = usize::MAX;
 
-        for (idx, state) in states.iter().enumerate() {
-            if reserve_empty && state.files.is_empty() {
+        for idx in 0..worker_count {
+            let file_count = scratch.file_counts[idx];
+            if file_count == 0 && (reserve_empty || first_empty_bucket != Some(idx)) {
                 continue;
             }
-            let current_load = state.estimated_secs + state.import_secs;
-            let score = bucket_score(
+            let current_load = scratch.estimated_secs[idx] + scratch.import_secs[idx];
+            let score = bucket_score_interned(
+                idx,
                 current_load,
-                &state.imports,
-                &state.conftest_dirs,
-                &claimed_imports,
-                import_weights,
-                import_costs,
+                ctx,
+                &scratch.bucket_imports,
+                &scratch.bucket_conftests,
+                &scratch.claimed_imports,
                 unit,
                 target_bucket_secs,
                 balance_budget,
@@ -967,44 +1349,96 @@ fn pack_work_units<'a>(
             let ord = score
                 .total_cmp(&best_score)
                 .then_with(|| current_load.total_cmp(&best_load))
-                .then_with(|| state.files.len().cmp(&best_len));
+                .then_with(|| file_count.cmp(&best_len));
             if ord == Ordering::Less {
                 best_idx = idx;
                 best_score = score;
                 best_load = current_load;
-                best_len = state.files.len();
+                best_len = file_count;
             }
         }
 
-        let state = &mut states[best_idx];
-        state.files.push(unit.target.to_string());
-        state.estimated_secs += unit.estimated_secs;
-        for &imp_str in unit.affinity_imports {
-            if state.imports.insert(imp_str) {
-                if let Some(&cost) = import_costs.get(imp_str) {
-                    state.import_secs += cost;
+        scratch.file_counts[best_idx] += 1;
+        scratch.estimated_secs[best_idx] += unit.estimated_secs;
+        if scratch.emit_buckets {
+            scratch.bucket_files[best_idx].push(unit.target.to_string());
+        }
+        for &imp_id in ctx.unit_import_ids(unit) {
+            if scratch.bucket_imports.insert(best_idx, imp_id) {
+                if let Some(cost) = ctx.import_costs[imp_id] {
+                    scratch.import_secs[best_idx] += cost;
                 }
             }
-            claimed_imports.insert(imp_str);
-            *state.import_counts.entry(imp_str).or_insert(0) += 1;
+            scratch.claimed_imports.insert(0, imp_id);
+            if scratch.emit_buckets {
+                *scratch.bucket_import_counts[best_idx]
+                    .entry(imp_id)
+                    .or_insert(0) += 1;
+            }
         }
-        if !unit.conftest_dir.is_empty() {
-            state.conftest_dirs.insert(unit.conftest_dir);
+        if let Some(conftest_id) = unit.conftest_id {
+            if scratch.bucket_conftests.insert(best_idx, conftest_id) && scratch.emit_buckets {
+                scratch.bucket_conftest_lists[best_idx].push(conftest_id);
+            }
         }
     }
+}
 
-    states
-        .into_iter()
-        .filter(|s| !s.files.is_empty())
-        .enumerate()
-        .map(|(id, s)| Bucket {
+fn score_work_units_interned(
+    ctx: &PackingContext<'_>,
+    work_units: &[InternedUnit<'_>],
+    worker_count: usize,
+    scratch: &mut PackScratch,
+) -> BucketSummary {
+    run_pack_interned(ctx, work_units, worker_count, scratch);
+    let mut max_projected = 0.0_f64;
+    let mut max_import_overhead = 0.0_f64;
+    let mut total_bucket_imports = 0.0_f64;
+    for idx in 0..worker_count {
+        if scratch.file_counts[idx] == 0 {
+            continue;
+        }
+        let imp = scratch.import_secs[idx];
+        let proj = scratch.estimated_secs[idx] + imp;
+        max_projected = max_projected.max(proj);
+        max_import_overhead = max_import_overhead.max(imp);
+        total_bucket_imports += imp;
+    }
+    BucketSummary {
+        max_projected,
+        max_import_overhead,
+        total_bucket_imports,
+    }
+}
+
+fn pack_work_units_interned(
+    ctx: &PackingContext<'_>,
+    work_units: &[InternedUnit<'_>],
+    worker_count: usize,
+    scratch: &mut PackScratch,
+) -> Vec<Bucket> {
+    debug_assert!(scratch.emit_buckets);
+    run_pack_interned(ctx, work_units, worker_count, scratch);
+    let mut buckets = Vec::with_capacity(worker_count);
+    for idx in 0..worker_count {
+        if scratch.file_counts[idx] == 0 {
+            continue;
+        }
+        let id = buckets.len();
+        buckets.push(Bucket {
             id,
-            files: s.files,
-            estimated_secs: s.estimated_secs,
-            import_overhead_secs: s.import_secs,
-            affinity_groups: summarize_affinity(&s.import_counts, &s.conftest_dirs),
-        })
-        .collect()
+            files: std::mem::take(&mut scratch.bucket_files[idx]),
+            estimated_secs: scratch.estimated_secs[idx],
+            import_overhead_secs: scratch.import_secs[idx],
+            affinity_groups: summarize_affinity(
+                &scratch.bucket_import_counts[idx],
+                &ctx.import_names,
+                &scratch.bucket_conftest_lists[idx],
+                &ctx.conftest_names,
+            ),
+        });
+    }
+    buckets
 }
 
 #[derive(Clone)]
@@ -1067,31 +1501,6 @@ fn verified_split_candidate<'a>(
     })
 }
 
-/// Compute per-import IDF weights across distinct source files so splitting one
-/// heavy-import file into many node IDs does not collapse that library's IDF weight.
-fn compute_import_weights<'a>(work_units: &[PlanUnit<'a>]) -> HashMap<&'a str, f64> {
-    let mut file_imports: HashMap<&'a str, HashSet<&'a str>> = HashMap::new();
-    for unit in work_units {
-        let seen = file_imports
-            .entry(target_file_key(unit.target))
-            .or_default();
-        for &imp in unit.affinity_imports {
-            seen.insert(imp);
-        }
-    }
-    let total_docs = file_imports.len();
-    let mut import_doc_freq: HashMap<&'a str, usize> = HashMap::new();
-    for seen in file_imports.values() {
-        for &imp in seen {
-            *import_doc_freq.entry(imp).or_insert(0) += 1;
-        }
-    }
-    import_doc_freq
-        .into_iter()
-        .map(|(imp, df)| (imp, import_idf_weight(df, total_docs)))
-        .collect()
-}
-
 /// Return verified `(node_id, duration_secs)` pairs for `test` if it is split-safe,
 /// has at least 2 statically discovered tests, and its cached per-test node IDs match
 /// the static definitions exactly (ensuring newly added or removed tests trigger a
@@ -1125,63 +1534,52 @@ const OVER_BUDGET_CREDIT_WEIGHT: f64 = 0.05;
 const DUPLICATE_IMPORT_PENALTY_WEIGHT: f64 = 0.35;
 
 #[allow(clippy::too_many_arguments)]
-fn bucket_score(
+fn bucket_score_interned(
+    bucket_idx: usize,
     current_load: f64,
-    bucket_imports: &HashSet<&str>,
-    bucket_conftests: &HashSet<&str>,
-    claimed_imports: &HashSet<&str>,
-    import_weights: &HashMap<&str, f64>,
-    import_costs: &BTreeMap<String, f64>,
-    unit: &PlanUnit<'_>,
+    ctx: &PackingContext<'_>,
+    bucket_imports: &BitTable,
+    bucket_conftests: &BitTable,
+    claimed_imports: &BitTable,
+    unit: &InternedUnit<'_>,
     target_bucket_secs: f64,
     balance_budget: f64,
 ) -> f64 {
-    let mut empty_import_secs = 0.0_f64;
-    let mut added_import_secs = 0.0_f64;
-    let mut import_overlap = 0.0_f64;
-    let mut overlap = 0.0_f64;
-    let mut total_weight = 0.0_f64;
-    let mut new_claimed_unknown_weight = 0.0_f64;
-    let mut has_unknown_positive_import = false;
-    if !unit.affinity_imports.is_empty() {
-        let mut shared_weight = 0.0_f64;
-        for &imp_str in unit.affinity_imports {
-            let known_cost = import_costs.get(imp_str).copied();
-            if let Some(cost) = known_cost {
-                empty_import_secs += cost;
-            }
-            let weight = import_weights.get(imp_str).copied().unwrap_or(0.0);
-            if weight > 0.0 {
-                total_weight += weight;
-                if known_cost.is_none() {
-                    has_unknown_positive_import = true;
-                }
-            }
-            if bucket_imports.contains(imp_str) {
-                if weight > 0.0 {
-                    shared_weight += weight;
-                }
-            } else if let Some(cost) = known_cost {
-                added_import_secs += cost;
-            } else if weight > 0.0 && claimed_imports.contains(imp_str) {
-                new_claimed_unknown_weight += weight;
-            }
-        }
-        if total_weight > 0.0 {
-            import_overlap = shared_weight / total_weight;
-            overlap += import_overlap;
-        }
-    }
-
     // Score an empty bucket at its cold import cost (0.0 when no import costs are cached)
     // so warm buckets can absorb matching imports within fair share without forcing extra
     // processes to pay duplicate cold imports.
     if current_load <= 0.0 {
-        return empty_import_secs;
+        return unit.empty_import_secs;
     }
 
-    if !unit.conftest_dir.is_empty() && bucket_conftests.contains(unit.conftest_dir) {
-        overlap += 0.25;
+    let mut added_import_secs = 0.0_f64;
+    let mut import_overlap = 0.0_f64;
+    let mut overlap = 0.0_f64;
+    let mut new_claimed_unknown_weight = 0.0_f64;
+    if unit.import_len > 0 {
+        let mut shared_weight = 0.0_f64;
+        for &imp_id in ctx.unit_import_ids(unit) {
+            let weight = ctx.import_weights[imp_id];
+            if bucket_imports.contains(bucket_idx, imp_id) {
+                if weight > 0.0 {
+                    shared_weight += weight;
+                }
+            } else if let Some(cost) = ctx.import_costs[imp_id] {
+                added_import_secs += cost;
+            } else if weight > 0.0 && claimed_imports.contains(0, imp_id) {
+                new_claimed_unknown_weight += weight;
+            }
+        }
+        if unit.total_weight > 0.0 {
+            import_overlap = shared_weight / unit.total_weight;
+            overlap += import_overlap;
+        }
+    }
+
+    if let Some(conftest_id) = unit.conftest_id {
+        if bucket_conftests.contains(bucket_idx, conftest_id) {
+            overlap += 0.25;
+        }
     }
 
     let projected_load = current_load + unit.estimated_secs + added_import_secs;
@@ -1189,10 +1587,10 @@ fn bucket_score(
 
     let credit = if overlap > 0.0 {
         let prefer_warm_within_fair_share = within_fair_share
-            && ((empty_import_secs > 0.0 && added_import_secs < empty_import_secs)
+            && ((unit.empty_import_secs > 0.0 && added_import_secs < unit.empty_import_secs)
                 || (import_overlap > 0.0
-                    && has_unknown_positive_import
-                    && added_import_secs <= empty_import_secs));
+                    && unit.has_unknown_positive_import
+                    && added_import_secs <= unit.empty_import_secs));
         if prefer_warm_within_fair_share {
             // Ensure a warm bucket with matching imports and fair-share headroom beats an
             // empty bucket (including 0.0 when import costs are missing) while keeping
@@ -1216,8 +1614,8 @@ fn bucket_score(
                 raw_credit
             } else {
                 // Once over fair share, never beat an empty bucket's cold score.
-                let cap = if empty_import_secs > 0.0 {
-                    (current_load + added_import_secs - empty_import_secs - 1e-6).max(0.0)
+                let cap = if unit.empty_import_secs > 0.0 {
+                    (current_load + added_import_secs - unit.empty_import_secs - 1e-6).max(0.0)
                 } else {
                     current_load
                 };
@@ -1228,8 +1626,8 @@ fn bucket_score(
         0.0
     };
 
-    let duplicate_import_penalty = if new_claimed_unknown_weight > 0.0 && total_weight > 0.0 {
-        let ratio = new_claimed_unknown_weight / total_weight;
+    let duplicate_import_penalty = if new_claimed_unknown_weight > 0.0 && unit.total_weight > 0.0 {
+        let ratio = new_claimed_unknown_weight / unit.total_weight;
         ratio * target_bucket_secs * DUPLICATE_IMPORT_PENALTY_WEIGHT
     } else {
         0.0
@@ -1239,13 +1637,15 @@ fn bucket_score(
 }
 
 fn summarize_affinity(
-    import_counts: &BTreeMap<&str, usize>,
-    conftest_dirs: &HashSet<&str>,
+    import_counts: &BTreeMap<usize, usize>,
+    import_names: &[&str],
+    conftest_ids: &[usize],
+    conftest_names: &[&str],
 ) -> Vec<String> {
     if !import_counts.is_empty() {
         let mut ranked: Vec<(&str, usize)> = import_counts
             .iter()
-            .map(|(&name, &count)| (name, count))
+            .map(|(&id, &count)| (import_names[id], count))
             .collect();
         ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
 
@@ -1260,8 +1660,8 @@ fn summarize_affinity(
         return summary;
     }
 
-    if !conftest_dirs.is_empty() {
-        let mut dirs: Vec<&str> = conftest_dirs.iter().copied().collect();
+    if !conftest_ids.is_empty() {
+        let mut dirs: Vec<&str> = conftest_ids.iter().map(|&id| conftest_names[id]).collect();
         dirs.sort_unstable();
         return dirs.into_iter().map(|d| format!("conftest:{d}")).collect();
     }
@@ -1724,56 +2124,75 @@ mod tests {
 
     #[test]
     fn build_plan_should_penalize_duplicating_claimed_heavy_import_into_other_bucket() {
-        let mut b0_imports = HashSet::new();
-        b0_imports.insert("bizapp");
-        b0_imports.insert("pandas");
-        let mut b1_imports = HashSet::new();
-        b1_imports.insert("bizapp");
-        b1_imports.insert("polars");
-        let claimed: HashSet<&str> = ["bizapp", "pandas", "polars"].into_iter().collect();
-        let import_weights: HashMap<&str, f64> =
-            [("bizapp", 0.0), ("pandas", 1.4), ("polars", 1.3)]
-                .into_iter()
-                .collect();
-        let empty_conftests = HashSet::new();
-
-        let polars_unit = PlanUnit {
-            target: "tests/polars_next.py",
-            estimated_secs: 0.5,
-            affinity_imports: &["bizapp", "polars"],
-            conftest_dir: "",
+        let build_ctx = |costs: &BTreeMap<String, f64>| {
+            let mut builder = PackingBuilder::new(2);
+            let m0 = builder.push_unit("tests/polars_next.py", 0.5, ["bizapp", "polars"], "");
+            let m1 = builder.push_unit("tests/pandas_seed.py", 1.0, ["bizapp", "pandas"], "");
+            let (mut ctx, units) = builder.finish(vec![m0, m1], costs);
+            // Fix explicit weights to mirror ubiquitous `bizapp` (0.0) and heavy libs.
+            let id_of = |name: &str| {
+                ctx.import_names
+                    .iter()
+                    .position(|&n| n == name)
+                    .expect("import id")
+            };
+            ctx.import_weights[id_of("bizapp")] = 0.0;
+            ctx.import_weights[id_of("pandas")] = 1.4;
+            ctx.import_weights[id_of("polars")] = 1.3;
+            let mut unit = units[0];
+            let (dom, empty_secs, total_w, has_unk) =
+                compute_unit_import_meta(&ctx, ctx.unit_import_ids(&unit));
+            unit.dominant_unknown = dom;
+            unit.empty_import_secs = empty_secs;
+            unit.total_weight = total_w;
+            unit.has_unknown_positive_import = has_unk;
+            let (bizapp, pandas, polars) = (id_of("bizapp"), id_of("pandas"), id_of("polars"));
+            (ctx, unit, bizapp, pandas, polars)
         };
 
         let empty_costs = BTreeMap::new();
-        let score_b0 = bucket_score(
+        let (ctx, polars_unit, bizapp, pandas, polars) = build_ctx(&empty_costs);
+        let mut bucket_imports = BitTable::new(2, ctx.num_imports());
+        bucket_imports.insert(0, bizapp);
+        bucket_imports.insert(0, pandas);
+        bucket_imports.insert(1, bizapp);
+        bucket_imports.insert(1, polars);
+        let empty_conftests = BitTable::new(2, 0);
+        let mut claimed = BitTable::new(1, ctx.num_imports());
+        claimed.insert(0, bizapp);
+        claimed.insert(0, pandas);
+        claimed.insert(0, polars);
+        let unclaimed = BitTable::new(1, ctx.num_imports());
+
+        let score_b0 = bucket_score_interned(
+            0,
             2.0,
-            &b0_imports,
+            &ctx,
+            &bucket_imports,
             &empty_conftests,
             &claimed,
-            &import_weights,
-            &empty_costs,
             &polars_unit,
             4.0,
             4.6,
         );
-        let score_b1 = bucket_score(
+        let score_b1 = bucket_score_interned(
+            1,
             2.0,
-            &b1_imports,
+            &ctx,
+            &bucket_imports,
             &empty_conftests,
             &claimed,
-            &import_weights,
-            &empty_costs,
             &polars_unit,
             4.0,
             4.6,
         );
-        let score_no_penalty = bucket_score(
+        let score_no_penalty = bucket_score_interned(
+            0,
             2.0,
-            &b0_imports,
+            &ctx,
+            &bucket_imports,
             &empty_conftests,
-            &HashSet::new(),
-            &import_weights,
-            &empty_costs,
+            &unclaimed,
             &polars_unit,
             4.0,
             4.6,
@@ -1787,14 +2206,15 @@ mod tests {
         // When measured import cost is known for `polars`, add it directly instead of
         // layering the flat IDF duplicate penalty on top.
         let known_costs = BTreeMap::from([("polars".to_string(), 1.04)]);
-        let score_known = bucket_score(
+        let (ctx_known, polars_known, _, _, _) = build_ctx(&known_costs);
+        let score_known = bucket_score_interned(
+            0,
             2.0,
-            &b0_imports,
+            &ctx_known,
+            &bucket_imports,
             &empty_conftests,
             &claimed,
-            &import_weights,
-            &known_costs,
-            &polars_unit,
+            &polars_known,
             4.0,
             4.6,
         );
@@ -1873,7 +2293,7 @@ mod tests {
         let many_imports = WorkUnit {
             target: "tests/test_a.py".to_string(),
             estimated_secs: 1.0,
-            affinity_imports: vec![
+            affinity_imports: Arc::from([
                 "a".to_string(),
                 "b".to_string(),
                 "c".to_string(),
@@ -1881,7 +2301,7 @@ mod tests {
                 "e".to_string(),
                 "f".to_string(),
                 "g".to_string(),
-            ],
+            ]),
             conftest_dir: "tests".to_string(),
         };
         assert_eq!(many_imports.affinity_summary(), "a, b, c, d, e, +2 more");
@@ -1889,7 +2309,7 @@ mod tests {
         let conftest_only = WorkUnit {
             target: "tests/sub/test_b.py".to_string(),
             estimated_secs: 0.5,
-            affinity_imports: Vec::new(),
+            affinity_imports: Arc::from([]),
             conftest_dir: "tests/sub".to_string(),
         };
         assert_eq!(conftest_only.affinity_summary(), "conftest:tests/sub");
@@ -1897,7 +2317,7 @@ mod tests {
         let pure = WorkUnit {
             target: "tests/test_c.py".to_string(),
             estimated_secs: 0.1,
-            affinity_imports: Vec::new(),
+            affinity_imports: Arc::from([]),
             conftest_dir: String::new(),
         };
         assert_eq!(pure.affinity_summary(), "pure-unit");
@@ -2010,21 +2430,21 @@ mod tests {
             units.push(WorkUnit {
                 target: format!("tests/test_pandas_big.py::test_{i:02}"),
                 estimated_secs: 0.2,
-                affinity_imports: vec!["pandas".to_string()],
+                affinity_imports: Arc::from(["pandas".to_string()]),
                 conftest_dir: String::new(),
             });
         }
         units.push(WorkUnit {
             target: "tests/test_pandas_small.py".to_string(),
             estimated_secs: 0.5,
-            affinity_imports: vec!["pandas".to_string()],
+            affinity_imports: Arc::from(["pandas".to_string()]),
             conftest_dir: String::new(),
         });
         for i in 0..3 {
             units.push(WorkUnit {
                 target: format!("tests/test_helper_{i}.py"),
                 estimated_secs: 0.5,
-                affinity_imports: vec!["helper".to_string()],
+                affinity_imports: Arc::from(["helper".to_string()]),
                 conftest_dir: String::new(),
             });
         }
@@ -2032,29 +2452,25 @@ mod tests {
             units.push(WorkUnit {
                 target: format!("tests/test_unit_{i}.py"),
                 estimated_secs: 0.1,
-                affinity_imports: Vec::new(),
+                affinity_imports: Arc::from([]),
                 conftest_dir: String::new(),
             });
         }
 
         // 21 distinct files: pandas appears in 2, helper appears in 3.
-        let unit_imports: Vec<Vec<&str>> = units
+        let (ctx, _) = build_packing_context_for_units(&units, &BTreeMap::new());
+        let pandas_id = ctx
+            .import_names
             .iter()
-            .map(|u| u.affinity_imports.iter().map(String::as_str).collect())
-            .collect();
-        let unit_refs: Vec<PlanUnit<'_>> = units
+            .position(|&n| n == "pandas")
+            .expect("pandas id");
+        let helper_id = ctx
+            .import_names
             .iter()
-            .zip(&unit_imports)
-            .map(|(u, imports)| PlanUnit {
-                target: u.target.as_str(),
-                estimated_secs: u.estimated_secs,
-                affinity_imports: imports.as_slice(),
-                conftest_dir: u.conftest_dir.as_str(),
-            })
-            .collect();
-        let weights = compute_import_weights(&unit_refs);
-        let pandas_w = weights["pandas"];
-        let helper_w = weights["helper"];
+            .position(|&n| n == "helper")
+            .expect("helper id");
+        let pandas_w = ctx.import_weights[pandas_id];
+        let helper_w = ctx.import_weights[helper_id];
         assert!((pandas_w - import_idf_weight(2, 21)).abs() < 1e-9);
         assert!(
             pandas_w > helper_w,
@@ -2424,5 +2840,87 @@ mod tests {
                 "expected pandas and polars separated at 4 shards: {bucket:?}"
             );
         }
+    }
+
+    #[test]
+    fn score_work_units_interned_should_match_full_bucket_packing() {
+        let mut tests = Vec::new();
+        let mut cache = TimingCache::new();
+        let libs = ["pandas", "polars", "numpy", "openpyxl", "scipy"];
+        for i in 0..40 {
+            let lib_a = libs[i % libs.len()];
+            let lib_b = libs[(i + 1) % libs.len()];
+            let key = format!("tests/test_{i:02}.py");
+            let imps = if i % 3 == 0 {
+                vec![lib_a, lib_b]
+            } else {
+                vec![lib_a]
+            };
+            let conftest = if i % 2 == 0 { "tests" } else { "" };
+            tests.push(make_test(&key, &imps, conftest, false));
+            cache.insert(key, 0.2 + (i % 7) as f64 * 0.15);
+        }
+        cache.insert(format!("{}pandas", crate::cache::IMPORT_COST_PREFIX), 0.90);
+        cache.insert(format!("{}polars", crate::cache::IMPORT_COST_PREFIX), 1.05);
+        cache.insert(format!("{}numpy", crate::cache::IMPORT_COST_PREFIX), 0.35);
+
+        let import_costs = cached_import_costs(&cache);
+        let parallel_tests: Vec<&TestFile> = tests.iter().collect();
+        let profiles: Vec<FileProfile<'_>> = tests
+            .iter()
+            .map(|t| FileProfile {
+                est: estimate_file_duration(t, &cache),
+                split: None,
+            })
+            .collect();
+        let (ctx, mut units) =
+            build_packing_context_for_tests(&parallel_tests, &profiles, &import_costs);
+        sort_interned_units_lpt(&mut units);
+
+        let mut score_scratch = PackScratch::new(12, ctx.num_imports(), ctx.num_conftests(), false);
+        let mut full_scratch = PackScratch::new(12, ctx.num_imports(), ctx.num_conftests(), true);
+
+        for p in 2..=12 {
+            let summary = score_work_units_interned(&ctx, &units, p, &mut score_scratch);
+            let buckets = pack_work_units_interned(&ctx, &units, p, &mut full_scratch);
+            let expected_max_proj = buckets
+                .iter()
+                .map(Bucket::projected_secs)
+                .fold(0.0_f64, f64::max);
+            let expected_max_imp = buckets
+                .iter()
+                .map(|b| b.import_overhead_secs)
+                .fold(0.0_f64, f64::max);
+            let expected_total_imp: f64 = buckets.iter().map(|b| b.import_overhead_secs).sum();
+            assert!((summary.max_projected - expected_max_proj).abs() < 1e-12);
+            assert!((summary.max_import_overhead - expected_max_imp).abs() < 1e-12);
+            assert!((summary.total_bucket_imports - expected_total_imp).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn build_plan_should_share_affinity_imports_arc_across_split_nodes() {
+        let tests = vec![make_splittable_test(
+            "tests/test_big.py",
+            &["pandas", "numpy"],
+            &["test_1", "test_2", "test_3"],
+            true,
+        )];
+        let mut cache = TimingCache::new();
+        cache.insert("tests/test_big.py".to_string(), 6.0);
+        cache.insert("tests/test_big.py::test_1".to_string(), 2.0);
+        cache.insert("tests/test_big.py::test_2".to_string(), 2.0);
+        cache.insert("tests/test_big.py::test_3".to_string(), 2.0);
+
+        let plan = build_plan(&tests, &cache, 3);
+        assert_eq!(plan.work_units.len(), 3);
+        assert!(Arc::ptr_eq(
+            &plan.work_units[0].affinity_imports,
+            &plan.work_units[1].affinity_imports
+        ));
+        assert!(Arc::ptr_eq(
+            &plan.work_units[1].affinity_imports,
+            &plan.work_units[2].affinity_imports
+        ));
     }
 }
