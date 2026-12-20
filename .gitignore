@@ -9,3 +9,7 @@ __pycache__/
 /wheels
 /*.egg-info
 /.venv
+.env
+.env.*
+*.pem
+*.key
