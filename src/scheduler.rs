@@ -194,6 +194,21 @@ const BATCH_FACTOR: f64 = 2.0;
 /// grouped into fewer `pytest.main()` sessions instead of paying per-file startup overhead.
 const MIN_BATCH_SECS: f64 = 0.75;
 
+/// Default warm `pytest.main()` invocation overhead (seconds) used to prevent tail batch
+/// shredding before any warm batch sample has been observed.
+const DEFAULT_BATCH_OVERHEAD_SECS: f64 = 0.15;
+
+/// Lower and upper bounds (seconds) when updating the learned warm `pytest.main()` overhead.
+const MIN_BATCH_OVERHEAD_SECS: f64 = 0.05;
+const MAX_BATCH_OVERHEAD_SECS: f64 = 0.50;
+
+/// EMA smoothing factor for updating `batch_overhead_secs` from warm passing batches.
+const BATCH_OVERHEAD_EMA_ALPHA: f64 = 0.3;
+
+/// Floating-point slack when comparing unit estimates against remaining batch room so
+/// exact multiples (e.g. 24 * 0.012s = 0.288s) don't strand a lone trailing file.
+const BATCH_ROOM_EPS: f64 = 1e-9;
+
 /// Minimum Jaccard similarity between import sets required to pack two units into one
 /// dynamic batch, preventing a shared helper package from mixing unrelated heavy imports.
 const MIN_BATCH_IMPORT_JACCARD: f64 = 0.5;
@@ -228,12 +243,30 @@ pub struct WorkQueue {
     worker_imports: Vec<Vec<bool>>,
     worker_conftests: Vec<Vec<bool>>,
     claimed_imports: Vec<bool>,
+    batch_overhead_secs: f64,
+    batch_overhead_samples: usize,
+    serial_enabled: bool,
+    serial_import_ids: Vec<usize>,
+    elected_serial_worker: Option<usize>,
+    serial_worker_claimed: bool,
 }
 
 impl WorkQueue {
     /// Create a new work queue for `worker_count` workers, sorting `units` in LPT order
     /// and interning affinity metadata for fast runtime scoring.
-    pub fn new(mut units: Vec<WorkUnit>, worker_count: usize) -> Self {
+    #[cfg(test)]
+    pub fn new(units: Vec<WorkUnit>, worker_count: usize) -> Self {
+        Self::new_with_serial_imports(units, worker_count, None)
+    }
+
+    /// Create a new work queue with optional warm-worker handoff for the serial lane.
+    /// When `serial_imports` is `Some`, once the queue drains, [`Self::claim_serial_role`]
+    /// elects the started worker whose warmed imports best overlap `serial_imports`.
+    pub fn new_with_serial_imports(
+        mut units: Vec<WorkUnit>,
+        worker_count: usize,
+        serial_imports: Option<&HashSet<&str>>,
+    ) -> Self {
         units.sort_by(|a, b| {
             b.estimated_secs
                 .total_cmp(&a.estimated_secs)
@@ -299,6 +332,14 @@ impl WorkQueue {
 
         let num_imports = import_intern.len();
         let num_conftests = conftest_intern.len();
+        let serial_enabled = serial_imports.is_some();
+        let mut serial_import_ids: Vec<usize> = serial_imports
+            .into_iter()
+            .flatten()
+            .filter_map(|imp| import_intern.get(*imp).copied())
+            .collect();
+        serial_import_ids.sort_unstable();
+        serial_import_ids.dedup();
         let slots = worker_count.max(1);
         Self {
             pending,
@@ -313,6 +354,78 @@ impl WorkQueue {
             worker_imports: vec![vec![false; num_imports]; slots],
             worker_conftests: vec![vec![false; num_conftests]; slots],
             claimed_imports: vec![false; num_imports],
+            batch_overhead_secs: DEFAULT_BATCH_OVERHEAD_SECS,
+            batch_overhead_samples: 0,
+            serial_enabled,
+            serial_import_ids,
+            elected_serial_worker: None,
+            serial_worker_claimed: false,
+        }
+    }
+
+    /// Update the estimated warm `pytest.main()` invocation overhead (seconds) used as a
+    /// lower bound when sizing tail batches.
+    pub fn record_batch_overhead(&mut self, observed_secs: f64) {
+        if !observed_secs.is_finite() || observed_secs < 0.0 {
+            return;
+        }
+        let clamped = observed_secs.clamp(MIN_BATCH_OVERHEAD_SECS, MAX_BATCH_OVERHEAD_SECS);
+        if self.batch_overhead_samples == 0 {
+            self.batch_overhead_secs = clamped;
+        } else {
+            self.batch_overhead_secs = (1.0 - BATCH_OVERHEAD_EMA_ALPHA) * self.batch_overhead_secs
+                + BATCH_OVERHEAD_EMA_ALPHA * clamped;
+        }
+        self.batch_overhead_samples += 1;
+    }
+
+    /// After the queue has drained, elect a single started worker to stay alive for the
+    /// serial lane (preferring highest IDF-weighted overlap with `serial_imports`), and
+    /// return `true` exclusively for that worker.
+    pub fn claim_serial_role(&mut self, worker_id: usize) -> bool {
+        if !self.serial_enabled || !self.pending.is_empty() || self.serial_worker_claimed {
+            return false;
+        }
+        if self.elected_serial_worker.is_none() {
+            let mut best: Option<(usize, f64, usize)> = None;
+            for w in 0..self.worker_started.len() {
+                if !self.worker_started[w] {
+                    continue;
+                }
+                let my_imports = &self.worker_imports[w];
+                let mut weight_score = 0.0_f64;
+                let mut count_score = 0usize;
+                for &imp in &self.serial_import_ids {
+                    if my_imports[imp] {
+                        weight_score += self.import_weights[imp];
+                        count_score += 1;
+                    }
+                }
+                let replace = match best {
+                    None => true,
+                    Some((best_w, best_weight, best_count)) => {
+                        match weight_score.total_cmp(&best_weight) {
+                            Ordering::Greater => true,
+                            Ordering::Equal => match count_score.cmp(&best_count) {
+                                Ordering::Greater => true,
+                                Ordering::Equal => w < best_w,
+                                Ordering::Less => false,
+                            },
+                            Ordering::Less => false,
+                        }
+                    }
+                };
+                if replace {
+                    best = Some((w, weight_score, count_score));
+                }
+            }
+            self.elected_serial_worker = best.map(|(w, _, _)| w);
+        }
+        if self.elected_serial_worker == Some(worker_id) {
+            self.serial_worker_claimed = true;
+            true
+        } else {
+            false
         }
     }
 
@@ -414,16 +527,23 @@ impl WorkQueue {
     /// Pop an affinity-compatible batch of pending work units for `worker_id` using
     /// factoring self-scheduling (`remaining_secs / (worker_count * 2.0)`). The
     /// `MIN_BATCH_SECS` floor groups tiny cold-start files into fewer `pytest.main()`
-    /// sessions, while capping that floor at `remaining_secs / warm_worker_count` once
-    /// multiple workers are active prevents one worker from starving siblings at the tail.
+    /// sessions, while capping that floor at `remaining_secs / warm_worker_count` (never
+    /// below `batch_overhead_secs`) prevents both tail starvation and shredding tiny tail
+    /// files into sub-overhead `pytest.main()` calls.
     pub fn pop_batch(&mut self, worker_id: usize) -> Vec<WorkUnit> {
         if self.pending.is_empty() {
             return Vec::new();
         }
         let factoring_budget = self.remaining_secs / (self.worker_count as f64 * BATCH_FACTOR);
         let floor = if self.warm_worker_count > 1 {
-            let fair_share = self.remaining_secs / self.warm_worker_count as f64;
-            MIN_BATCH_SECS.min(fair_share)
+            if self.remaining_secs <= self.batch_overhead_secs * 2.0 + BATCH_ROOM_EPS {
+                // Remaining work is small enough that waking multiple workers costs more in
+                // redundant pytest.main() overhead than it saves in parallelism.
+                MIN_BATCH_SECS.min(self.remaining_secs)
+            } else {
+                let fair_share = self.remaining_secs / self.warm_worker_count as f64;
+                MIN_BATCH_SECS.min(fair_share.max(self.batch_overhead_secs))
+            }
         } else {
             MIN_BATCH_SECS
         };
@@ -487,7 +607,7 @@ impl WorkQueue {
         let mut best: Option<(usize, f64)> = None;
 
         for (idx, entry) in self.pending.iter().enumerate() {
-            if entry.unit.estimated_secs > room
+            if entry.unit.estimated_secs > room + BATCH_ROOM_EPS
                 || !is_batch_compatible(
                     seed_imports,
                     seed_weight,
@@ -698,6 +818,7 @@ mod tests {
             parallel_buckets,
             work_units,
             serial_files: vec![],
+            serial_affinity_imports: vec![],
             split_files: 0,
             split_test_count: 0,
         }
@@ -832,6 +953,7 @@ mod tests {
                 .map(|i| unit(&format!("tests/test_{i}.py"), 1.0, &[], ""))
                 .collect(),
             serial_files: vec![],
+            serial_affinity_imports: vec![],
             split_files: 0,
             split_test_count: 0,
         };
@@ -1030,8 +1152,9 @@ mod tests {
         assert!((queue.remaining_secs - 1.0).abs() < 1e-6);
 
         // With 4 warm workers and 1.0s remaining, no worker scoops 0.75s (15 files) under an
-        // uncapped MIN_BATCH_SECS floor; every warm worker gets a non-empty tapering slice
-        // bounded by its initial 0.25s (5-file) fair share.
+        // uncapped MIN_BATCH_SECS floor; every warm worker gets a non-empty slice bounded by
+        // its initial 0.25s (5-file) fair share while the batch_overhead_secs floor (0.15s)
+        // prevents tapering below a single warm pytest.main() invocation.
         let mut counts = Vec::new();
         for w in 0..4 {
             counts.push(queue.pop_batch(w).len());
@@ -1040,16 +1163,120 @@ mod tests {
             counts.iter().all(|&c| (1..=5).contains(&c)),
             "expected all 4 warm workers to receive 1..=5 files, got {counts:?}"
         );
-        assert_eq!(counts, vec![5, 3, 3, 2]);
+        assert_eq!(counts, vec![5, 3, 3, 3]);
 
-        // Drain the remaining 7 files and confirm incremental remaining_secs reaches 0.0 exactly.
-        let mut next_worker = 0usize;
-        while queue.remaining() > 0 {
-            let batch = queue.pop_batch(next_worker % 4);
-            assert!(!batch.is_empty());
-            next_worker += 1;
-        }
+        // Remaining 6 files (0.30s <= 2 * batch_overhead_secs) pack into a single tail batch
+        // instead of 6 separate 1-file pytest.main() calls.
+        let tail = queue.pop_batch(0);
+        assert_eq!(tail.len(), 6);
+        assert_eq!(queue.remaining(), 0);
         assert_eq!(queue.remaining_secs, 0.0);
+    }
+
+    #[test]
+    fn work_queue_pop_batch_should_not_shred_tiny_tail_files_across_warm_workers() {
+        // Mirror bench/.excel-suite: 4 heavy groups warm 4 workers, leaving 24 tiny 0.012s
+        // pure-unit files (0.288s total) sharing a conftest.
+        let mut units: Vec<WorkUnit> = (0..4)
+            .map(|i| unit(&format!("tests/heavy_{i}.py"), 2.0, &[], "tests/heavy"))
+            .collect();
+        for i in 0..24 {
+            units.push(unit(
+                &format!("tests/unit/test_{i:02}.py"),
+                0.012,
+                &[],
+                "tests/unit",
+            ));
+        }
+
+        let mut queue = WorkQueue::new(units, 4);
+        for w in 0..4 {
+            let heavy = queue.pop_next(w).expect("heavy seed");
+            assert!(heavy.target.starts_with("tests/heavy_"));
+        }
+
+        let tail = queue.pop_batch(0);
+        assert_eq!(
+            tail.len(),
+            24,
+            "tiny compatible tail (0.288s <= 2 * 0.15s) should stay in one batch"
+        );
+        assert_eq!(queue.remaining(), 0);
+    }
+
+    #[test]
+    fn work_queue_record_batch_overhead_should_clamp_and_update_tail_floor() {
+        let mut units: Vec<WorkUnit> = (0..4)
+            .map(|i| unit(&format!("tests/heavy_{i}.py"), 2.0, &[], "tests/heavy"))
+            .collect();
+        for i in 0..20 {
+            units.push(unit(
+                &format!("tests/unit/test_{i:02}.py"),
+                0.03,
+                &[],
+                "tests/unit",
+            ));
+        }
+
+        let mut queue = WorkQueue::new(units, 4);
+        for w in 0..4 {
+            let _ = queue.pop_next(w);
+        }
+        // First sample replaces default (0.15s) after clamping to [0.05, 0.50].
+        queue.record_batch_overhead(0.30);
+        assert!((queue.batch_overhead_secs - 0.30).abs() < 1e-9);
+        // EMA blend: 0.7 * 0.30 + 0.3 * 0.10 = 0.24.
+        queue.record_batch_overhead(0.10);
+        assert!((queue.batch_overhead_secs - 0.24).abs() < 1e-9);
+        // Extreme values clamp to bounds and non-finite inputs are ignored.
+        queue.record_batch_overhead(f64::NAN);
+        assert!((queue.batch_overhead_secs - 0.24).abs() < 1e-9);
+        queue.record_batch_overhead(10.0);
+        assert!((queue.batch_overhead_secs - (0.7 * 0.24 + 0.3 * 0.50)).abs() < 1e-9);
+        // With remaining 0.60s and overhead ~0.318s, 0.60 <= 2 * 0.318 -> one batch.
+        assert_eq!(queue.pop_batch(0).len(), 20);
+    }
+
+    #[test]
+    fn work_queue_claim_serial_role_should_elect_best_import_overlap_once() {
+        let units = vec![
+            unit("tests/p_numpy.py", 3.0, &["numpy"], ""),
+            unit("tests/p_polars.py", 2.0, &["polars", "openpyxl"], ""),
+            unit("tests/p_unit.py", 1.0, &[], ""),
+        ];
+        let serial_imports: HashSet<&str> = ["polars", "openpyxl"].into_iter().collect();
+        let mut queue = WorkQueue::new_with_serial_imports(units, 3, Some(&serial_imports));
+
+        // While pending work remains, nobody can claim the serial role.
+        assert_eq!(
+            queue.pop_next(0).map(|u| u.target),
+            Some("tests/p_numpy.py".to_string())
+        );
+        assert!(!queue.claim_serial_role(0));
+        assert_eq!(
+            queue.pop_next(1).map(|u| u.target),
+            Some("tests/p_polars.py".to_string())
+        );
+        assert_eq!(
+            queue.pop_next(2).map(|u| u.target),
+            Some("tests/p_unit.py".to_string())
+        );
+
+        assert_eq!(queue.remaining(), 0);
+        // Worker 0 and 2 must decline even if they finish before worker 1.
+        assert!(!queue.claim_serial_role(0));
+        assert!(!queue.claim_serial_role(2));
+        // Only worker 1 (warm on polars + openpyxl) claims serial role, and only once.
+        assert!(queue.claim_serial_role(1));
+        assert!(!queue.claim_serial_role(1));
+    }
+
+    #[test]
+    fn work_queue_claim_serial_role_should_return_false_when_disabled() {
+        let units = vec![unit("tests/a.py", 1.0, &["polars"], "")];
+        let mut queue = WorkQueue::new(units, 1);
+        let _ = queue.pop_next(0);
+        assert!(!queue.claim_serial_role(0));
     }
 
     #[test]

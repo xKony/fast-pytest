@@ -3,7 +3,7 @@ use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::thread;
@@ -250,6 +250,10 @@ def _main() -> None:
 
             if cov_file is not None:
                 os.environ["COVERAGE_FILE"] = cov_file
+            env_overrides = req.get("env")
+            if isinstance(env_overrides, dict):
+                for env_key, env_val in env_overrides.items():
+                    os.environ[str(env_key)] = str(env_val)
 
             os.chdir(initial_cwd)
 
@@ -451,10 +455,234 @@ fn find_python_for_path_pytest(pytest_name: &str) -> Option<PathBuf> {
     None
 }
 
+/// Handle to a live warm Python worker retained after parallel work drains so the serial
+/// lane can run without spawning a cold Python + pytest process.
+pub(crate) struct WarmWorker {
+    worker_id: usize,
+    child: ManagedChild,
+    stdin: ChildStdin,
+    line_rx: mpsc::Receiver<std::io::Result<String>>,
+    stderr_handle: Option<thread::JoinHandle<Vec<u8>>>,
+    out_path: PathBuf,
+    err_path: PathBuf,
+    extra_pytest_args: Vec<String>,
+}
+
+impl WarmWorker {
+    /// Gracefully shut down the warm worker process and clean up its scratch files.
+    pub(crate) fn shutdown(mut self) {
+        let _ = writeln!(self.stdin, r#"{{"cmd":"shutdown"}}"#);
+        let _ = self.stdin.flush();
+        drop(self.stdin);
+        let _ = self.child.wait();
+        if let Some(handle) = self.stderr_handle.take() {
+            let _ = handle.join();
+        }
+        let _ = fs::remove_file(&self.out_path);
+        let _ = fs::remove_file(&self.err_path);
+    }
+
+    /// Execute the serial lane on this already-warm worker process, updating shard env vars
+    /// to `PYTEST_SHARD_ID=serial` / `PYTEST_SHARD_COUNT=1`, then shut the worker down.
+    pub(crate) fn run_serial(
+        mut self,
+        files: &[String],
+        junit_path: &Path,
+        ctx: &RunContext<'_>,
+    ) -> Result<ShardResult, String> {
+        let config = ctx.config;
+        let worker_label = format!("serial (warm worker-{})", self.worker_id);
+
+        if ctx.cancel.load(Ordering::SeqCst) {
+            self.kill_and_cleanup();
+            return Err("interrupted by signal".to_string());
+        }
+        if ctx.abort.load(Ordering::SeqCst) {
+            self.shutdown();
+            return Ok(empty_aborted_serial_result());
+        }
+
+        let start = Instant::now();
+        let inject_junit = config.junit_output.is_some() && !has_junitxml_arg(&config.extra_args);
+        let cov_file = config
+            .coverage
+            .as_ref()
+            .map(|_| ctx.temp_dir.join("coverage-serial-0"));
+
+        let mut pytest_args = Vec::with_capacity(
+            self.extra_pytest_args.len() + config.extra_args.len() + files.len() + 1,
+        );
+        pytest_args.extend(self.extra_pytest_args.iter().cloned());
+        if inject_junit {
+            pytest_args.push(format!("--junitxml={}", junit_path.display()));
+        }
+        pytest_args.extend(config.extra_args.iter().cloned());
+        pytest_args.extend(files.iter().cloned());
+
+        let env_overrides = [("PYTEST_SHARD_ID", "serial"), ("PYTEST_SHARD_COUNT", "1")];
+        let req_line = encode_run_request(
+            &pytest_args,
+            &self.out_path,
+            &self.err_path,
+            cov_file.as_deref(),
+            config.record_timings,
+            &env_overrides,
+        );
+        if let Err(e) = writeln!(self.stdin, "{req_line}").and_then(|()| self.stdin.flush()) {
+            self.child.kill_and_wait();
+            let err_bytes = self
+                .stderr_handle
+                .take()
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            let _ = fs::remove_file(&self.out_path);
+            let _ = fs::remove_file(&self.err_path);
+            let err_text = String::from_utf8_lossy(&err_bytes);
+            return Err(format!(
+                "failed sending work to {worker_label}: {e}{}",
+                format_stderr_suffix(&err_text)
+            ));
+        }
+
+        let done_line = match recv_protocol_line(
+            &self.line_rx,
+            &mut self.child,
+            &worker_label,
+            ctx.cancel,
+            ctx.abort,
+        ) {
+            Ok(ProtocolRead::Line(line)) => line,
+            Ok(ProtocolRead::Aborted) => {
+                self.cleanup_after_exit();
+                return Ok(empty_aborted_serial_result());
+            }
+            Ok(ProtocolRead::Eof) => {
+                let _ = self.child.wait();
+                let err_bytes = self
+                    .stderr_handle
+                    .take()
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                let _ = fs::remove_file(&self.out_path);
+                let _ = fs::remove_file(&self.err_path);
+                let err_text = String::from_utf8_lossy(&err_bytes);
+                return Err(format!(
+                    "{worker_label} crashed while running `{}`{}",
+                    format_batch_label(files),
+                    format_stderr_suffix(&err_text)
+                ));
+            }
+            Err(e) => {
+                self.cleanup_after_exit();
+                return Err(e);
+            }
+        };
+
+        let Some(done) = parse_done_line(&done_line) else {
+            self.kill_and_cleanup();
+            return Err(format!(
+                "malformed protocol response from {worker_label}: {:?}",
+                done_line.trim()
+            ));
+        };
+
+        let outcome = RunOutcome::from_pytest_exit(done.exit_code);
+        let mut combined_stdout = String::new();
+        let mut combined_stderr = String::new();
+        let batch_stdout = fs::read_to_string(&self.out_path).ok();
+        if let Some(ref out_str) = batch_stdout {
+            append_output(&mut combined_stdout, out_str);
+        }
+        if let Ok(err_str) = fs::read_to_string(&self.err_path) {
+            append_output(&mut combined_stderr, &err_str);
+        }
+
+        let mut total_counts = TestCounts::default();
+        if let Some(counts) = done.counts {
+            total_counts.merge(&counts);
+        } else if let Some(ref out_str) = batch_stdout {
+            total_counts.merge(&parse_pytest_summary_counts(out_str));
+        }
+
+        let mut file_durations = BTreeMap::new();
+        let mut test_durations = BTreeMap::new();
+        if outcome == RunOutcome::Passed && config.record_timings {
+            record_filtered_durations(
+                files,
+                done.file_durations,
+                done.test_durations,
+                &mut file_durations,
+                &mut test_durations,
+            );
+        }
+
+        let mut junit_xmls = Vec::new();
+        if inject_junit {
+            if let Ok(xml) = fs::read_to_string(junit_path) {
+                junit_xmls.push(xml);
+                let _ = fs::remove_file(junit_path);
+            }
+        }
+
+        let elapsed = start.elapsed();
+        self.shutdown();
+
+        Ok(ShardResult {
+            label: "serial".to_string(),
+            outcome,
+            elapsed,
+            stdout: combined_stdout,
+            stderr: combined_stderr,
+            counts: total_counts,
+            aborted: false,
+            file_durations,
+            test_durations,
+            worker_startups: Vec::new(),
+            startup_overheads: Vec::new(),
+            collection_samples: Vec::new(),
+            junit_xmls,
+            coverage_files: cov_file.into_iter().collect(),
+        })
+    }
+
+    fn kill_and_cleanup(mut self) {
+        self.child.kill_and_wait();
+        self.cleanup_after_exit();
+    }
+
+    fn cleanup_after_exit(mut self) {
+        if let Some(handle) = self.stderr_handle.take() {
+            let _ = handle.join();
+        }
+        let _ = fs::remove_file(&self.out_path);
+        let _ = fs::remove_file(&self.err_path);
+    }
+}
+
+fn empty_aborted_serial_result() -> ShardResult {
+    ShardResult {
+        label: "serial".to_string(),
+        outcome: RunOutcome::Passed,
+        elapsed: Duration::ZERO,
+        stdout: String::new(),
+        stderr: String::new(),
+        counts: TestCounts::default(),
+        aborted: true,
+        file_durations: BTreeMap::new(),
+        test_durations: BTreeMap::new(),
+        worker_startups: Vec::new(),
+        startup_overheads: Vec::new(),
+        collection_samples: Vec::new(),
+        junit_xmls: Vec::new(),
+        coverage_files: Vec::new(),
+    }
+}
+
 /// Result returned by a single persistent worker thread upon completion.
 pub struct WorkerRunOutcome {
     pub shard: Option<ShardResult>,
     pub failed_files: HashSet<String>,
+    pub(crate) serial_worker: Option<WarmWorker>,
 }
 
 /// Write the embedded Python worker/timing-plugin script into `temp_dir` and return its path.
@@ -490,22 +718,54 @@ pub(crate) fn record_filtered_durations(
     }
 }
 
+fn sum_matching_file_durations(
+    targets: &[String],
+    raw_file_durations: &BTreeMap<String, f64>,
+) -> (f64, bool) {
+    let target_file_keys: HashSet<&str> = targets.iter().map(|t| target_file_key(t)).collect();
+    let mut sum = 0.0_f64;
+    let mut matched = false;
+    for (k, &v) in raw_file_durations {
+        if target_file_keys.contains(k.as_str()) {
+            sum += v;
+            matched = true;
+        }
+    }
+    (sum, matched)
+}
+
+/// Outcome returned by [`run_dynamic_pool`] after all parallel worker processes exit.
+pub(crate) struct DynamicPoolOutcome {
+    pub results: Vec<ShardResult>,
+    pub failed_files: HashSet<String>,
+    pub serial_worker: Option<WarmWorker>,
+}
+
 /// Run `work_units` across `worker_count` persistent warm Python workers pulling from a
 /// shared LPT + import-affinity work-stealing queue.
+///
+/// When `serial_imports` is `Some`, one started worker whose warmed imports best overlap
+/// the serial lane is kept alive and returned after all sibling workers have exited.
 pub(crate) fn run_dynamic_pool<F>(
     work_units: &[WorkUnit],
     worker_count: usize,
     python_cmd: &PythonWorkerCmd,
     script_path: &Path,
+    serial_imports: Option<&HashSet<&str>>,
     ctx: &RunContext<'_>,
     mut on_worker_finish: F,
-) -> Result<(Vec<ShardResult>, HashSet<String>), String>
+) -> Result<DynamicPoolOutcome, String>
 where
     F: FnMut(&ShardResult),
 {
-    let queue = Mutex::new(WorkQueue::new(work_units.to_vec(), worker_count));
+    let queue = Mutex::new(WorkQueue::new_with_serial_imports(
+        work_units.to_vec(),
+        worker_count,
+        serial_imports,
+    ));
     let mut results = Vec::with_capacity(worker_count);
     let mut failed_files = HashSet::new();
+    let mut serial_worker: Option<WarmWorker> = None;
     let mut first_err: Option<String> = None;
 
     thread::scope(|s| {
@@ -532,6 +792,11 @@ where
             match res {
                 Ok(outcome) => {
                     failed_files.extend(outcome.failed_files);
+                    if let Some(worker) = outcome.serial_worker {
+                        if let Some(prev) = serial_worker.replace(worker) {
+                            prev.shutdown();
+                        }
+                    }
                     if let Some(sr) = outcome.shard {
                         if ctx.config.fail_fast && sr.outcome == RunOutcome::Failed {
                             ctx.abort.store(true, Ordering::SeqCst);
@@ -551,10 +816,23 @@ where
     });
 
     if let Some(err) = first_err {
+        if let Some(worker) = serial_worker {
+            worker.shutdown();
+        }
         return Err(err);
     }
 
-    Ok((results, failed_files))
+    if ctx.cancel.load(Ordering::SeqCst) || ctx.abort.load(Ordering::SeqCst) {
+        if let Some(worker) = serial_worker.take() {
+            worker.shutdown();
+        }
+    }
+
+    Ok(DynamicPoolOutcome {
+        results,
+        failed_files,
+        serial_worker,
+    })
 }
 
 enum ProtocolRead {
@@ -621,13 +899,13 @@ fn run_persistent_worker(
         }
     });
 
-    let stderr_handle = thread::spawn(move || {
+    let mut stderr_handle = Some(thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(ref mut pipe) = stderr {
             let _ = pipe.read_to_end(&mut buf);
         }
         buf
-    });
+    }));
 
     // Wait for READY signal from the warm worker.
     match recv_protocol_line(&line_rx, &mut child, &worker_label, cancel, abort)? {
@@ -636,11 +914,15 @@ fn run_persistent_worker(
             return Ok(WorkerRunOutcome {
                 shard: None,
                 failed_files: HashSet::new(),
+                serial_worker: None,
             });
         }
         ProtocolRead::Line(other) => {
             child.kill_and_wait();
-            let err_bytes = stderr_handle.join().unwrap_or_default();
+            let err_bytes = stderr_handle
+                .take()
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
             let err_text = String::from_utf8_lossy(&err_bytes);
             return Err(format!(
                 "unexpected handshake from {worker_label}: {:?}{}",
@@ -650,7 +932,10 @@ fn run_persistent_worker(
         }
         ProtocolRead::Eof => {
             let _ = child.wait();
-            let err_bytes = stderr_handle.join().unwrap_or_default();
+            let err_bytes = stderr_handle
+                .take()
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
             let err_text = String::from_utf8_lossy(&err_bytes);
             return Err(format!(
                 "{worker_label} exited before becoming ready{}",
@@ -679,6 +964,7 @@ fn run_persistent_worker(
     let mut completed_units = 0usize;
     let mut batch_seq = 0usize;
     let mut aborted = false;
+    let mut serial_worker: Option<WarmWorker> = None;
 
     loop {
         if cancel.load(Ordering::SeqCst) {
@@ -691,17 +977,36 @@ fn run_persistent_worker(
             break;
         }
 
-        let batch = {
+        let (batch, keep_for_serial) = {
             let mut guard = queue
                 .lock()
                 .map_err(|_| format!("{worker_label}: work queue lock poisoned"))?;
-            guard.pop_batch(worker_id)
+            let batch = guard.pop_batch(worker_id);
+            let keep_for_serial =
+                batch.is_empty() && completed_units > 0 && guard.claim_serial_role(worker_id);
+            (batch, keep_for_serial)
         };
         if batch.is_empty() {
-            let _ = writeln!(stdin, r#"{{"cmd":"shutdown"}}"#);
-            let _ = stdin.flush();
-            drop(stdin);
-            let _ = child.wait();
+            if keep_for_serial {
+                serial_worker = Some(WarmWorker {
+                    worker_id,
+                    child,
+                    stdin,
+                    line_rx,
+                    stderr_handle,
+                    out_path: out_path.clone(),
+                    err_path: err_path.clone(),
+                    extra_pytest_args: python_cmd.extra_pytest_args.clone(),
+                });
+            } else {
+                let _ = writeln!(stdin, r#"{{"cmd":"shutdown"}}"#);
+                let _ = stdin.flush();
+                drop(stdin);
+                let _ = child.wait();
+                if let Some(handle) = stderr_handle.take() {
+                    let _ = handle.join();
+                }
+            }
             break;
         }
 
@@ -740,11 +1045,15 @@ fn run_persistent_worker(
             &err_path,
             worker_cov_file.as_deref(),
             config.record_timings,
+            &[],
         );
         if let Err(e) = writeln!(stdin, "{req_line}").and_then(|()| stdin.flush()) {
             child.kill_and_wait();
             mark_failed_batch(&mut failed_files, &batch_targets);
-            let err_bytes = stderr_handle.join().unwrap_or_default();
+            let err_bytes = stderr_handle
+                .take()
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
             let err_text = String::from_utf8_lossy(&err_bytes);
             return Err(format!(
                 "failed sending work to {worker_label}: {e}{}",
@@ -763,7 +1072,10 @@ fn run_persistent_worker(
             Ok(ProtocolRead::Eof) => {
                 let _ = child.wait();
                 mark_failed_batch(&mut failed_files, &batch_targets);
-                let err_bytes = stderr_handle.join().unwrap_or_default();
+                let err_bytes = stderr_handle
+                    .take()
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
                 let err_text = String::from_utf8_lossy(&err_bytes);
                 return Err(format!(
                     "{worker_label} crashed while running `{}`{}",
@@ -808,6 +1120,16 @@ fn run_persistent_worker(
         if unit_outcome != RunOutcome::Passed {
             mark_failed_batch(&mut failed_files, &batch_targets);
         } else if config.record_timings {
+            if current_seq > 0 && batch_new_imports.is_empty() && had_plugin_payload {
+                let (testcase_sum, matched) =
+                    sum_matching_file_durations(&batch_targets, &done.file_durations);
+                if matched {
+                    let warm_overhead = (done.elapsed_secs - testcase_sum).max(0.0);
+                    if let Ok(mut guard) = queue.lock() {
+                        guard.record_batch_overhead(warm_overhead);
+                    }
+                }
+            }
             record_filtered_durations(
                 &batch_targets,
                 done.file_durations,
@@ -840,17 +1162,26 @@ fn run_persistent_worker(
             let _ = stdin.flush();
             drop(stdin);
             let _ = child.wait();
+            if let Some(handle) = stderr_handle.take() {
+                let _ = handle.join();
+            }
             break;
         }
     }
 
-    let _ = fs::remove_file(&out_path);
-    let _ = fs::remove_file(&err_path);
+    if serial_worker.is_none() {
+        let _ = fs::remove_file(&out_path);
+        let _ = fs::remove_file(&err_path);
+    }
 
     if completed_units == 0 {
+        if let Some(worker) = serial_worker {
+            worker.shutdown();
+        }
         return Ok(WorkerRunOutcome {
             shard: None,
             failed_files,
+            serial_worker: None,
         });
     }
 
@@ -897,6 +1228,7 @@ fn run_persistent_worker(
             coverage_files,
         }),
         failed_files,
+        serial_worker,
     })
 }
 
@@ -1108,6 +1440,7 @@ fn encode_run_request(
     err_path: &Path,
     cov_file: Option<&Path>,
     record_timings: bool,
+    env_overrides: &[(&str, &str)],
 ) -> String {
     let mut json = String::from(r#"{"cmd":"run","args":["#);
     for (i, arg) in args.iter().enumerate() {
@@ -1126,6 +1459,18 @@ fn encode_run_request(
     }
     if !record_timings {
         json.push_str(r#","record_timings":false"#);
+    }
+    if !env_overrides.is_empty() {
+        json.push_str(r#","env":{"#);
+        for (i, (k, v)) in env_overrides.iter().enumerate() {
+            if i > 0 {
+                json.push(',');
+            }
+            push_json_string(&mut json, k);
+            json.push(':');
+            push_json_string(&mut json, v);
+        }
+        json.push('}');
     }
     json.push('}');
     json
@@ -1270,16 +1615,26 @@ mod tests {
             Path::new(r"C:\tmp\err.txt"),
             Some(Path::new(r"C:\tmp\.cov")),
             true,
+            &[],
         );
         assert!(req.contains(r#""cmd":"run""#));
         assert!(req.contains(r#"foo\"bar"#));
         assert!(req.contains(r#"C:\\tmp\\out.txt"#));
         assert!(req.contains(r#""cov_file":"C:\\tmp\\.cov""#));
         assert!(!req.contains("record_timings"));
+        assert!(!req.contains(r#""env":"#));
 
-        let req_no_timings =
-            encode_run_request(&[], Path::new("out.txt"), Path::new("err.txt"), None, false);
+        let req_no_timings = encode_run_request(
+            &[],
+            Path::new("out.txt"),
+            Path::new("err.txt"),
+            None,
+            false,
+            &[("PYTEST_SHARD_ID", "serial"), ("PYTEST_SHARD_COUNT", "1")],
+        );
         assert!(req_no_timings.contains(r#""record_timings":false"#));
+        assert!(req_no_timings
+            .contains(r#""env":{"PYTEST_SHARD_ID":"serial","PYTEST_SHARD_COUNT":"1"}"#));
     }
 
     #[test]

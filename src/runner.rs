@@ -19,7 +19,7 @@ use crate::reports::{
 use crate::scheduler::SchedulerMode;
 use crate::worker::{
     parse_timing_payload_json, record_filtered_durations, resolve_python_worker_cmd,
-    run_dynamic_pool, write_worker_script, PythonWorkerCmd,
+    run_dynamic_pool, write_worker_script, PythonWorkerCmd, WarmWorker,
 };
 
 /// Outcome of checking whether dynamic work-stealing can run for a plan and pytest command.
@@ -358,22 +358,31 @@ where
         affinity_by_file: (!affinity_by_file.is_empty()).then_some(&affinity_by_file),
     };
 
+    let mut serial_worker: Option<WarmWorker> = None;
     if parallel_count > 0 {
         let use_dynamic =
             config.scheduler == SchedulerMode::Dynamic && dynamic_plan_fallback(plan).is_none();
         if let (true, Some(py_cmd), Some(script)) =
             (use_dynamic, python_cmd.as_ref(), script_path.as_deref())
         {
-            let (worker_results, worker_failed) = run_dynamic_pool(
+            let serial_imports: HashSet<&str> = plan
+                .serial_affinity_imports
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let serial_imports_opt = (!plan.serial_files.is_empty()).then_some(&serial_imports);
+            let pool = run_dynamic_pool(
                 &plan.work_units,
                 parallel_count,
                 py_cmd,
                 script,
+                serial_imports_opt,
                 &ctx,
                 &mut on_shard_finish,
             )?;
-            acc.failed_files.extend(worker_failed);
-            for sr in worker_results {
+            serial_worker = pool.serial_worker;
+            acc.failed_files.extend(pool.failed_files);
+            for sr in pool.results {
                 acc.record(sr);
             }
         } else {
@@ -424,23 +433,32 @@ where
     }
 
     if cancel.load(Ordering::SeqCst) {
+        if let Some(worker) = serial_worker.take() {
+            worker.shutdown();
+        }
         return Err("interrupted by signal".to_string());
     }
 
     if !plan.serial_files.is_empty() && !fail_fast_triggered.load(Ordering::SeqCst) {
         let serial_junit = temp_dir.path().join("junit-serial.xml");
-        let res = run_shard_process(
-            "serial".to_string(),
-            "serial",
-            1,
-            &plan.serial_files,
-            &serial_junit,
-            &ctx,
-        )?;
+        let res = if let Some(worker) = serial_worker.take() {
+            worker.run_serial(&plan.serial_files, &serial_junit, &ctx)?
+        } else {
+            run_shard_process(
+                "serial".to_string(),
+                "serial",
+                1,
+                &plan.serial_files,
+                &serial_junit,
+                &ctx,
+            )?
+        };
         if !res.aborted {
             on_shard_finish(&res);
             acc.record(res);
         }
+    } else if let Some(worker) = serial_worker.take() {
+        worker.shutdown();
     }
 
     acc.drop_failed_timings();
@@ -1000,6 +1018,7 @@ exit "$EXIT_CODE"
             ],
             work_units: vec![],
             serial_files: vec!["tests/test_serial.py".to_string()],
+            serial_affinity_imports: Vec::new(),
             split_files: 0,
             split_test_count: 0,
         };
@@ -1132,6 +1151,7 @@ exit "$EXIT_CODE"
             }],
             work_units: vec![],
             serial_files: vec!["tests/test_serial.py".to_string()],
+            serial_affinity_imports: Vec::new(),
             split_files: 0,
             split_test_count: 0,
         };
@@ -1192,6 +1212,7 @@ exit "$EXIT_CODE"
             ],
             work_units: vec![],
             serial_files: vec!["tests/test_serial.py".to_string()],
+            serial_affinity_imports: Vec::new(),
             split_files: 0,
             split_test_count: 0,
         };
@@ -1343,6 +1364,7 @@ def main(args):
                 work_unit("tests/test_hang_until_aborted.py", 10.0),
             ],
             serial_files: vec![],
+            serial_affinity_imports: vec![],
             split_files: 0,
             split_test_count: 0,
         };
@@ -1474,6 +1496,7 @@ def main(args):
                 work_unit("tests/test_never_run.py", 10.0),
             ],
             serial_files: vec![],
+            serial_affinity_imports: vec![],
             split_files: 0,
             split_test_count: 0,
         };
@@ -1578,6 +1601,7 @@ def main(args):
             parallel_buckets,
             work_units,
             serial_files: Vec::new(),
+            serial_affinity_imports: Vec::new(),
             split_files: 0,
             split_test_count: 0,
         }
@@ -1661,6 +1685,7 @@ def main(args):
             ],
             work_units: vec![],
             serial_files: vec![],
+            serial_affinity_imports: vec![],
             split_files: 0,
             split_test_count: 0,
         };
@@ -1746,6 +1771,7 @@ def main(args):
                 work_unit("tests/test_never_run.py", 10.0),
             ],
             serial_files: vec![],
+            serial_affinity_imports: vec![],
             split_files: 0,
             split_test_count: 0,
         };
@@ -1818,6 +1844,7 @@ def main(args, plugins=None):
                 conftest_dir: String::new(),
             }],
             serial_files: vec![],
+            serial_affinity_imports: vec![],
             split_files: 0,
             split_test_count: 0,
         };
@@ -1844,5 +1871,148 @@ def main(args, plugins=None):
         assert!(!summary.startup_overheads.is_empty());
         assert_eq!(summary.collection_samples.len(), 1);
         assert_eq!(summary.collection_samples[0].imports, vec!["pandas"]);
+    }
+
+    #[test]
+    fn run_plan_dynamic_should_reuse_best_matching_warm_worker_for_serial_lane() {
+        let python = find_test_python();
+        let tmp = TempDir::create().expect("create temp dir");
+        let stub_pytest = r#"import json
+import os
+import pathlib
+import time
+
+
+class _FakeReport:
+    def __init__(self, nodeid, when, outcome, duration):
+        self.nodeid = nodeid
+        self.when = when
+        self.outcome = outcome
+        self.duration = duration
+
+
+def main(args, plugins=None):
+    target = args[-1]
+    shard_id = os.environ.get("PYTEST_SHARD_ID")
+    shard_count = os.environ.get("PYTEST_SHARD_COUNT")
+    events_dir = pathlib.Path("events")
+    events_dir.mkdir(exist_ok=True)
+    if target.endswith("test_serial.py"):
+        # Confirm both parallel workers already exited (wrote their done markers) and
+        # wait is unnecessary since siblings must be gone before serial starts.
+        record = {
+            "pid": os.getpid(),
+            "shard_id": shard_id,
+            "shard_count": shard_count,
+            "parallel_done": sorted(p.name for p in events_dir.glob("done-*.txt")),
+        }
+        pathlib.Path("serial_record.json").write_text(json.dumps(record), encoding="utf-8")
+    else:
+        time.sleep(0.25 if target.endswith("test_numpy.py") else 0.02)
+        for t in args:
+            if t.endswith(".py"):
+                name = pathlib.Path(t).stem
+                (events_dir / f"done-{name}.txt").write_text(str(os.getpid()), encoding="utf-8")
+    if plugins:
+        plugin = plugins[0]
+        plugin.pytest_configure(None)
+        plugin.pytest_sessionstart(None)
+        plugin.pytest_collection_finish(None)
+        for t in args:
+            if t.endswith(".py"):
+                plugin.pytest_runtest_logreport(
+                    _FakeReport(f"{t}::test_ok", "call", "passed", 0.01)
+                )
+        plugin.pytest_sessionfinish(None, 0)
+    return 0
+"#;
+        fs::write(tmp.path().join("pytest.py"), stub_pytest).expect("write stub pytest.py");
+
+        let plan = ExecutionPlan {
+            parallel_buckets: vec![
+                Bucket {
+                    id: 0,
+                    files: vec!["tests/test_numpy.py".to_string()],
+                    estimated_secs: 3.0,
+                    import_overhead_secs: 0.0,
+                    affinity_groups: vec!["numpy".to_string()],
+                },
+                Bucket {
+                    id: 1,
+                    files: vec![
+                        "tests/test_polars_1.py".to_string(),
+                        "tests/test_polars_2.py".to_string(),
+                    ],
+                    estimated_secs: 3.0,
+                    import_overhead_secs: 0.0,
+                    affinity_groups: vec!["polars".to_string()],
+                },
+            ],
+            work_units: vec![
+                crate::planner::WorkUnit {
+                    target: "tests/test_numpy.py".to_string(),
+                    estimated_secs: 3.0,
+                    affinity_imports: vec!["numpy".to_string()],
+                    conftest_dir: String::new(),
+                },
+                crate::planner::WorkUnit {
+                    target: "tests/test_polars_1.py".to_string(),
+                    estimated_secs: 2.0,
+                    affinity_imports: vec!["polars".to_string(), "openpyxl".to_string()],
+                    conftest_dir: String::new(),
+                },
+                crate::planner::WorkUnit {
+                    target: "tests/test_polars_2.py".to_string(),
+                    estimated_secs: 1.0,
+                    affinity_imports: vec!["polars".to_string(), "openpyxl".to_string()],
+                    conftest_dir: String::new(),
+                },
+            ],
+            serial_files: vec!["tests/test_serial.py".to_string()],
+            serial_affinity_imports: vec!["openpyxl".to_string(), "polars".to_string()],
+            split_files: 0,
+            split_test_count: 0,
+        };
+        let config = RunConfig {
+            root: tmp.path().to_path_buf(),
+            pytest_cmd: PytestCmd::new(python, vec!["-m".to_string(), "pytest".to_string()]),
+            extra_args: vec![],
+            record_timings: true,
+            junit_output: None,
+            coverage: None,
+            fail_fast: false,
+            scheduler: SchedulerMode::Dynamic,
+        };
+        let cancel = AtomicBool::new(false);
+
+        let summary = run_plan_with_options(&plan, &config, MAX_CMDLINE_LEN, &cancel, |_| {})
+            .expect("dynamic run with warm serial handoff");
+
+        assert_eq!(summary.outcome, RunOutcome::Passed);
+        assert_eq!(summary.counts.passed, 4);
+        assert_eq!(summary.worker_startups.len(), 2);
+
+        let polars_pid = fs::read_to_string(tmp.path().join("events/done-test_polars_1.txt"))
+            .expect("polars worker pid");
+        let serial_json =
+            fs::read_to_string(tmp.path().join("serial_record.json")).expect("serial record");
+        assert!(
+            serial_json.contains(&format!("\"pid\": {polars_pid}")),
+            "expected serial to reuse polars worker pid {polars_pid}, got {serial_json}"
+        );
+        assert!(
+            serial_json.contains("\"shard_id\": \"serial\""),
+            "got {serial_json}"
+        );
+        assert!(
+            serial_json.contains("\"shard_count\": \"1\""),
+            "got {serial_json}"
+        );
+        assert!(
+            serial_json.contains("done-test_numpy.txt")
+                && serial_json.contains("done-test_polars_1.txt")
+                && serial_json.contains("done-test_polars_2.txt"),
+            "all parallel units must finish before serial starts: {serial_json}"
+        );
     }
 }

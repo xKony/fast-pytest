@@ -1160,6 +1160,7 @@ pytest = "python -m pytest"
                 },
             ],
             serial_files: vec!["tests/test_serial.py".to_string()],
+            serial_affinity_imports: Vec::new(),
             split_files: 0,
             split_test_count: 0,
         }

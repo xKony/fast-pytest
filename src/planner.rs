@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::cache::{
     cached_base_collection, cached_import_costs, cached_startup_overhead,
@@ -490,6 +490,9 @@ pub struct ExecutionPlan {
     pub parallel_buckets: Vec<Bucket>,
     pub work_units: Vec<WorkUnit>,
     pub serial_files: Vec<String>,
+    /// Sorted, deduplicated affinity imports across `serial_files` used to elect the
+    /// best-matching warm dynamic worker for the serial lane.
+    pub serial_affinity_imports: Vec<String>,
     /// Number of outlier test files split into individual pytest node IDs.
     pub split_files: usize,
     /// Total number of individual pytest node IDs produced by splitting.
@@ -520,22 +523,28 @@ pub fn build_plan_with_options(
     split_opts: SplitOptions,
 ) -> ExecutionPlan {
     let mut serial_files = Vec::new();
+    let mut serial_import_set: BTreeSet<String> = BTreeSet::new();
     let mut parallel_tests: Vec<(&TestFile, f64)> = Vec::new();
 
     for test in tests {
         if test.is_serial {
             serial_files.push(test.key.clone());
+            for imp in &test.affinity_imports {
+                serial_import_set.insert(imp.clone());
+            }
         } else {
             let est = estimate_file_duration(test, cache);
             parallel_tests.push((test, est));
         }
     }
+    let serial_affinity_imports: Vec<String> = serial_import_set.into_iter().collect();
 
     if parallel_tests.is_empty() {
         return ExecutionPlan {
             parallel_buckets: Vec::new(),
             work_units: Vec::new(),
             serial_files,
+            serial_affinity_imports,
             split_files: 0,
             split_test_count: 0,
         };
@@ -584,6 +593,7 @@ pub fn build_plan_with_options(
         parallel_buckets,
         work_units,
         serial_files,
+        serial_affinity_imports,
         split_files,
         split_test_count,
     }

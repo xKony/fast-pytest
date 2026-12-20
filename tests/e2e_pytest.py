@@ -201,11 +201,11 @@ def main() -> None:
             "tests/test_outcomes.py",
             "tests/test_serial.py",
             "__meta__/worker_startup_secs",
-            "__meta__/startup_overhead_secs",
         ):
             assert key in timings, f"missing {key} in cache: {timings}"
         assert timings["__meta__/worker_startup_secs"] > 0
-        assert timings["__meta__/startup_overhead_secs"] > 0
+        # Serial lane reuses a warm dynamic worker, so no cold static shard overhead is recorded.
+        assert "__meta__/startup_overhead_secs" not in timings, timings
 
         # Auto-tuned --dry-run on this tiny suite should select 1 worker and explain why,
         # while explicit -j 2 should report explicit override.
@@ -795,6 +795,10 @@ def test_fast_{i}():
         static_elapsed = time.monotonic() - t_static_start
         assert "PASSED (6 passed)" in res_static.stdout, res_static.stdout
         assert "[PASS] shard-" in res_static.stdout, res_static.stdout
+        static_timings = json.loads(static_cache_path.read_text(encoding="utf-8"))
+        assert static_timings.get("__meta__/startup_overhead_secs", 0) > 0, (
+            static_timings
+        )
         print(
             f"      stale-cache timing: dynamic={dyn_elapsed:.2f}s vs static={static_elapsed:.2f}s"
         )

@@ -284,6 +284,10 @@ mod process_tree {
         job: Option<Handle>,
     }
 
+    // SAFETY: A Windows Job Object HANDLE is an opaque kernel handle valid across threads
+    // in the owning process and is exclusively owned by `Guard` (consumed on terminate/drop).
+    unsafe impl Send for Guard {}
+
     impl Guard {
         pub fn attach(child: &Child) -> Self {
             unsafe {
