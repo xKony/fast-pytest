@@ -1,3 +1,14 @@
-After fixing a GitHub issue, commit the changes and close the issue.
-Use the `rust-best-practices` skill when writing, reviewing, or refactoring Rust code.
-If a package or tool is missing that is essential to properly test or verify a change before marking it done, ask the user to install it (or approve installing it) instead of skipping verification.
+- Use the `rust-best-practices` skill when writing, reviewing, or refactoring Rust code.
+- Work on branch `dev` (open PRs from `dev` to `main`). Use Conventional Commits (`feat`, `fix`, `perf`, `style`, `docs`, `chore`) referencing the issue number.
+- Before committing, run the full CI-equivalent verification (matching `.github/workflows/ci.yml`):
+  - `cargo fmt --all -- --check`
+  - `cargo clippy --all-targets -- -D warnings`
+  - `cargo test`
+  - `cargo build --release`
+  - `python tests/e2e_pytest.py` (`python` on `PATH` has `pytest` and `pytest-cov`)
+- If a unit/E2E test fails due to global `commit.gpgsign = true`, rerun with `GIT_CONFIG_GLOBAL=NUL` and `GIT_CONFIG_NOSYSTEM=1`.
+- After fixing a GitHub issue, commit the changes and close the issue via `gh issue close`. Keep commits local unless pushing is requested (or part of an explicit release task).
+- If `git commit` blocks on an SSH signing passphrase prompt, cancel it, leave changes staged, and report to the user (only use `--no-gpg-sign` when explicitly approved).
+- For releases, bump `Cargo.toml` and `Cargo.lock`, open and merge a PR from `dev` to `main`, wait for CI to pass on `main`, and tag `vX.Y.Z` once CI is green.
+- On PowerShell, pass multi-line `gh` bodies/comments via a temp file (`--body-file`) or a single-quoted here-string, and run distinct commands separately instead of chaining unrelated commands.
+- If a package or tool is missing that is essential to properly test or verify a change before marking it done, ask the user to install it (or approve installing it) instead of skipping verification.
