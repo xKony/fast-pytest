@@ -396,14 +396,18 @@ where
                 let gui_handle = has_gui_lane.then(|| {
                     s.spawn(move || {
                         let gui_junit = ctx_ref.temp_dir.join("junit-gui.xml");
-                        run_shard_process(
+                        let res = run_shard_process(
                             "gui".to_string(),
                             "gui",
                             lane_count,
                             &plan.gui_files,
                             &gui_junit,
                             ctx_ref,
-                        )
+                        );
+                        if should_abort_on_lane_result(&res, ctx_ref.config.fail_fast) {
+                            ctx_ref.abort.store(true, Ordering::SeqCst);
+                        }
+                        res
                     })
                 });
 
@@ -577,6 +581,13 @@ where
         startup_overheads: acc.startup_overheads,
         collection_samples: acc.collection_samples,
     })
+}
+
+fn should_abort_on_lane_result(res: &Result<ShardResult, String>, fail_fast: bool) -> bool {
+    match res {
+        Err(_) => true,
+        Ok(sr) => fail_fast && !sr.aborted && sr.outcome == RunOutcome::Failed,
+    }
 }
 
 fn record_lane_result(
@@ -2259,5 +2270,131 @@ def main(args, plugins=None):
         assert_eq!(summary.outcome, RunOutcome::Passed);
         assert_eq!(summary.collection_samples.len(), 1);
         assert_eq!(summary.collection_samples[0].imports, vec!["openpyxl"]);
+    }
+
+    #[test]
+    fn should_abort_on_lane_result_should_handle_errors_and_fail_fast() {
+        let make_shard = |outcome, aborted| ShardResult {
+            label: "gui".to_string(),
+            outcome,
+            elapsed: std::time::Duration::from_millis(10),
+            stdout: String::new(),
+            stderr: String::new(),
+            counts: TestCounts::default(),
+            aborted,
+            file_durations: BTreeMap::new(),
+            test_durations: BTreeMap::new(),
+            worker_startups: Vec::new(),
+            startup_overheads: Vec::new(),
+            collection_samples: Vec::new(),
+            junit_xmls: Vec::new(),
+            coverage_files: Vec::new(),
+        };
+
+        let err_res: Result<ShardResult, String> = Err("spawn failed".to_string());
+        assert!(should_abort_on_lane_result(&err_res, false));
+        assert!(should_abort_on_lane_result(&err_res, true));
+        assert!(should_abort_on_lane_result(
+            &Ok(make_shard(RunOutcome::Failed, false)),
+            true
+        ));
+        assert!(!should_abort_on_lane_result(
+            &Ok(make_shard(RunOutcome::Failed, false)),
+            false
+        ));
+        assert!(!should_abort_on_lane_result(
+            &Ok(make_shard(RunOutcome::Failed, true)),
+            true
+        ));
+        assert!(!should_abort_on_lane_result(
+            &Ok(make_shard(RunOutcome::Passed, false)),
+            true
+        ));
+    }
+
+    #[test]
+    fn run_plan_dynamic_should_abort_when_gui_lane_fails_fast() {
+        let python = find_test_python();
+        let tmp = TempDir::create().expect("create temp dir");
+        let stub_pytest = r#"import pathlib
+import sys
+import time
+
+
+class _FakeReport:
+    def __init__(self, nodeid, when, outcome, duration):
+        self.nodeid = nodeid
+        self.when = when
+        self.outcome = outcome
+        self.duration = duration
+
+
+def main(args, plugins=None):
+    target = args[-1]
+    if target.endswith("test_gui.py"):
+        time.sleep(0.05)
+        if plugins:
+            plugin = plugins[0]
+            plugin.pytest_configure(None)
+            plugin.pytest_sessionstart(None)
+            plugin.pytest_collection_finish(None)
+            plugin.pytest_runtest_logreport(
+                _FakeReport(f"{target}::test_gui_fail", "call", "failed", 0.01)
+            )
+            plugin.pytest_sessionfinish(None, 1)
+        return 1
+    pathlib.Path("slow_started.txt").write_text("1", encoding="utf-8")
+    time.sleep(5.0)
+    pathlib.Path("slow_finished.txt").write_text("1", encoding="utf-8")
+    return 0
+"#;
+        fs::write(tmp.path().join("pytest.py"), stub_pytest).expect("write stub pytest.py");
+
+        let plan = ExecutionPlan {
+            parallel_buckets: vec![Bucket {
+                id: 0,
+                files: vec!["tests/test_slow.py".to_string()],
+                estimated_secs: 5.0,
+                import_overhead_secs: 0.0,
+                affinity_groups: vec![],
+            }],
+            work_units: vec![crate::planner::WorkUnit {
+                target: "tests/test_slow.py".to_string(),
+                estimated_secs: 5.0,
+                affinity_imports: vec![],
+                conftest_dir: String::new(),
+            }],
+            gui_files: vec!["tests/test_gui.py".to_string()],
+            serial_files: vec![],
+            serial_affinity_imports: vec![],
+            split_files: 0,
+            split_test_count: 0,
+        };
+        let config = RunConfig {
+            root: tmp.path().to_path_buf(),
+            pytest_cmd: PytestCmd::new(python, vec!["-m".to_string(), "pytest".to_string()]),
+            extra_args: vec![],
+            record_timings: true,
+            junit_output: None,
+            coverage: None,
+            fail_fast: true,
+            scheduler: SchedulerMode::Dynamic,
+        };
+        let cancel = AtomicBool::new(false);
+        let start = std::time::Instant::now();
+
+        let summary = run_plan_with_options(&plan, &config, MAX_CMDLINE_LEN, &cancel, None, |_| {})
+            .expect("dynamic run with failing gui lane");
+
+        assert_eq!(summary.outcome, RunOutcome::Failed);
+        assert!(
+            !tmp.path().join("slow_finished.txt").exists(),
+            "dynamic worker should be aborted before completing slow test"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(4),
+            "expected prompt abort, took {:?}",
+            start.elapsed()
+        );
     }
 }

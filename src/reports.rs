@@ -592,6 +592,14 @@ def main():
         sys.stderr.write(f"coverage combine failed: {exc}\n")
         return 1
 
+    if fail_under is None:
+        cfg_fail_under = getattr(cov.config, "fail_under", 0)
+        try:
+            if cfg_fail_under is not None and float(cfg_fail_under) > 0:
+                fail_under = float(cfg_fail_under)
+        except (TypeError, ValueError):
+            pass
+
     passed_threshold = True
     checked_fail_under = False
 
@@ -1398,7 +1406,8 @@ class Coverage:
     def __init__(self, data_file=None, config_file=True):
         self.data_file = data_file
         self.config_file = config_file
-        self.config = types.SimpleNamespace(precision=1)
+        cfg_fail_under = float(os.environ.get("FAKE_COV_CONFIG_FAIL_UNDER", "0"))
+        self.config = types.SimpleNamespace(precision=1, fail_under=cfg_fail_under)
         self.calls = []
         self._total = float(os.environ.get("FAKE_COV_TOTAL", "85.0"))
 
@@ -1458,11 +1467,13 @@ class Coverage:
         let prev_log = env::var_os("FAKE_COV_LOG");
         let prev_total = env::var_os("FAKE_COV_TOTAL");
         let prev_fail = env::var_os("FAKE_COV_COMBINE_FAIL");
+        let prev_cfg_fail_under = env::var_os("FAKE_COV_CONFIG_FAIL_UNDER");
 
         env::set_var("PYTHONPATH", dir.path());
         env::set_var("FAKE_COV_LOG", &log_path);
         env::set_var("FAKE_COV_TOTAL", "85.0");
         env::remove_var("FAKE_COV_COMBINE_FAIL");
+        env::remove_var("FAKE_COV_CONFIG_FAIL_UNDER");
 
         let py_cmd = PythonWorkerCmd {
             program: PathBuf::from(python),
@@ -1545,6 +1556,27 @@ class Coverage:
         .expect("silent fail-under check should return Ok(false)");
         assert!(!threshold_ok);
 
+        // Verify fail_under from coverage config file is honored when CLI flag is omitted.
+        env::set_var("FAKE_COV_CONFIG_FAIL_UNDER", "80.0");
+        let config_threshold_cfg = CoverageConfig {
+            reports: vec!["xml:reports/cov.xml".to_string()],
+            fail_under: None,
+            append: false,
+            rcfile: None,
+        };
+        let config_threshold_ok = finalize_coverage_single_process(
+            &py_cmd,
+            &config_threshold_cfg,
+            &[&d0],
+            &target,
+            dir.path(),
+            dir.path(),
+            &cancel,
+        )
+        .expect("config fail_under check should return Ok(false)");
+        assert!(!config_threshold_ok);
+        env::remove_var("FAKE_COV_CONFIG_FAIL_UNDER");
+
         // Verify combine errors propagate as Err.
         env::set_var("FAKE_COV_COMBINE_FAIL", "1");
         let err = finalize_coverage_single_process(
@@ -1591,6 +1623,10 @@ class Coverage:
         match prev_fail {
             Some(v) => env::set_var("FAKE_COV_COMBINE_FAIL", v),
             None => env::remove_var("FAKE_COV_COMBINE_FAIL"),
+        }
+        match prev_cfg_fail_under {
+            Some(v) => env::set_var("FAKE_COV_CONFIG_FAIL_UNDER", v),
+            None => env::remove_var("FAKE_COV_CONFIG_FAIL_UNDER"),
         }
     }
 }
