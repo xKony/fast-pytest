@@ -1,0 +1,31 @@
+{
+  "repos": [
+    {
+      "repo": "pallets/flask",
+      "jobs": 4
+    },
+    {
+      "repo": "pallets/click",
+      "jobs": 4
+    },
+    {
+      "repo": "Textualize/rich",
+      "jobs": 4,
+      "changed_file": "rich/bar.py"
+    },
+    {
+      "repo": "encode/starlette",
+      "jobs": 4,
+      "high_jobs": 8,
+      "changed_file": "starlette/schemas.py"
+    },
+    {
+      "repo": "encode/httpx",
+      "jobs": 4,
+      "serial_patterns": [
+        "tests/client/*",
+        "tests/test_timeouts.py"
+      ]
+    }
+  ]
+}
