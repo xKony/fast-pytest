@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
@@ -522,34 +522,95 @@ impl WarmWorker {
         }
         if ctx.abort.load(Ordering::SeqCst) {
             self.shutdown();
-            return Ok(empty_aborted_serial_result());
+            return Ok(empty_aborted_shard_result("serial".to_string()));
         }
 
         let start = Instant::now();
-        let inject_junit = config.junit_output.is_some() && !has_junitxml_arg(&config.extra_args);
         let cov_file = config
             .coverage
             .as_ref()
             .map(|_| ctx.temp_dir.join("coverage-serial-0"));
+        let env_overrides = [("PYTEST_SHARD_ID", "serial"), ("PYTEST_SHARD_COUNT", "1")];
+        let exec = match self.run_single_request(
+            &worker_label,
+            files,
+            junit_path,
+            cov_file.as_deref(),
+            &env_overrides,
+            ctx,
+        )? {
+            Some(exec) => exec,
+            None => {
+                self.cleanup_after_exit();
+                return Ok(empty_aborted_shard_result("serial".to_string()));
+            }
+        };
+
+        let mut collection_samples = Vec::new();
+        if exec.outcome == RunOutcome::Passed && config.record_timings && exec.had_plugin_payload {
+            let mut new_imports: Vec<String> = serial_affinity_imports
+                .iter()
+                .filter(|imp| !self.warmed_imports.contains(imp.as_str()))
+                .cloned()
+                .collect();
+            new_imports.sort_unstable();
+            new_imports.dedup();
+            collection_samples.push(CollectionSample {
+                imports: new_imports,
+                secs: exec.collection_secs,
+            });
+        }
+
+        let elapsed = start.elapsed();
+        self.shutdown();
+
+        Ok(ShardResult {
+            label: "serial".to_string(),
+            outcome: exec.outcome,
+            elapsed,
+            stdout: exec.stdout,
+            stderr: exec.stderr,
+            counts: exec.counts,
+            aborted: false,
+            file_durations: exec.file_durations,
+            test_durations: exec.test_durations,
+            worker_startups: Vec::new(),
+            startup_overheads: Vec::new(),
+            collection_samples,
+            junit_xmls: exec.junit_xmls,
+            coverage_files: cov_file.into_iter().collect(),
+        })
+    }
+
+    fn run_single_request(
+        &mut self,
+        worker_label: &str,
+        targets: &[String],
+        junit_path: &Path,
+        cov_file: Option<&Path>,
+        env_overrides: &[(&str, &str)],
+        ctx: &RunContext<'_>,
+    ) -> Result<Option<BatchExecResult>, String> {
+        let config = ctx.config;
+        let inject_junit = config.junit_output.is_some() && !has_junitxml_arg(&config.extra_args);
 
         let mut pytest_args = Vec::with_capacity(
-            self.extra_pytest_args.len() + config.extra_args.len() + files.len() + 1,
+            self.extra_pytest_args.len() + config.extra_args.len() + targets.len() + 1,
         );
         pytest_args.extend(self.extra_pytest_args.iter().cloned());
         if inject_junit {
             pytest_args.push(format!("--junitxml={}", junit_path.display()));
         }
         pytest_args.extend(config.extra_args.iter().cloned());
-        pytest_args.extend(files.iter().cloned());
+        pytest_args.extend(targets.iter().cloned());
 
-        let env_overrides = [("PYTEST_SHARD_ID", "serial"), ("PYTEST_SHARD_COUNT", "1")];
         let req_line = encode_run_request(
             &pytest_args,
             &self.out_path,
             &self.err_path,
-            cov_file.as_deref(),
+            cov_file,
             config.record_timings,
-            &env_overrides,
+            env_overrides,
         );
         if let Err(e) = writeln!(self.stdin, "{req_line}").and_then(|()| self.stdin.flush()) {
             self.child.kill_and_wait();
@@ -570,15 +631,12 @@ impl WarmWorker {
         let done_line = match recv_protocol_line(
             &self.line_rx,
             &mut self.child,
-            &worker_label,
+            worker_label,
             ctx.cancel,
             ctx.abort,
         ) {
             Ok(ProtocolRead::Line(line)) => line,
-            Ok(ProtocolRead::Aborted) => {
-                self.cleanup_after_exit();
-                return Ok(empty_aborted_serial_result());
-            }
+            Ok(ProtocolRead::Aborted) => return Ok(None),
             Ok(ProtocolRead::Eof) => {
                 let _ = self.child.wait();
                 let err_bytes = self
@@ -591,7 +649,7 @@ impl WarmWorker {
                 let err_text = String::from_utf8_lossy(&err_bytes);
                 return Err(format!(
                     "{worker_label} crashed while running `{}`{}",
-                    format_batch_label(files),
+                    format_batch_label(targets),
                     format_stderr_suffix(&err_text)
                 ));
             }
@@ -630,28 +688,14 @@ impl WarmWorker {
 
         let mut file_durations = BTreeMap::new();
         let mut test_durations = BTreeMap::new();
-        let mut collection_samples = Vec::new();
         if outcome == RunOutcome::Passed && config.record_timings {
             record_filtered_durations(
-                files,
+                targets,
                 done.file_durations,
                 done.test_durations,
                 &mut file_durations,
                 &mut test_durations,
             );
-            if had_plugin_payload {
-                let mut new_imports: Vec<String> = serial_affinity_imports
-                    .iter()
-                    .filter(|imp| !self.warmed_imports.contains(imp.as_str()))
-                    .cloned()
-                    .collect();
-                new_imports.sort_unstable();
-                new_imports.dedup();
-                collection_samples.push(CollectionSample {
-                    imports: new_imports,
-                    secs: done.collection_secs,
-                });
-            }
         }
 
         let mut junit_xmls = Vec::new();
@@ -662,33 +706,25 @@ impl WarmWorker {
             }
         }
 
-        let elapsed = start.elapsed();
-        self.shutdown();
-
-        Ok(ShardResult {
-            label: "serial".to_string(),
+        Ok(Some(BatchExecResult {
             outcome,
-            elapsed,
             stdout: combined_stdout,
             stderr: combined_stderr,
             counts: total_counts,
-            aborted: false,
+            had_plugin_payload,
+            collection_secs: done.collection_secs,
             file_durations,
             test_durations,
-            worker_startups: Vec::new(),
-            startup_overheads: Vec::new(),
-            collection_samples,
             junit_xmls,
-            coverage_files: cov_file.into_iter().collect(),
-        })
+        }))
     }
 
-    fn kill_and_cleanup(mut self) {
+    fn kill_and_cleanup(&mut self) {
         self.child.kill_and_wait();
         self.cleanup_after_exit();
     }
 
-    fn cleanup_after_exit(mut self) {
+    fn cleanup_after_exit(&mut self) {
         if let Some(handle) = self.stderr_handle.take() {
             let _ = handle.join();
         }
@@ -697,9 +733,21 @@ impl WarmWorker {
     }
 }
 
-fn empty_aborted_serial_result() -> ShardResult {
+struct BatchExecResult {
+    outcome: RunOutcome,
+    stdout: String,
+    stderr: String,
+    counts: TestCounts,
+    had_plugin_payload: bool,
+    collection_secs: f64,
+    file_durations: BTreeMap<String, f64>,
+    test_durations: BTreeMap<String, f64>,
+    junit_xmls: Vec<String>,
+}
+
+fn empty_aborted_shard_result(label: String) -> ShardResult {
     ShardResult {
-        label: "serial".to_string(),
+        label,
         outcome: RunOutcome::Passed,
         elapsed: Duration::ZERO,
         stdout: String::new(),
@@ -714,6 +762,265 @@ fn empty_aborted_serial_result() -> ShardResult {
         junit_xmls: Vec::new(),
         coverage_files: Vec::new(),
     }
+}
+
+fn spawn_warm_worker(
+    worker_id: usize,
+    worker_count: usize,
+    worker_label: &str,
+    file_prefix: &str,
+    python_cmd: &PythonWorkerCmd,
+    script_path: &Path,
+    ctx: &RunContext<'_>,
+) -> Result<Option<(Box<WarmWorker>, f64)>, String> {
+    let config = ctx.config;
+    let cancel = ctx.cancel;
+    let abort = ctx.abort;
+    let out_path = ctx.temp_dir.join(format!("out-{file_prefix}.txt"));
+    let err_path = ctx.temp_dir.join(format!("err-{file_prefix}.txt"));
+
+    let spawn_start = Instant::now();
+    let mut cmd = Command::new(&python_cmd.program);
+    cmd.args(&python_cmd.prefix_args);
+    cmd.arg("-u");
+    cmd.arg(script_path);
+    cmd.current_dir(&config.root);
+    cmd.env("PYTEST_SHARD_ID", worker_id.to_string());
+    cmd.env("PYTEST_SHARD_COUNT", worker_count.to_string());
+    cmd.env("PYTHONUTF8", "1");
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = ManagedChild::spawn(&mut cmd, worker_label, &python_cmd.program)?;
+
+    let stdin = child
+        .take_stdin()
+        .ok_or_else(|| format!("failed to open stdin pipe for {worker_label}"))?;
+    let stdout = child
+        .take_stdout()
+        .ok_or_else(|| format!("failed to open stdout pipe for {worker_label}"))?;
+    let mut stderr = child.take_stderr();
+
+    let (line_tx, line_rx) = mpsc::channel::<std::io::Result<String>>();
+    let _stdout_reader = thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if line_tx.send(Ok(line)).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = line_tx.send(Err(e));
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut stderr_handle = Some(thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    }));
+
+    // Wait for READY signal from the warm worker.
+    match recv_protocol_line(&line_rx, &mut child, worker_label, cancel, abort)? {
+        ProtocolRead::Line(line) if line.trim() == "READY" => {}
+        ProtocolRead::Aborted => {
+            if let Some(handle) = stderr_handle.take() {
+                let _ = handle.join();
+            }
+            return Ok(None);
+        }
+        ProtocolRead::Line(other) => {
+            child.kill_and_wait();
+            let err_bytes = stderr_handle
+                .take()
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            let err_text = String::from_utf8_lossy(&err_bytes);
+            return Err(format!(
+                "unexpected handshake from {worker_label}: {:?}{}",
+                other.trim(),
+                format_stderr_suffix(&err_text)
+            ));
+        }
+        ProtocolRead::Eof => {
+            let _ = child.wait();
+            let err_bytes = stderr_handle
+                .take()
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            let err_text = String::from_utf8_lossy(&err_bytes);
+            return Err(format!(
+                "{worker_label} exited before becoming ready{}",
+                format_stderr_suffix(&err_text)
+            ));
+        }
+    }
+
+    let startup_secs = spawn_start.elapsed().as_secs_f64();
+    Ok(Some((
+        Box::new(WarmWorker {
+            worker_id,
+            child,
+            stdin,
+            line_rx,
+            stderr_handle,
+            out_path,
+            err_path,
+            extra_pytest_args: python_cmd.extra_pytest_args.clone(),
+            warmed_imports: HashSet::new(),
+        }),
+        startup_secs,
+    )))
+}
+
+fn collect_batch_affinity_imports(
+    targets: &[String],
+    affinity_by_file: Option<&HashMap<&str, &[String]>>,
+) -> (Vec<String>, bool) {
+    let Some(affinity_map) = affinity_by_file else {
+        return (Vec::new(), false);
+    };
+    let mut imports = Vec::new();
+    let mut all_known = !targets.is_empty();
+    for target in targets {
+        if let Some(&imps) = affinity_map.get(target_file_key(target)) {
+            imports.extend(imps.iter().cloned());
+        } else {
+            all_known = false;
+        }
+    }
+    imports.sort_unstable();
+    imports.dedup();
+    (imports, all_known)
+}
+
+/// Run a single static shard inside a persistent warm Python worker process so the
+/// process can be retained and reused for the serial lane after sibling shards finish.
+pub(crate) fn run_static_bucket_warm(
+    bucket_id: usize,
+    total_shards: usize,
+    files: &[String],
+    junit_path: &Path,
+    python_cmd: &PythonWorkerCmd,
+    script_path: &Path,
+    ctx: &RunContext<'_>,
+) -> Result<(ShardResult, Option<WarmWorker>), String> {
+    let label = format!("shard-{bucket_id}");
+    if ctx.cancel.load(Ordering::SeqCst) {
+        return Err("interrupted by signal".to_string());
+    }
+    if ctx.abort.load(Ordering::SeqCst) {
+        return Ok((empty_aborted_shard_result(label), None));
+    }
+
+    let spawn_start = Instant::now();
+    let Some((mut worker, startup_secs)) = spawn_warm_worker(
+        bucket_id,
+        total_shards,
+        &label,
+        &format!("static-{bucket_id}"),
+        python_cmd,
+        script_path,
+        ctx,
+    )?
+    else {
+        return Ok((empty_aborted_shard_result(label), None));
+    };
+
+    if ctx.cancel.load(Ordering::SeqCst) {
+        worker.kill_and_cleanup();
+        return Err("interrupted by signal".to_string());
+    }
+    if ctx.abort.load(Ordering::SeqCst) {
+        worker.shutdown();
+        return Ok((empty_aborted_shard_result(label), None));
+    }
+
+    let cov_file = ctx
+        .config
+        .coverage
+        .as_ref()
+        .map(|_| ctx.temp_dir.join(format!("coverage-{bucket_id}-0")));
+    let exec = match worker.run_single_request(
+        &label,
+        files,
+        junit_path,
+        cov_file.as_deref(),
+        &[],
+        ctx,
+    )? {
+        Some(exec) => exec,
+        None => {
+            worker.cleanup_after_exit();
+            return Ok((empty_aborted_shard_result(label), None));
+        }
+    };
+
+    let (bucket_imports, all_known) = collect_batch_affinity_imports(files, ctx.affinity_by_file);
+    let mut collection_samples = Vec::new();
+    if exec.outcome == RunOutcome::Passed
+        && ctx.config.record_timings
+        && exec.had_plugin_payload
+        && all_known
+    {
+        collection_samples.push(CollectionSample {
+            imports: bucket_imports.clone(),
+            secs: exec.collection_secs,
+        });
+    }
+    // Keep sys.modules warmth across the subsequent serial run even if a test failed.
+    for imp in bucket_imports {
+        worker.warmed_imports.insert(imp);
+    }
+
+    let worker_startups = if exec.outcome == RunOutcome::Passed {
+        vec![startup_secs]
+    } else {
+        Vec::new()
+    };
+
+    let retain_worker = if ctx.config.fail_fast && exec.outcome == RunOutcome::Failed {
+        ctx.abort.store(true, Ordering::SeqCst);
+        false
+    } else {
+        !ctx.abort.load(Ordering::SeqCst)
+    };
+    let retained = if retain_worker {
+        Some(*worker)
+    } else {
+        worker.shutdown();
+        None
+    };
+
+    Ok((
+        ShardResult {
+            label,
+            outcome: exec.outcome,
+            elapsed: spawn_start.elapsed(),
+            stdout: exec.stdout,
+            stderr: exec.stderr,
+            counts: exec.counts,
+            aborted: false,
+            file_durations: exec.file_durations,
+            test_durations: exec.test_durations,
+            worker_startups,
+            startup_overheads: Vec::new(),
+            collection_samples,
+            junit_xmls: exec.junit_xmls,
+            coverage_files: cov_file.into_iter().collect(),
+        },
+        retained,
+    ))
 }
 
 /// Result returned by a single persistent worker thread upon completion.
@@ -895,94 +1202,34 @@ fn run_persistent_worker(
     let inject_junit = config.junit_output.is_some() && !has_junitxml_arg(&config.extra_args);
 
     let spawn_start = Instant::now();
-    let mut cmd = Command::new(&python_cmd.program);
-    cmd.args(&python_cmd.prefix_args);
-    cmd.arg("-u");
-    cmd.arg(script_path);
-    cmd.current_dir(&config.root);
-    cmd.env("PYTEST_SHARD_ID", worker_id.to_string());
-    cmd.env("PYTEST_SHARD_COUNT", worker_count.to_string());
-    cmd.env("PYTHONUTF8", "1");
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let Some((worker, startup_secs)) = spawn_warm_worker(
+        worker_id,
+        worker_count,
+        &worker_label,
+        &format!("w{worker_id}"),
+        python_cmd,
+        script_path,
+        ctx,
+    )?
+    else {
+        return Ok(WorkerRunOutcome {
+            shard: None,
+            failed_files: HashSet::new(),
+            serial_worker: None,
+        });
+    };
+    let WarmWorker {
+        worker_id,
+        mut child,
+        mut stdin,
+        line_rx,
+        mut stderr_handle,
+        out_path,
+        err_path,
+        extra_pytest_args: _,
+        mut warmed_imports,
+    } = *worker;
 
-    let mut child = ManagedChild::spawn(&mut cmd, &worker_label, &python_cmd.program)?;
-
-    let mut stdin = child
-        .take_stdin()
-        .ok_or_else(|| format!("failed to open stdin pipe for {worker_label}"))?;
-    let stdout = child
-        .take_stdout()
-        .ok_or_else(|| format!("failed to open stdout pipe for {worker_label}"))?;
-    let mut stderr = child.take_stderr();
-
-    let (line_tx, line_rx) = mpsc::channel::<std::io::Result<String>>();
-    let _stdout_reader = thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        loop {
-            let mut line = String::new();
-            match reader.read_line(&mut line) {
-                Ok(0) => break,
-                Ok(_) => {
-                    if line_tx.send(Ok(line)).is_err() {
-                        break;
-                    }
-                }
-                Err(e) => {
-                    let _ = line_tx.send(Err(e));
-                    break;
-                }
-            }
-        }
-    });
-
-    let mut stderr_handle = Some(thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut pipe) = stderr {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
-    }));
-
-    // Wait for READY signal from the warm worker.
-    match recv_protocol_line(&line_rx, &mut child, &worker_label, cancel, abort)? {
-        ProtocolRead::Line(line) if line.trim() == "READY" => {}
-        ProtocolRead::Aborted => {
-            return Ok(WorkerRunOutcome {
-                shard: None,
-                failed_files: HashSet::new(),
-                serial_worker: None,
-            });
-        }
-        ProtocolRead::Line(other) => {
-            child.kill_and_wait();
-            let err_bytes = stderr_handle
-                .take()
-                .and_then(|h| h.join().ok())
-                .unwrap_or_default();
-            let err_text = String::from_utf8_lossy(&err_bytes);
-            return Err(format!(
-                "unexpected handshake from {worker_label}: {:?}{}",
-                other.trim(),
-                format_stderr_suffix(&err_text)
-            ));
-        }
-        ProtocolRead::Eof => {
-            let _ = child.wait();
-            let err_bytes = stderr_handle
-                .take()
-                .and_then(|h| h.join().ok())
-                .unwrap_or_default();
-            let err_text = String::from_utf8_lossy(&err_bytes);
-            return Err(format!(
-                "{worker_label} exited before becoming ready{}",
-                format_stderr_suffix(&err_text)
-            ));
-        }
-    }
-
-    let startup_secs = spawn_start.elapsed().as_secs_f64();
     let mut unit_outcomes = Vec::new();
     let mut combined_stdout = String::new();
     let mut combined_stderr = String::new();
@@ -990,10 +1237,7 @@ fn run_persistent_worker(
     let mut file_durations = BTreeMap::new();
     let mut test_durations = BTreeMap::new();
     let mut collection_samples = Vec::new();
-    let mut warmed_imports: HashSet<String> = HashSet::new();
     let mut junit_xmls = Vec::new();
-    let out_path = temp_dir.join(format!("out-w{worker_id}.txt"));
-    let err_path = temp_dir.join(format!("err-w{worker_id}.txt"));
     let worker_cov_file = config
         .coverage
         .as_ref()

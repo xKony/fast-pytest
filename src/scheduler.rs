@@ -732,6 +732,82 @@ impl WorkQueue {
     }
 }
 
+/// Elect a static bucket index to stay warm for the serial lane, preferring the highest
+/// IDF-weighted overlap with `serial_imports` (tie-breaking on overlap count, then lowest
+/// bucket ID). Returns `None` if no non-empty bucket exists.
+pub(crate) fn select_serial_bucket(
+    buckets: &[Bucket],
+    affinity_by_file: Option<&HashMap<&str, &[String]>>,
+    serial_imports: &[String],
+) -> Option<usize> {
+    let serial_set: HashSet<&str> = serial_imports.iter().map(String::as_str).collect();
+
+    let import_weights: HashMap<&str, f64> =
+        if let (Some(affinity_map), false) = (affinity_by_file, serial_set.is_empty()) {
+            let mut doc_freq: HashMap<&str, usize> = HashMap::new();
+            let total_docs = affinity_map.len();
+            for &imps in affinity_map.values() {
+                let mut seen_in_file: HashSet<&str> = HashSet::new();
+                for imp in imps {
+                    let s = imp.as_str();
+                    if serial_set.contains(s) && seen_in_file.insert(s) {
+                        *doc_freq.entry(s).or_insert(0) += 1;
+                    }
+                }
+            }
+            doc_freq
+                .into_iter()
+                .map(|(imp, df)| (imp, import_idf_weight(df, total_docs)))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
+    let mut best: Option<(usize, usize, f64, usize)> = None;
+    for (idx, bucket) in buckets.iter().enumerate() {
+        if bucket.files.is_empty() {
+            continue;
+        }
+        let mut weight_score = 0.0_f64;
+        let mut count_score = 0usize;
+        if let Some(affinity_map) = affinity_by_file {
+            if !serial_set.is_empty() {
+                let mut seen: HashSet<&str> = HashSet::new();
+                for target in &bucket.files {
+                    if let Some(&imps) = affinity_map.get(target_file_key(target)) {
+                        for imp in imps {
+                            let s = imp.as_str();
+                            if serial_set.contains(s) && seen.insert(s) {
+                                weight_score += import_weights.get(s).copied().unwrap_or(0.0);
+                                count_score += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let replace = match best {
+            None => true,
+            Some((_, best_id, best_weight, best_count)) => {
+                match weight_score.total_cmp(&best_weight) {
+                    Ordering::Greater => true,
+                    Ordering::Equal => match count_score.cmp(&best_count) {
+                        Ordering::Greater => true,
+                        Ordering::Equal => bucket.id < best_id,
+                        Ordering::Less => false,
+                    },
+                    Ordering::Less => false,
+                }
+            }
+        };
+        if replace {
+            best = Some((idx, bucket.id, weight_score, count_score));
+        }
+    }
+
+    best.map(|(idx, _, _, _)| idx)
+}
+
 fn intern_str(table: &mut HashMap<String, usize>, value: &str) -> usize {
     if let Some(&id) = table.get(value) {
         return id;
@@ -1690,5 +1766,75 @@ mod tests {
             pandas_entry.total_import_weight,
             helper_entry.total_import_weight
         );
+    }
+
+    fn test_bucket(id: usize, files: &[&str]) -> Bucket {
+        Bucket {
+            id,
+            files: files.iter().map(|s| (*s).to_string()).collect(),
+            estimated_secs: 1.0,
+            import_overhead_secs: 0.0,
+            affinity_groups: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn select_serial_bucket_should_prefer_highest_idf_overlap() {
+        let buckets = vec![
+            test_bucket(0, &["tests/test_common_1.py"]),
+            test_bucket(1, &["tests/test_rare.py"]),
+            test_bucket(2, &["tests/test_common_2.py"]),
+        ];
+        let common = vec!["common".to_string()];
+        let rare = vec!["rare".to_string()];
+        let mut affinity: HashMap<&str, &[String]> = HashMap::new();
+        affinity.insert("tests/test_common_1.py", common.as_slice());
+        affinity.insert("tests/test_common_2.py", common.as_slice());
+        affinity.insert("tests/test_rare.py", rare.as_slice());
+        let serial_imports = vec!["common".to_string(), "rare".to_string()];
+
+        assert_eq!(
+            select_serial_bucket(&buckets, Some(&affinity), &serial_imports),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn select_serial_bucket_should_handle_split_node_ids() {
+        let buckets = vec![
+            test_bucket(0, &["tests/test_numpy.py"]),
+            test_bucket(1, &["tests/test_polars.py::test_a"]),
+        ];
+        let numpy = vec!["numpy".to_string()];
+        let polars = vec!["polars".to_string()];
+        let mut affinity: HashMap<&str, &[String]> = HashMap::new();
+        affinity.insert("tests/test_numpy.py", numpy.as_slice());
+        affinity.insert("tests/test_polars.py", polars.as_slice());
+        let serial_imports = vec!["polars".to_string()];
+
+        assert_eq!(
+            select_serial_bucket(&buckets, Some(&affinity), &serial_imports),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn select_serial_bucket_should_fallback_to_lowest_bucket_id_on_tie() {
+        let buckets = vec![
+            test_bucket(5, &["tests/test_a.py"]),
+            test_bucket(2, &["tests/test_b.py"]),
+        ];
+        let serial_imports = vec!["missing".to_string()];
+
+        assert_eq!(
+            select_serial_bucket(&buckets, None, &serial_imports),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn select_serial_bucket_should_return_none_when_no_non_empty_buckets() {
+        let buckets = vec![test_bucket(0, &[])];
+        assert_eq!(select_serial_bucket(&buckets, None, &[]), None);
     }
 }

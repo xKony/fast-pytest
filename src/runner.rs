@@ -18,10 +18,10 @@ use crate::reports::{
     finalize_coverage, parse_pytest_summary_counts, write_merged_junit_xml, CoverageConfig,
     TestCounts,
 };
-use crate::scheduler::SchedulerMode;
+use crate::scheduler::{select_serial_bucket, SchedulerMode};
 use crate::worker::{
     parse_timing_payload_json, record_filtered_durations, resolve_python_worker_cmd,
-    run_dynamic_pool, write_worker_script, PythonWorkerCmd, WarmWorker,
+    run_dynamic_pool, run_static_bucket_warm, write_worker_script, PythonWorkerCmd, WarmWorker,
 };
 
 /// Outcome of checking whether dynamic work-stealing can run for a plan and pytest command.
@@ -462,15 +462,44 @@ where
                 Gui,
             }
 
+            let serial_bucket_idx = if !plan.serial_files.is_empty() && ctx.static_plugin.is_some()
+            {
+                select_serial_bucket(
+                    &plan.parallel_buckets,
+                    ctx.affinity_by_file,
+                    &plan.serial_affinity_imports,
+                )
+            } else {
+                None
+            };
+
             let mut first_err: Option<String> = None;
             thread::scope(|s| {
-                let (tx, rx) = mpsc::channel::<(LaneId, Result<ShardResult, String>)>();
+                let (tx, rx) =
+                    mpsc::channel::<(LaneId, Result<(ShardResult, Option<WarmWorker>), String>)>();
                 let ctx_ref = &ctx;
 
                 for (bucket_idx, bucket) in plan.parallel_buckets.iter().enumerate() {
                     let tx_clone = tx.clone();
+                    let keep_warm = serial_bucket_idx == Some(bucket_idx);
                     s.spawn(move || {
-                        let res = run_bucket(bucket, lane_count, ctx_ref);
+                        let res = if let (true, Some(plugin)) = (keep_warm, &ctx_ref.static_plugin)
+                        {
+                            let junit_path = ctx_ref
+                                .temp_dir
+                                .join(format!("junit-shard-{}.xml", bucket.id));
+                            run_static_bucket_warm(
+                                bucket.id,
+                                lane_count,
+                                &bucket.files,
+                                &junit_path,
+                                plugin.python_cmd,
+                                plugin.script_path,
+                                ctx_ref,
+                            )
+                        } else {
+                            run_bucket(bucket, lane_count, ctx_ref).map(|sr| (sr, None))
+                        };
                         let _ = tx_clone.send((LaneId::Bucket(bucket_idx), res));
                     });
                 }
@@ -485,7 +514,8 @@ where
                             &plan.gui_files,
                             &gui_junit,
                             ctx_ref,
-                        );
+                        )
+                        .map(|sr| (sr, None));
                         let _ = tx_clone.send((LaneId::Gui, res));
                     });
                 }
@@ -498,8 +528,21 @@ where
                         }
                         LaneId::Gui => plan.gui_files.as_slice(),
                     };
+                    let shard_res = match res {
+                        Ok((sr, maybe_worker)) => {
+                            if let Some(worker) = maybe_worker {
+                                if first_err.is_some() || ctx.abort.load(Ordering::SeqCst) {
+                                    worker.shutdown();
+                                } else if let Some(prev) = serial_worker.replace(worker) {
+                                    prev.shutdown();
+                                }
+                            }
+                            Ok(sr)
+                        }
+                        Err(err) => Err(err),
+                    };
                     record_lane_result(
-                        res,
+                        shard_res,
                         targets,
                         &mut acc,
                         &ctx,
@@ -510,6 +553,9 @@ where
             });
 
             if let Some(err) = first_err {
+                if let Some(worker) = serial_worker.take() {
+                    worker.shutdown();
+                }
                 return Err(err);
             }
         }
@@ -2063,8 +2109,7 @@ def main(args, plugins=None):
         assert_eq!(summary.collection_samples[0].imports, vec!["pandas"]);
     }
 
-    #[test]
-    fn run_plan_dynamic_should_reuse_best_matching_warm_worker_for_serial_lane() {
+    fn run_warm_serial_handoff_fixture(scheduler: SchedulerMode) -> (RunSummary, String, String) {
         let python = find_test_python();
         let tmp = TempDir::create().expect("create temp dir");
         let stub_pytest = r#"import json
@@ -2176,21 +2221,28 @@ def main(args, plugins=None):
             junit_output: None,
             coverage: None,
             fail_fast: false,
-            scheduler: SchedulerMode::Dynamic,
+            scheduler,
         };
         let cancel = AtomicBool::new(false);
 
         let summary = run_plan_with_options(&plan, &config, MAX_CMDLINE_LEN, &cancel, None, |_| {})
-            .expect("dynamic run with warm serial handoff");
-
-        assert_eq!(summary.outcome, RunOutcome::Passed);
-        assert_eq!(summary.counts.passed, 4);
-        assert_eq!(summary.worker_startups.len(), 2);
+            .expect("run with warm serial handoff");
 
         let polars_pid = fs::read_to_string(tmp.path().join("events/done-test_polars_1.txt"))
             .expect("polars worker pid");
         let serial_json =
             fs::read_to_string(tmp.path().join("serial_record.json")).expect("serial record");
+        (summary, polars_pid, serial_json)
+    }
+
+    #[test]
+    fn run_plan_dynamic_should_reuse_best_matching_warm_worker_for_serial_lane() {
+        let (summary, polars_pid, serial_json) =
+            run_warm_serial_handoff_fixture(SchedulerMode::Dynamic);
+
+        assert_eq!(summary.outcome, RunOutcome::Passed);
+        assert_eq!(summary.counts.passed, 4);
+        assert_eq!(summary.worker_startups.len(), 2);
         assert!(
             serial_json.contains(&format!("\"pid\": {polars_pid}")),
             "expected serial to reuse polars worker pid {polars_pid}, got {serial_json}"
@@ -2208,6 +2260,43 @@ def main(args, plugins=None):
                 && serial_json.contains("done-test_polars_1.txt")
                 && serial_json.contains("done-test_polars_2.txt"),
             "all parallel units must finish before serial starts: {serial_json}"
+        );
+        assert!(
+            summary
+                .collection_samples
+                .iter()
+                .any(|s| s.imports == vec!["sqlalchemy"]),
+            "warm serial lane must emit only uncached serial imports: {:?}",
+            summary.collection_samples
+        );
+    }
+
+    #[test]
+    fn run_plan_static_should_reuse_best_matching_shard_worker_for_serial_lane() {
+        let (summary, polars_pid, serial_json) =
+            run_warm_serial_handoff_fixture(SchedulerMode::Static);
+
+        assert_eq!(summary.outcome, RunOutcome::Passed);
+        assert_eq!(summary.counts.passed, 4);
+        assert_eq!(summary.worker_startups.len(), 1);
+        assert_eq!(summary.startup_overheads.len(), 1);
+        assert!(
+            serial_json.contains(&format!("\"pid\": {polars_pid}")),
+            "expected serial to reuse polars shard pid {polars_pid}, got {serial_json}"
+        );
+        assert!(
+            serial_json.contains("\"shard_id\": \"serial\""),
+            "got {serial_json}"
+        );
+        assert!(
+            serial_json.contains("\"shard_count\": \"1\""),
+            "got {serial_json}"
+        );
+        assert!(
+            serial_json.contains("done-test_numpy.txt")
+                && serial_json.contains("done-test_polars_1.txt")
+                && serial_json.contains("done-test_polars_2.txt"),
+            "all parallel shards must finish before serial starts: {serial_json}"
         );
         assert!(
             summary
