@@ -143,7 +143,7 @@ pub fn discover_changed_tests(
     })?;
 
     let analyzed = map_maybe_parallel(&candidates, PARALLEL_READ_THRESHOLD, |cand| {
-        let src = read_python_source(&cand.path).ok()?;
+        let src = read_python_source(&cand.path)?;
         let pattern_serial = cand.is_test_in_scope
             && serial_patterns
                 .iter()
@@ -169,13 +169,13 @@ pub fn discover_changed_tests(
             }
         }
 
-        Some((cand, analysis, direct_hits, dir_hits))
+        Ok::<_, String>((cand, analysis, direct_hits, dir_hits))
     });
 
     let mut local_module_imports: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut pending_test_targets: Vec<(String, BTreeSet<String>)> = Vec::new();
-    for entry in analyzed.into_iter().flatten() {
-        let (cand, analysis, direct_hits, dir_hits) = entry;
+    for entry in analyzed {
+        let (cand, analysis, direct_hits, dir_hits) = entry?;
         if cand.is_conftest && analysis.blocks_conftest_split {
             if let Some(dir) = Path::new(&cand.key).parent() {
                 blocked_conftest_dirs.insert(normalize_rel_path(dir));
@@ -1410,5 +1410,74 @@ mod tests {
         assert_eq!(tests[0].key, "tests/test_ref.py");
         assert!(tests[0].affinity_imports.contains("openpyxl"));
         assert!(!tests[0].affinity_imports.contains("polars"));
+    }
+
+    #[test]
+    fn discover_changed_tests_should_propagate_file_read_errors() {
+        let repo = crate::process::TempDir::create().expect("create temp repo");
+        let repo_root = repo.path().to_path_buf();
+
+        let run_git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(&repo_root)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.name", "Test User"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+
+        fs::create_dir_all(repo_root.join("tests")).unwrap();
+        let conftest_path = repo_root.join("tests/conftest.py");
+        let test_path = repo_root.join("tests/test_sample.py");
+        fs::write(&conftest_path, "import pytest\n").unwrap();
+        fs::write(&test_path, "def test_ok(): pass\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        fs::write(&test_path, "def test_ok(): pass\n# changed\n").unwrap();
+
+        let cache_file = repo_root.join(".fast-pytest-cache.json");
+
+        #[cfg(windows)]
+        let _lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&conftest_path)
+                .expect("open conftest with exclusive lock")
+        };
+
+        #[cfg(unix)]
+        let restore_perms = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&conftest_path, fs::Permissions::from_mode(0o000))
+                .expect("chmod 000 conftest");
+            // Root ignores 0o000 permissions, so skip assertion if still readable.
+            if fs::read(&conftest_path).is_ok() {
+                let _ = fs::set_permissions(&conftest_path, fs::Permissions::from_mode(0o644));
+                return;
+            }
+            true
+        };
+
+        let result = discover_changed_tests(&repo_root, &[], &[], None, &cache_file);
+
+        #[cfg(unix)]
+        if restore_perms {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&conftest_path, fs::Permissions::from_mode(0o644));
+        }
+
+        let err = result.expect_err("read error on conftest.py must be propagated");
+        assert!(
+            err.contains("failed to read") && err.contains("conftest.py"),
+            "unexpected error: {err}"
+        );
     }
 }
