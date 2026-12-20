@@ -21,6 +21,7 @@ pub struct TestCounts {
     pub xpassed: usize,
     pub deselected: usize,
     pub rerun: usize,
+    pub subtests_passed: usize,
 }
 
 impl TestCounts {
@@ -33,6 +34,7 @@ impl TestCounts {
         self.xpassed += other.xpassed;
         self.deselected += other.deselected;
         self.rerun += other.rerun;
+        self.subtests_passed += other.subtests_passed;
     }
 
     /// Format a compact pytest-style breakdown, e.g. `"1 failed, 99 passed, 2 skipped"`.
@@ -62,6 +64,14 @@ impl TestCounts {
         }
         if self.rerun > 0 {
             parts.push(format!("{} rerun", self.rerun));
+        }
+        if self.subtests_passed > 0 {
+            let label = if self.subtests_passed == 1 {
+                "subtest passed"
+            } else {
+                "subtests passed"
+            };
+            parts.push(format!("{} {label}", self.subtests_passed));
         }
         if parts.is_empty() {
             None
@@ -126,49 +136,73 @@ pub fn parse_pytest_summary_counts(stdout: &str) -> TestCounts {
                 break;
             }
             let mut parts = seg.split_whitespace();
-            let (Some(num_str), Some(label), None) = (parts.next(), parts.next(), parts.next())
-            else {
+            let (Some(num_str), Some(label1)) = (parts.next(), parts.next()) else {
                 all_valid = false;
                 break;
             };
+            let label2 = parts.next();
+            if parts.next().is_some() {
+                all_valid = false;
+                break;
+            }
             let Ok(n) = num_str.parse::<usize>() else {
                 all_valid = false;
                 break;
             };
-            match label {
-                "passed" => {
+            match (label1, label2) {
+                ("passed", None) => {
                     line_counts.passed += n;
                     matched_any = true;
                 }
-                "failed" => {
+                ("failed", None) => {
                     line_counts.failed += n;
                     matched_any = true;
                 }
-                "error" | "errors" => {
+                ("error" | "errors", None) => {
                     line_counts.errors += n;
                     matched_any = true;
                 }
-                "skipped" => {
+                ("skipped", None) => {
                     line_counts.skipped += n;
                     matched_any = true;
                 }
-                "xfailed" => {
+                ("xfailed", None) => {
                     line_counts.xfailed += n;
                     matched_any = true;
                 }
-                "xpassed" => {
+                ("xpassed", None) => {
                     line_counts.xpassed += n;
                     matched_any = true;
                 }
-                "deselected" => {
+                ("deselected", None) => {
                     line_counts.deselected += n;
                     matched_any = true;
                 }
-                "rerun" => {
+                ("rerun", None) => {
                     line_counts.rerun += n;
                     matched_any = true;
                 }
-                "warning" | "warnings" | "subtests" => {
+                ("subtest" | "subtests", Some("passed")) => {
+                    line_counts.subtests_passed += n;
+                    matched_any = true;
+                }
+                ("subtest" | "subtests", Some("failed")) => {
+                    line_counts.failed += n;
+                    matched_any = true;
+                }
+                ("subtest" | "subtests", Some("skipped")) => {
+                    line_counts.skipped += n;
+                    matched_any = true;
+                }
+                ("subtest" | "subtests", Some("xfailed")) => {
+                    line_counts.xfailed += n;
+                    matched_any = true;
+                }
+                ("subtest" | "subtests", Some("xpassed")) => {
+                    line_counts.xpassed += n;
+                    matched_any = true;
+                }
+                ("warning" | "warnings" | "subtest" | "subtests", None) => {
                     matched_any = true;
                 }
                 _ => {
@@ -1079,6 +1113,26 @@ tests/test_b.py .F
         assert_eq!(
             counts.format_summary().as_deref(),
             Some("1 failed, 1 error, 11 passed, 1 skipped, 1 xfailed, 1 xpassed, 3 deselected")
+        );
+    }
+
+    #[test]
+    fn parse_pytest_summary_counts_should_parse_pytest9_subtests_separately() {
+        let out = "=== 779 passed, 21217 subtests passed in 33.05s ===\n";
+        let counts = parse_pytest_summary_counts(out);
+        assert_eq!(counts.passed, 779);
+        assert_eq!(counts.subtests_passed, 21217);
+        assert_eq!(
+            counts.format_summary().as_deref(),
+            Some("779 passed, 21217 subtests passed")
+        );
+
+        let singular = parse_pytest_summary_counts("1 passed, 1 subtest passed in 0.12s\n");
+        assert_eq!(singular.passed, 1);
+        assert_eq!(singular.subtests_passed, 1);
+        assert_eq!(
+            singular.format_summary().as_deref(),
+            Some("1 passed, 1 subtest passed")
         );
     }
 
