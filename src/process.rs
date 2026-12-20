@@ -571,10 +571,14 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn run_child_cancellable_should_terminate_grandchild_in_job_object_on_abort() {
+        use std::time::Instant;
+
+        const PID_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
         let dir = TempDir::create().expect("create temp dir");
         let pid_file = dir.path().join("grandchild.pid");
         let script = format!(
-            "$p = Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 30' -NoNewWindow -PassThru; Set-Content -Path '{}' -Value $p.Id; Start-Sleep -Seconds 30",
+            "$p = Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 60' -NoNewWindow -PassThru; Set-Content -Path '{}' -Value $p.Id; Start-Sleep -Seconds 60",
             pid_file.display().to_string().replace('\'', "''")
         );
 
@@ -583,19 +587,23 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let abort = Arc::new(AtomicBool::new(false));
         let abort_trigger = Arc::clone(&abort);
+        let stop_watch = Arc::new(AtomicBool::new(false));
+        let stop_watch_flag = Arc::clone(&stop_watch);
 
         let pid_wait = pid_file.clone();
-        let watcher = thread::spawn(move || {
-            for _ in 0..200 {
+        let watcher = thread::spawn(move || -> Option<u32> {
+            let deadline = Instant::now() + PID_WAIT_TIMEOUT;
+            while Instant::now() < deadline && !stop_watch_flag.load(Ordering::SeqCst) {
                 if let Ok(content) = fs::read_to_string(&pid_wait) {
-                    if content.trim().parse::<u32>().is_ok() {
+                    if let Ok(pid) = content.trim().parse::<u32>() {
                         abort_trigger.store(true, Ordering::SeqCst);
-                        return;
+                        return Some(pid);
                     }
                 }
                 thread::sleep(Duration::from_millis(25));
             }
             abort_trigger.store(true, Ordering::SeqCst);
+            None
         });
 
         let result = run_child_cancellable(
@@ -606,14 +614,16 @@ mod tests {
             &abort,
         )
         .expect("spawn should succeed");
-        watcher.join().expect("watcher join");
+        stop_watch.store(true, Ordering::SeqCst);
+        let observed_pid = watcher.join().expect("watcher join");
+        let grandchild_pid = observed_pid.unwrap_or_else(|| {
+            panic!(
+                "timed out after {PID_WAIT_TIMEOUT:?} waiting for grandchild pid file at {}",
+                pid_file.display()
+            )
+        });
         assert!(result.is_none(), "expected abort to stop child");
 
-        let grandchild_pid: u32 = fs::read_to_string(&pid_file)
-            .expect("grandchild pid file should exist")
-            .trim()
-            .parse()
-            .expect("valid grandchild pid");
         assert!(
             !windows_process_is_alive(grandchild_pid),
             "grandchild process {grandchild_pid} should be terminated with its parent"
