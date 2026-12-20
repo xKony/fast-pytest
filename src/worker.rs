@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use crate::cache::{target_file_key, CollectionSample, FlatJsonParser};
 use crate::planner::WorkUnit;
 use crate::process::{append_output, ManagedChild};
+use crate::progress::{LiveCounts, ProgressReporter};
 use crate::reports::{parse_pytest_summary_counts, TestCounts};
 use crate::runner::{has_junitxml_arg, PytestCmd, RunContext, RunOutcome, ShardResult};
 use crate::scheduler::WorkQueue;
@@ -137,9 +138,11 @@ def _filter_ignored_args(session) -> None:
 
 
 class _TimingPlugin:
-    def __init__(self, record_timings: bool) -> None:
+    def __init__(self, record_timings: bool, progress_out=None) -> None:
         self.entered = False
         self.record_timings = record_timings
+        self._progress_out = progress_out
+        self._last_progress_ts = 0.0
         self.counts = {
             "passed": 0,
             "failed": 0,
@@ -218,6 +221,25 @@ class _TimingPlugin:
             if outcome == "failed":
                 self.counts["errors"] += 1
 
+        if self._progress_out is not None and not is_subtest:
+            should_emit = (
+                when == "call"
+                or (when in ("setup", "teardown") and outcome in ("failed", "skipped"))
+            )
+            if should_emit:
+                now = time.monotonic()
+                if outcome == "failed" or (now - self._last_progress_ts) >= 0.1:
+                    self._last_progress_ts = now
+                    nodeid = str(getattr(report, "nodeid", "")).replace("\r", " ").replace("\n", " ")
+                    c = self.counts
+                    try:
+                        self._progress_out.write(
+                            f"PROG {c['passed']} {c['failed']} {c['errors']} {c['skipped']} {nodeid}\n"
+                        )
+                        self._progress_out.flush()
+                    except Exception:
+                        self._progress_out = None
+
     def pytest_sessionfinish(self, session, exitstatus) -> None:
         if self._collect_start is not None:
             self.collection_secs = max(0.0, time.monotonic() - self._collect_start)
@@ -232,8 +254,8 @@ class _TimingPlugin:
         }
 
 
-def _invoke_pytest(pytest_mod, args, record_timings: bool, err_stream=None):
-    plugin = _TimingPlugin(record_timings=record_timings)
+def _invoke_pytest(pytest_mod, args, record_timings: bool, err_stream=None, progress_out=None):
+    plugin = _TimingPlugin(record_timings=record_timings, progress_out=progress_out)
     plugin_used = True
     exit_code = 1
     try:
@@ -370,7 +392,11 @@ def _main() -> None:
                 sys.stderr = persistent_err
                 sys.__stderr__ = persistent_err
                 exit_code, active_plugin = _invoke_pytest(
-                    pytest, args, record_timings, err_stream=persistent_err
+                    pytest,
+                    args,
+                    record_timings,
+                    err_stream=persistent_err,
+                    progress_out=proto_out,
                 )
             finally:
                 for stream in (sys.stdout, sys.stderr, persistent_out, persistent_err):
@@ -651,6 +677,9 @@ impl WarmWorker {
         }
 
         let elapsed = start.elapsed();
+        if let Some(p) = ctx.progress {
+            p.worker_finish_task(&worker_label, 0, LiveCounts::from_test_counts(&exec.counts));
+        }
         self.shutdown();
 
         Ok(ShardResult {
@@ -693,6 +722,9 @@ impl WarmWorker {
         pytest_args.extend(config.extra_args.iter().cloned());
         pytest_args.extend(targets.iter().cloned());
 
+        if let Some(p) = ctx.progress {
+            p.worker_start_task(worker_label, &format_batch_label(targets));
+        }
         let req_line = encode_run_request(
             &pytest_args,
             &self.out_path,
@@ -717,12 +749,13 @@ impl WarmWorker {
             ));
         }
 
-        let done_line = match recv_protocol_line(
+        let done_line = match recv_done_line(
             &self.line_rx,
             &mut self.child,
             worker_label,
             ctx.cancel,
             ctx.abort,
+            ctx.progress,
         ) {
             Ok(ProtocolRead::Line(line)) => line,
             Ok(ProtocolRead::Aborted) => return Ok(None),
@@ -956,6 +989,9 @@ fn spawn_warm_worker(
     }
 
     let startup_secs = spawn_start.elapsed().as_secs_f64();
+    if let Some(p) = ctx.progress {
+        p.worker_ready();
+    }
     Ok(Some((
         Box::new(WarmWorker {
             worker_id,
@@ -1077,6 +1113,9 @@ pub(crate) fn run_static_bucket_warm(
     } else {
         Vec::new()
     };
+    if let Some(p) = ctx.progress {
+        p.worker_finish_task(&label, 1, LiveCounts::from_test_counts(&exec.counts));
+    }
 
     let retain_worker = if ctx.config.fail_fast && exec.outcome == RunOutcome::Failed {
         ctx.abort.store(true, Ordering::SeqCst);
@@ -1426,6 +1465,9 @@ fn run_persistent_worker(
         pytest_args.extend(config.extra_args.iter().cloned());
         pytest_args.extend(batch_targets.iter().cloned());
 
+        if let Some(p) = ctx.progress {
+            p.worker_start_task(&worker_label, &format_batch_label(&batch_targets));
+        }
         let req_line = encode_run_request(
             &pytest_args,
             &out_path,
@@ -1448,8 +1490,14 @@ fn run_persistent_worker(
             ));
         }
 
-        let done_line = match recv_protocol_line(&line_rx, &mut child, &worker_label, cancel, abort)
-        {
+        let done_line = match recv_done_line(
+            &line_rx,
+            &mut child,
+            &worker_label,
+            cancel,
+            abort,
+            ctx.progress,
+        ) {
             Ok(ProtocolRead::Line(line)) => line,
             Ok(ProtocolRead::Aborted) => {
                 mark_failed_batch(&mut failed_files, &batch_targets);
@@ -1498,10 +1546,20 @@ fn run_persistent_worker(
         }
 
         let had_plugin_payload = done.counts.is_some();
-        if let Some(counts) = done.counts {
-            total_counts.merge(&counts);
+        let batch_counts = if let Some(counts) = done.counts {
+            counts
         } else if let Some(ref out_str) = batch_stdout {
-            total_counts.merge(&parse_pytest_summary_counts(out_str));
+            parse_pytest_summary_counts(out_str)
+        } else {
+            TestCounts::default()
+        };
+        total_counts.merge(&batch_counts);
+        if let Some(p) = ctx.progress {
+            p.worker_finish_task(
+                &worker_label,
+                batch_targets.len(),
+                LiveCounts::from_test_counts(&batch_counts),
+            );
         }
 
         if unit_outcome != RunOutcome::Passed {
@@ -1627,6 +1685,46 @@ fn run_persistent_worker(
         failed_files,
         serial_worker,
     })
+}
+
+fn recv_done_line(
+    rx: &mpsc::Receiver<std::io::Result<String>>,
+    child: &mut ManagedChild,
+    label: &str,
+    cancel: &AtomicBool,
+    abort: &AtomicBool,
+    progress: Option<&ProgressReporter>,
+) -> Result<ProtocolRead, String> {
+    loop {
+        match recv_protocol_line(rx, child, label, cancel, abort)? {
+            ProtocolRead::Line(line) => {
+                if let Some((counts, nodeid)) = parse_prog_line(&line) {
+                    if let Some(p) = progress {
+                        p.worker_update_live(label, counts, nodeid);
+                    }
+                    continue;
+                }
+                return Ok(ProtocolRead::Line(line));
+            }
+            other => return Ok(other),
+        }
+    }
+}
+
+fn parse_prog_line(line: &str) -> Option<(LiveCounts, &str)> {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let rest = trimmed.strip_prefix("PROG ")?;
+    let (p_tok, rest) = split_next_token(rest);
+    let (f_tok, rest) = split_next_token(rest);
+    let (e_tok, rest) = split_next_token(rest);
+    let (s_tok, nodeid) = split_next_token(rest);
+    let counts = LiveCounts {
+        passed: p_tok.parse().ok()?,
+        failed: f_tok.parse().ok()?,
+        errors: e_tok.parse().ok()?,
+        skipped: s_tok.parse().ok()?,
+    };
+    Some((counts, nodeid.trim()))
 }
 
 fn recv_protocol_line(
@@ -2122,5 +2220,29 @@ mod tests {
             read_worker_output(&crlf_file, None).as_deref(),
             Some("line1\nline2\nline3\n")
         );
+    }
+
+    #[test]
+    fn parse_prog_line_should_extract_live_counts_and_nodeid() {
+        let (counts, nodeid) =
+            parse_prog_line("PROG 12 1 0 2 tests/test_meta.py::TestMeta::test_fit\n")
+                .expect("valid PROG line");
+        assert_eq!(
+            counts,
+            LiveCounts {
+                passed: 12,
+                failed: 1,
+                errors: 0,
+                skipped: 2,
+            }
+        );
+        assert_eq!(nodeid, "tests/test_meta.py::TestMeta::test_fit");
+
+        let (counts_no_node, empty_node) = parse_prog_line("PROG 3 0 0 0\r\n").expect("no nodeid");
+        assert_eq!(counts_no_node.passed, 3);
+        assert_eq!(empty_node, "");
+
+        assert!(parse_prog_line("DONE 0 0.5\n").is_none());
+        assert!(parse_prog_line("PROG bad 0 0 0 x\n").is_none());
     }
 }
