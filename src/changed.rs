@@ -184,7 +184,7 @@ pub fn discover_changed_tests_with_cached_pyproject(
     // Split/serial/fixture analysis and transitive affinity expansion run in Phase 2 exclusively
     // for the selected affected tests.
     let analyzed = map_maybe_parallel(&candidates, PARALLEL_READ_THRESHOLD, |cand| {
-        let src = read_python_source(&cand.path).ok()?;
+        let src = read_python_source(&cand.path)?;
         let import_targets = extract_import_targets(&src, &cand.key);
 
         let mut direct_hits = Vec::new();
@@ -215,15 +215,13 @@ pub fn discover_changed_tests_with_cached_pyproject(
             }
         }
 
-        Some((import_targets, direct_hits, dir_hits))
+        Ok::<_, String>((import_targets, direct_hits, dir_hits))
     });
 
     let mut all_test_ids: Vec<usize> = Vec::new();
     let mut test_paths: HashMap<usize, PathBuf> = HashMap::new();
     for (cand, entry) in candidates.into_iter().zip(analyzed) {
-        let Some((import_targets, direct_hits, dir_hits)) = entry else {
-            continue;
-        };
+        let (import_targets, direct_hits, dir_hits) = entry?;
         let is_test_in_scope = cand.is_test_in_scope;
         let path = cand.path;
         let file_id = interner.intern(cand.key);
@@ -296,12 +294,13 @@ pub fn discover_changed_tests_with_cached_pyproject(
         &ancestor_conftests,
         PARALLEL_READ_THRESHOLD,
         |(norm_dir, path)| {
-            let src = read_python_source(path).ok()?;
-            Some((norm_dir.as_str(), has_conftest_split_blocking_scope(&src)))
+            let src = read_python_source(path)?;
+            Ok::<_, String>((norm_dir.as_str(), has_conftest_split_blocking_scope(&src)))
         },
     );
     let mut blocked_conftest_dirs: BTreeSet<String> = BTreeSet::new();
-    for (norm_dir, blocks) in conftest_checks.into_iter().flatten() {
+    for entry in conftest_checks {
+        let (norm_dir, blocks) = entry?;
         if blocks {
             blocked_conftest_dirs.insert(norm_dir.to_string());
         }
@@ -309,12 +308,12 @@ pub fn discover_changed_tests_with_cached_pyproject(
 
     let selected_analyzed =
         map_maybe_parallel(&selected_entries, PARALLEL_READ_THRESHOLD, |(key, path)| {
-            let src = read_python_source(path).ok()?;
+            let src = read_python_source(path)?;
             let pattern_serial = serial_patterns.iter().any(|pat| wildcard_match(pat, key));
             let analysis = analyze_python_source(&src, key, pattern_serial);
             let conftest_dir = find_nearest_conftest(key, &conftest_dirs);
             let split_safe = analysis.split_safe && !has_ancestor_in(key, &blocked_conftest_dirs);
-            Some((
+            Ok::<_, String>((
                 TestFile {
                     key: key.clone(),
                     affinity_imports: BTreeSet::new(),
@@ -331,7 +330,8 @@ pub fn discover_changed_tests_with_cached_pyproject(
 
     let mut resolver = LocalModuleResolver::new(root);
     let mut results = Vec::with_capacity(selected_analyzed.len());
-    for (mut test, import_targets) in selected_analyzed.into_iter().flatten() {
+    for entry in selected_analyzed {
+        let (mut test, import_targets) = entry?;
         let (affinity_imports, gui_imports) =
             expand_affinity_and_gui_imports(&import_targets, |target| resolver.lookup(target));
         test.affinity_imports = affinity_imports;
@@ -1434,5 +1434,74 @@ mod tests {
         assert_eq!(tests[0].key, "tests/test_ref.py");
         assert!(tests[0].affinity_imports.contains("openpyxl"));
         assert!(!tests[0].affinity_imports.contains("polars"));
+    }
+
+    #[test]
+    fn discover_changed_tests_should_propagate_file_read_errors() {
+        let repo = crate::process::TempDir::create().expect("create temp repo");
+        let repo_root = repo.path().to_path_buf();
+
+        let run_git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(&repo_root)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.name", "Test User"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+
+        fs::create_dir_all(repo_root.join("tests")).unwrap();
+        let conftest_path = repo_root.join("tests/conftest.py");
+        let test_path = repo_root.join("tests/test_sample.py");
+        fs::write(&conftest_path, "import pytest\n").unwrap();
+        fs::write(&test_path, "def test_ok(): pass\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        fs::write(&test_path, "def test_ok(): pass\n# changed\n").unwrap();
+
+        let cache_file = repo_root.join(".fast-pytest-cache.json");
+
+        #[cfg(windows)]
+        let _lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&conftest_path)
+                .expect("open conftest with exclusive lock")
+        };
+
+        #[cfg(unix)]
+        let restore_perms = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&conftest_path, fs::Permissions::from_mode(0o000))
+                .expect("chmod 000 conftest");
+            // Root ignores 0o000 permissions, so skip assertion if still readable.
+            if fs::read(&conftest_path).is_ok() {
+                let _ = fs::set_permissions(&conftest_path, fs::Permissions::from_mode(0o644));
+                return;
+            }
+            true
+        };
+
+        let result = discover_changed_tests(&repo_root, &[], &[], None, &cache_file);
+
+        #[cfg(unix)]
+        if restore_perms {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&conftest_path, fs::Permissions::from_mode(0o644));
+        }
+
+        let err = result.expect_err("read error on conftest.py must be propagated");
+        assert!(
+            err.contains("failed to read") && err.contains("conftest.py"),
+            "unexpected error: {err}"
+        );
     }
 }
