@@ -298,7 +298,11 @@ def _main() -> None:
 
             elapsed = time.monotonic() - t0
             if active_plugin is not None:
-                payload = json.dumps(active_plugin.to_payload(), separators=(",", ":"))
+                payload = json.dumps(
+                    active_plugin.to_payload(),
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                )
                 proto_out.write(f"DONE {exit_code} {elapsed:.6f} {payload}\n")
             else:
                 proto_out.write(f"DONE {exit_code} {elapsed:.6f}\n")
@@ -329,7 +333,11 @@ def _run_oneshot(argv) -> int:
 
     exit_code, active_plugin = _invoke_pytest(pytest, args, record_timings)
     if active_plugin is not None:
-        payload = json.dumps(active_plugin.to_payload(), separators=(",", ":"))
+        payload = json.dumps(
+            active_plugin.to_payload(),
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
         try:
             with open(summary_path, "w", encoding="utf-8") as fh:
                 fh.write(payload)

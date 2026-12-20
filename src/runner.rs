@@ -7,7 +7,9 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::cache::{parse_junit_durations, target_file_key, CollectionSample, TimingCache};
+use crate::cache::{
+    parse_junit_durations, scan_pytest_short_flags, target_file_key, CollectionSample, TimingCache,
+};
 use crate::planner::{Bucket, ExecutionPlan};
 use crate::process::{
     append_output, cancel_flag, install_signal_handler, run_child_cancellable, TempDir,
@@ -614,15 +616,29 @@ pub fn has_junitxml_arg(extra_args: &[String]) -> bool {
     })
 }
 
-/// Returns true if pytest `extra_args` request fail-fast behavior (`-x`, `--exitfirst`,
-/// or `--maxfail=1` / `--maxfail 1`).
+/// Returns true if pytest `extra_args` request fail-fast behavior (`-x`, bundled short
+/// flags such as `-qx`, `--exitfirst`, or `--maxfail=1` / `--maxfail 1`).
 pub fn has_fail_fast_flag(extra_args: &[String]) -> bool {
     let mut iter = extra_args.iter();
     while let Some(arg) = iter.next() {
-        match arg.as_str() {
+        let s = arg.as_str();
+        match s {
+            "--" => break,
             "-x" | "--exitfirst" | "--maxfail=1" => return true,
-            "--maxfail" if iter.next().map(String::as_str) == Some("1") => return true,
-            _ => {}
+            "--maxfail" => {
+                if iter.next().map(String::as_str) == Some("1") {
+                    return true;
+                }
+            }
+            _ => {
+                let scan = scan_pytest_short_flags(s);
+                if scan.has_fail_fast {
+                    return true;
+                }
+                if scan.consumes_next {
+                    iter.next();
+                }
+            }
         }
     }
     false
@@ -1278,11 +1294,22 @@ exit "$EXIT_CODE"
     fn has_fail_fast_flag_should_detect_exitfirst_and_maxfail_one() {
         let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
         assert!(has_fail_fast_flag(&to_vec(&["-x"])));
+        assert!(has_fail_fast_flag(&to_vec(&["-qx"])));
+        assert!(has_fail_fast_flag(&to_vec(&["-qxs"])));
+        assert!(has_fail_fast_flag(&to_vec(&["-o", "addopts=-q", "-qx"])));
         assert!(has_fail_fast_flag(&to_vec(&["--exitfirst"])));
         assert!(has_fail_fast_flag(&to_vec(&["--maxfail=1"])));
         assert!(has_fail_fast_flag(&to_vec(&["--maxfail", "1"])));
         assert!(!has_fail_fast_flag(&to_vec(&["--maxfail=2"])));
         assert!(!has_fail_fast_flag(&to_vec(&["-q", "--tb=short"])));
+        assert!(!has_fail_fast_flag(&to_vec(&["-rx"])));
+        assert!(!has_fail_fast_flag(&to_vec(&["-qrx"])));
+        assert!(!has_fail_fast_flag(&to_vec(&["-k", "-x"])));
+        assert!(!has_fail_fast_flag(&to_vec(&["-qmx"])));
+        assert!(!has_fail_fast_flag(&to_vec(&["-o", "-x"])));
+        assert!(!has_fail_fast_flag(&to_vec(&["-pno:xdist"])));
+        assert!(!has_fail_fast_flag(&to_vec(&["-ctox.ini"])));
+        assert!(!has_fail_fast_flag(&to_vec(&["--", "-x"])));
     }
 
     #[test]

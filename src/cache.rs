@@ -342,6 +342,64 @@ fn update_overhead_metric(cache: &mut TimingCache, key: &str, observed_samples: 
     cache.insert(key.to_string(), updated);
 }
 
+/// Flags found inside a single pytest short-option cluster (e.g. `-qx`, `-rx`, `-qk`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ShortFlagScan {
+    /// Cluster contains `-x` (`--exitfirst`) as a flag (not as an option value).
+    pub(crate) has_fail_fast: bool,
+    /// Cluster contains `-k` or `-m` as a selection flag.
+    pub(crate) has_selection: bool,
+    /// The final flag in the cluster expects a value in the next CLI argument.
+    pub(crate) consumes_next: bool,
+}
+
+/// Inspect a single short-option token (e.g. `-qx`, `-rx`, `-qk`) using pytest/argparse
+/// rules where value-taking short options swallow the remainder of the token or next arg.
+pub(crate) fn scan_pytest_short_flags(arg: &str) -> ShortFlagScan {
+    let none = ShortFlagScan {
+        has_fail_fast: false,
+        has_selection: false,
+        consumes_next: false,
+    };
+    let Some(cluster) = arg.strip_prefix('-') else {
+        return none;
+    };
+    if cluster.is_empty() || cluster.starts_with('-') {
+        return none;
+    }
+
+    let bytes = cluster.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        let is_last = idx + 1 == bytes.len();
+        match b {
+            b'x' => {
+                return ShortFlagScan {
+                    has_fail_fast: true,
+                    has_selection: false,
+                    consumes_next: false,
+                };
+            }
+            b'k' | b'm' => {
+                return ShortFlagScan {
+                    has_fail_fast: false,
+                    has_selection: true,
+                    consumes_next: is_last,
+                };
+            }
+            // Value-taking pytest short options swallow the rest of the token (or next arg).
+            b'r' | b'o' | b'c' | b'p' | b'W' | b'n' => {
+                return ShortFlagScan {
+                    has_fail_fast: false,
+                    has_selection: false,
+                    consumes_next: is_last,
+                };
+            }
+            _ => {}
+        }
+    }
+    none
+}
+
 /// Returns true if pytest `extra_args` contain selection or early-exit flags that
 /// would execute only a subset of tests and therefore poison full-file timing caches.
 pub fn has_partial_run_flags(extra_args: &[String]) -> bool {
@@ -349,6 +407,7 @@ pub fn has_partial_run_flags(extra_args: &[String]) -> bool {
     while let Some(arg) = iter.next() {
         let s = arg.as_str();
         match s {
+            "--" => break,
             "-k" | "-m" | "-x" | "--exitfirst" | "--lf" | "--last-failed" | "--ff"
             | "--failed-first" | "--collect-only" | "--co" | "--deselect" | "--ignore"
             | "--ignore-glob" | "--sw" | "--stepwise" | "--sw-skip" | "--stepwise-skip" => {
@@ -360,14 +419,19 @@ pub fn has_partial_run_flags(extra_args: &[String]) -> bool {
                 }
             }
             _ => {
-                if s.starts_with("-k")
-                    || s.starts_with("-m")
-                    || s.starts_with("--deselect=")
+                if s.starts_with("--deselect=")
                     || s.starts_with("--ignore=")
                     || s.starts_with("--ignore-glob=")
                     || s.strip_prefix("--maxfail=").is_some_and(|val| val != "0")
                 {
                     return true;
+                }
+                let scan = scan_pytest_short_flags(s);
+                if scan.has_fail_fast || scan.has_selection {
+                    return true;
+                }
+                if scan.consumes_next {
+                    iter.next();
                 }
             }
         }
@@ -483,17 +547,28 @@ impl<'a> FlatJsonParser<'a> {
                         'r' => out.push('\r'),
                         't' => out.push('\t'),
                         'u' => {
-                            let mut hex = [0u8; 4];
-                            for slot in &mut hex {
-                                let (_, h) = chars.next()?;
-                                if !h.is_ascii_hexdigit() {
+                            let code = parse_hex_u16(&mut chars)?;
+                            let decoded = if (0xD800..=0xDBFF).contains(&code) {
+                                // High surrogate must be followed immediately by a low surrogate.
+                                let (_, backslash) = chars.next()?;
+                                let (_, u_char) = chars.next()?;
+                                if backslash != '\\' || u_char != 'u' {
                                     return None;
                                 }
-                                *slot = h as u8;
-                            }
-                            let hex_str = std::str::from_utf8(&hex).ok()?;
-                            let code = u32::from_str_radix(hex_str, 16).ok()?;
-                            out.push(char::from_u32(code)?);
+                                let low = parse_hex_u16(&mut chars)?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return None;
+                                }
+                                let combined = 0x10000
+                                    + (((u32::from(code) - 0xD800) << 10)
+                                        | (u32::from(low) - 0xDC00));
+                                char::from_u32(combined)?
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                                return None;
+                            } else {
+                                char::from_u32(u32::from(code))?
+                            };
+                            out.push(decoded);
                         }
                         _ => return None,
                     }
@@ -552,6 +627,16 @@ impl<'a> FlatJsonParser<'a> {
             }
         }
     }
+}
+
+fn parse_hex_u16(chars: &mut std::str::CharIndices<'_>) -> Option<u16> {
+    let mut code: u16 = 0;
+    for _ in 0..4 {
+        let (_, h) = chars.next()?;
+        let digit = h.to_digit(16)? as u16;
+        code = (code << 4) | digit;
+    }
+    Some(code)
 }
 
 fn parse_flat_json_map(content: &str) -> TimingCache {
@@ -834,6 +919,28 @@ mod tests {
     }
 
     #[test]
+    fn parse_flat_json_map_should_decode_utf16_surrogate_pairs_and_literal_unicode() {
+        let json = r#"{"tests/test_\uD83D\uDE00.py": 1.25, "tests/test_🚀.py": 0.5, "tests/test_\uD800\uDC00_\uDBFF\uDFFF.py": 2.0}"#;
+        let parsed = parse_flat_json_map(json);
+        assert_eq!(parsed.len(), 3);
+        assert!((parsed["tests/test_😀.py"] - 1.25).abs() < 1e-6);
+        assert!((parsed["tests/test_🚀.py"] - 0.5).abs() < 1e-6);
+        assert!((parsed["tests/test_\u{10000}_\u{10FFFF}.py"] - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parse_flat_json_map_should_reject_lone_surrogates() {
+        let lone_high = r#"{"bad_\uD83D.py": 1.0, "after.py": 2.0}"#;
+        assert!(parse_flat_json_map(lone_high).is_empty());
+
+        let high_then_non_low = r#"{"bad_\uD83D\u0041.py": 1.0}"#;
+        assert!(parse_flat_json_map(high_then_non_low).is_empty());
+
+        let lone_low = r#"{"bad_\uDE00.py": 1.0}"#;
+        assert!(parse_flat_json_map(lone_low).is_empty());
+    }
+
+    #[test]
     fn parse_flat_json_map_should_skip_negative_and_non_numeric_values() {
         let json = r#"{"good.py": 1.0, "neg.py": -2.0, "bad.py": null, "also_good.py": 0.5}"#;
         let parsed = parse_flat_json_map(json);
@@ -949,6 +1056,14 @@ mod tests {
         assert!(has_partial_run_flags(&to_vec(&["-m", "smoke"])));
         assert!(has_partial_run_flags(&to_vec(&["-msmoke"])));
         assert!(has_partial_run_flags(&to_vec(&["-x"])));
+        assert!(has_partial_run_flags(&to_vec(&["-qx"])));
+        assert!(has_partial_run_flags(&to_vec(&["-qxs"])));
+        assert!(has_partial_run_flags(&to_vec(&["-qk", "test_one"])));
+        assert!(has_partial_run_flags(&to_vec(&["-qktest_one"])));
+        assert!(has_partial_run_flags(&to_vec(&["-qmsmoke"])));
+        assert!(has_partial_run_flags(&to_vec(&[
+            "-q", "-p", "no:xdist", "-qx"
+        ])));
         assert!(has_partial_run_flags(&to_vec(&["--exitfirst"])));
         assert!(has_partial_run_flags(&to_vec(&["--maxfail", "2"])));
         assert!(has_partial_run_flags(&to_vec(&["--maxfail=1"])));
@@ -989,6 +1104,14 @@ mod tests {
             "--tb=short",
             "-rx"
         ])));
+        assert!(!has_partial_run_flags(&to_vec(&["-qrx"])));
+        assert!(!has_partial_run_flags(&to_vec(&["-qr", "x"])));
+        assert!(!has_partial_run_flags(&to_vec(&["-o", "-x"])));
+        assert!(!has_partial_run_flags(&to_vec(&["-pno:xdist"])));
+        assert!(!has_partial_run_flags(&to_vec(&["-ctox.ini"])));
+        assert!(!has_partial_run_flags(&to_vec(&["-Wignore"])));
+        assert!(!has_partial_run_flags(&to_vec(&["-n", "auto"])));
+        assert!(!has_partial_run_flags(&to_vec(&["--", "-x"])));
         assert!(!has_partial_run_flags(&[]));
     }
 
