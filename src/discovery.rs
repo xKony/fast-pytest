@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 
 #[cfg(test)]
 use crate::imports::for_each_logical_code_line;
@@ -288,7 +289,7 @@ pub fn discover_test_files_with_config(
             let source = read_python_source(full_path)?;
             let rel_path = Path::new(key);
             let pattern_serial = serial_patterns.iter().any(|pat| wildcard_match(pat, key));
-            let analysis = analyze_python_source(&source, key, false, true, pattern_serial);
+            let analysis = analyze_python_source(&source, key, pattern_serial);
             let conftest_dir = find_nearest_conftest(rel_path, &conftest_dirs);
             let split_safe =
                 analysis.split_safe && !has_ancestor_in(rel_path, &blocked_conftest_dirs);
@@ -320,14 +321,14 @@ pub fn discover_test_files_with_config(
 }
 
 /// Demand-driven, memoized resolver for local Python module imports.
-struct LocalModuleResolver<'a> {
+pub(crate) struct LocalModuleResolver<'a> {
     root: &'a Path,
     top_pkg_local: HashMap<String, bool>,
-    module_imports: HashMap<String, Option<BTreeSet<String>>>,
+    module_imports: HashMap<String, Option<Rc<BTreeSet<String>>>>,
 }
 
 impl<'a> LocalModuleResolver<'a> {
-    fn new(root: &'a Path) -> Self {
+    pub(crate) fn new(root: &'a Path) -> Self {
         Self {
             root,
             top_pkg_local: HashMap::new(),
@@ -366,23 +367,23 @@ impl<'a> LocalModuleResolver<'a> {
         None
     }
 
-    fn lookup(&mut self, target: &str) -> Option<BTreeSet<String>> {
+    pub(crate) fn lookup(&mut self, target: &str) -> Option<Rc<BTreeSet<String>>> {
         let top = target.split('.').next()?;
         if !self.is_top_pkg_local(top) {
             return None;
         }
         if let Some(cached) = self.module_imports.get(target) {
-            return cached.clone();
+            return cached.as_ref().map(Rc::clone);
         }
         let parsed = self.resolve_module_path(target).and_then(|path| {
             let source = read_python_source(&path).ok()?;
             let rel = path.strip_prefix(self.root).ok()?;
             let key = normalize_rel_path(rel);
-            Some(extract_import_targets(&source, &key))
+            Some(Rc::new(extract_import_targets(&source, &key)))
         });
-        self.module_imports
-            .insert(target.to_string(), parsed.clone());
-        parsed
+        let result = parsed.as_ref().map(Rc::clone);
+        self.module_imports.insert(target.to_string(), parsed);
+        result
     }
 }
 
@@ -412,10 +413,9 @@ pub(crate) fn has_ancestor_in(rel_path: &Path, dirs: &BTreeSet<String>) -> bool 
     false
 }
 
-/// Combined output from a single-pass lexical analysis of a Python source file.
+/// Combined output from a single-pass lexical analysis of a Python test file.
 pub(crate) struct AnalyzedPythonFile {
     pub(crate) import_targets: BTreeSet<String>,
-    pub(crate) blocks_conftest_split: bool,
     pub(crate) is_serial: bool,
     pub(crate) test_nodes: BTreeSet<String>,
     pub(crate) split_safe: bool,
@@ -425,19 +425,13 @@ pub(crate) struct AnalyzedPythonFile {
 pub(crate) fn analyze_python_source(
     source: &str,
     file_key: &str,
-    is_conftest: bool,
-    is_test: bool,
     serial_pattern_matched: bool,
 ) -> AnalyzedPythonFile {
     let mut import_extractor = ImportTargetExtractor::new(file_key);
-    let check_conftest_scope = is_conftest && source.contains("scope");
-    let check_test_serial =
-        is_test && !serial_pattern_matched && source.contains("pytest.mark.serial");
-    let check_test_scope = is_test && !serial_pattern_matched && source.contains("scope");
-    let mut split_analyzer =
-        (is_test && !serial_pattern_matched).then(|| SplitAnalyzer::new(file_key));
+    let check_test_serial = !serial_pattern_matched && source.contains("pytest.mark.serial");
+    let check_test_scope = !serial_pattern_matched && source.contains("scope");
+    let mut split_analyzer = (!serial_pattern_matched).then(|| SplitAnalyzer::new(file_key));
 
-    let mut blocks_conftest_split = false;
     let mut found_serial = serial_pattern_matched;
     let mut found_non_function_scope = false;
 
@@ -455,16 +449,6 @@ pub(crate) fn analyze_python_source(
             }
         },
         |code_before, content| {
-            if check_conftest_scope
-                && !blocks_conftest_split
-                && is_fixture_scope_assignment(
-                    code_before,
-                    content,
-                    FixtureScopeCheck::ConftestNonSession,
-                )
-            {
-                blocks_conftest_split = true;
-            }
             if check_test_scope
                 && !found_non_function_scope
                 && is_fixture_scope_assignment(
@@ -489,7 +473,6 @@ pub(crate) fn analyze_python_source(
 
     AnalyzedPythonFile {
         import_targets: import_extractor.finish(),
-        blocks_conftest_split,
         is_serial: found_serial,
         test_nodes,
         split_safe,
@@ -1314,14 +1297,10 @@ class TestGroup:
     def test_two(self):
         assert helper()
 "#;
-        let analyzed = analyze_python_source(src, "tests/test_single.py", true, true, false);
+        let analyzed = analyze_python_source(src, "tests/test_single.py", false);
         assert_eq!(
             analyzed.import_targets,
             crate::imports::extract_import_targets(src, "tests/test_single.py")
-        );
-        assert_eq!(
-            analyzed.blocks_conftest_split,
-            has_conftest_split_blocking_scope(src)
         );
         assert_eq!(analyzed.is_serial, has_serial_marker(src));
         let (nodes, safe) =
@@ -1329,12 +1308,10 @@ class TestGroup:
         assert_eq!(analyzed.test_nodes, nodes);
         assert_eq!(analyzed.split_safe, safe);
         assert!(!analyzed.split_safe);
-        assert!(analyzed.blocks_conftest_split);
         assert_eq!(analyzed.test_nodes.len(), 2);
 
         let serial_src = "import pandas\n@pytest.mark.serial\ndef test_s(): pass\n";
-        let serial_analyzed =
-            analyze_python_source(serial_src, "tests/test_s.py", false, true, false);
+        let serial_analyzed = analyze_python_source(serial_src, "tests/test_s.py", false);
         assert!(serial_analyzed.is_serial);
         assert!(!serial_analyzed.split_safe);
         assert!(serial_analyzed.test_nodes.is_empty());
