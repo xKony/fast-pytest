@@ -233,6 +233,7 @@ struct PendingEntry {
 pub struct WorkQueue {
     pending: Vec<PendingEntry>,
     cached_max_est: Option<f64>,
+    max_est_count: usize,
     remaining_secs: f64,
     worker_count: usize,
     warm_worker_count: usize,
@@ -274,7 +275,14 @@ impl WorkQueue {
                 .then_with(|| a.target.cmp(&b.target))
         });
 
-        let cached_max_est = units.first().map(|u| u.estimated_secs.max(0.05));
+        let (cached_max_est, max_est_count) = match units.first() {
+            Some(first) => {
+                let clamped = first.estimated_secs.max(0.05);
+                let count = units.iter().filter(|u| u.estimated_secs >= clamped).count();
+                (Some(clamped), count)
+            }
+            None => (None, 0),
+        };
         let total_units = units.len();
         let mut remaining_secs = 0.0_f64;
         let mut import_intern: HashMap<String, usize> = HashMap::new();
@@ -344,6 +352,7 @@ impl WorkQueue {
         Self {
             pending,
             cached_max_est,
+            max_est_count,
             remaining_secs,
             worker_count: slots,
             warm_worker_count: 0,
@@ -464,7 +473,13 @@ impl WorkQueue {
             .map(|e| e.unit.estimated_secs)
             .fold(0.0_f64, f64::max)
             .max(0.05);
+        let count = self
+            .pending
+            .iter()
+            .filter(|e| e.unit.estimated_secs >= max_est)
+            .count();
         self.cached_max_est = Some(max_est);
+        self.max_est_count = count;
         max_est
     }
 
@@ -472,12 +487,19 @@ impl WorkQueue {
         let entry = self.pending.swap_remove(idx);
         if self.pending.is_empty() {
             self.remaining_secs = 0.0;
+            self.cached_max_est = None;
+            self.max_est_count = 0;
         } else {
             self.remaining_secs = (self.remaining_secs - entry.unit.estimated_secs).max(0.0);
-        }
-        if let Some(max_est) = self.cached_max_est {
-            if entry.unit.estimated_secs >= max_est {
-                self.cached_max_est = None;
+            if let Some(max_est) = self.cached_max_est {
+                if entry.unit.estimated_secs >= max_est {
+                    if self.max_est_count > 1 {
+                        self.max_est_count -= 1;
+                    } else {
+                        self.cached_max_est = None;
+                        self.max_est_count = 0;
+                    }
+                }
             }
         }
         entry
@@ -1109,14 +1131,39 @@ mod tests {
         let first = queue.pop_next(0).expect("largest item");
         assert_eq!(first.target, "tests/z_big.py");
         assert_eq!(queue.current_max_est(), 1.0);
+        assert_eq!(queue.max_est_count, 3);
 
         let second = queue.pop_next(1).expect("lexicographically first tie");
         assert_eq!(second.target, "tests/a.py");
+        // Equal-max pop must decrement the count instead of invalidating the cache.
+        assert_eq!(queue.cached_max_est, Some(1.0));
+        assert_eq!(queue.max_est_count, 2);
+
         let third = queue.pop_next(1).expect("lexicographically second tie");
         assert_eq!(third.target, "tests/b.py");
+        assert_eq!(queue.cached_max_est, Some(1.0));
+        assert_eq!(queue.max_est_count, 1);
+
         let fourth = queue.pop_next(1).expect("last item");
         assert_eq!(fourth.target, "tests/c.py");
         assert_eq!(queue.remaining(), 0);
+        assert_eq!(queue.cached_max_est, None);
+        assert_eq!(queue.max_est_count, 0);
+    }
+
+    #[test]
+    fn work_queue_should_keep_clamped_floor_cached_without_rescans() {
+        let units = vec![
+            unit("tests/a.py", 0.02, &[], ""),
+            unit("tests/b.py", 0.01, &[], ""),
+        ];
+        let mut queue = WorkQueue::new(units, 2);
+        assert_eq!(queue.cached_max_est, Some(0.05));
+        assert_eq!(queue.max_est_count, 0);
+
+        let _ = queue.pop_next(0).expect("first small unit");
+        assert_eq!(queue.cached_max_est, Some(0.05));
+        assert_eq!(queue.max_est_count, 0);
     }
 
     #[test]

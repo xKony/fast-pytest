@@ -291,10 +291,8 @@ pub fn discover_changed_tests(
             let src = read_python_source(path).ok()?;
             let pattern_serial = serial_patterns.iter().any(|pat| wildcard_match(pat, key));
             let analysis = analyze_python_source(&src, key, pattern_serial);
-            let rel_path = Path::new(key);
-            let conftest_dir = find_nearest_conftest(rel_path, &conftest_dirs);
-            let split_safe =
-                analysis.split_safe && !has_ancestor_in(rel_path, &blocked_conftest_dirs);
+            let conftest_dir = find_nearest_conftest(key, &conftest_dirs);
+            let split_safe = analysis.split_safe && !has_ancestor_in(key, &blocked_conftest_dirs);
             Some((
                 TestFile {
                     key: key.clone(),

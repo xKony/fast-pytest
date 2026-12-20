@@ -26,8 +26,7 @@ use changed::discover_changed_tests;
 use discovery::discover_test_files;
 use gui::{apply_live_display_gui_guard, DisplayEnv};
 use planner::{
-    build_plan_with_options, choose_worker_count_with_split, ExecutionPlan, JobsSource,
-    SplitOptions, DEFAULT_SPLIT_THRESHOLD,
+    choose_workers_and_build_plan, ExecutionPlan, JobsSource, SplitOptions, DEFAULT_SPLIT_THRESHOLD,
 };
 use process::is_cancelled;
 use pytest_config::load_fast_pytest_config;
@@ -118,19 +117,12 @@ fn run() -> Result<ExitCode, String> {
     let cores = thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
-    let worker_selection = choose_worker_count_with_split(
+    let (worker_selection, plan) = choose_workers_and_build_plan(
         &tests,
         &timing_cache,
         opts.explicit_jobs,
         cores,
         cfg!(windows),
-        opts.split_options,
-    );
-
-    let plan = build_plan_with_options(
-        &tests,
-        &timing_cache,
-        worker_selection.jobs,
         opts.split_options,
     );
     let plan_ms = plan_start.elapsed().as_secs_f64() * 1000.0;

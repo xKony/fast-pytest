@@ -291,12 +291,10 @@ pub fn discover_test_files_with_config(
         PARALLEL_READ_THRESHOLD,
         |(key, full_path)| {
             let source = read_python_source(full_path)?;
-            let rel_path = Path::new(key);
             let pattern_serial = serial_patterns.iter().any(|pat| wildcard_match(pat, key));
             let analysis = analyze_python_source(&source, key, pattern_serial);
-            let conftest_dir = find_nearest_conftest(rel_path, &conftest_dirs);
-            let split_safe =
-                analysis.split_safe && !has_ancestor_in(rel_path, &blocked_conftest_dirs);
+            let conftest_dir = find_nearest_conftest(key, &conftest_dirs);
+            let split_safe = analysis.split_safe && !has_ancestor_in(key, &blocked_conftest_dirs);
 
             Ok::<(TestFile, BTreeSet<String>), String>((
                 TestFile {
@@ -395,30 +393,31 @@ impl<'a> LocalModuleResolver<'a> {
     }
 }
 
-pub(crate) fn find_nearest_conftest(rel_path: &Path, conftest_dirs: &BTreeSet<String>) -> String {
-    let mut cursor = rel_path.parent();
-    while let Some(dir) = cursor {
-        let norm = normalize_rel_path(dir);
-        if conftest_dirs.contains(&norm) {
-            return norm;
+pub(crate) fn find_nearest_conftest(key: &str, conftest_dirs: &BTreeSet<String>) -> String {
+    let mut cursor = key;
+    while let Some(slash) = cursor.rfind('/') {
+        let dir = &cursor[..slash];
+        if conftest_dirs.contains(dir) {
+            return dir.to_string();
         }
-        cursor = dir.parent();
+        cursor = dir;
     }
     String::new()
 }
 
-pub(crate) fn has_ancestor_in(rel_path: &Path, dirs: &BTreeSet<String>) -> bool {
+pub(crate) fn has_ancestor_in(key: &str, dirs: &BTreeSet<String>) -> bool {
     if dirs.is_empty() {
         return false;
     }
-    let mut cursor = rel_path.parent();
-    while let Some(dir) = cursor {
-        if dirs.contains(&normalize_rel_path(dir)) {
+    let mut cursor = key;
+    while let Some(slash) = cursor.rfind('/') {
+        let dir = &cursor[..slash];
+        if dirs.contains(dir) {
             return true;
         }
-        cursor = dir.parent();
+        cursor = dir;
     }
-    false
+    dirs.contains("")
 }
 
 /// Combined output from a single-pass lexical analysis of a Python test file.

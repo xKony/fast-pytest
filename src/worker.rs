@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -1494,7 +1495,7 @@ pub(crate) fn push_json_string(out: &mut String, s: &str) {
             '\r' => out.push_str(r#"\r"#),
             '\t' => out.push_str(r#"\t"#),
             c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
+                let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c => out.push(c),
         }

@@ -1,4 +1,6 @@
+use std::borrow::Cow;
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -69,10 +71,10 @@ impl TestCounts {
     }
 }
 
-/// Strip ANSI escape sequences (CSI `\x1b[...m`) from a line.
-fn strip_ansi(input: &str) -> String {
+/// Strip ANSI escape sequences (CSI `\x1b[...m`) from a line, borrowing when none are present.
+fn strip_ansi(input: &str) -> Cow<'_, str> {
     if !input.contains('\x1b') {
-        return input.to_string();
+        return Cow::Borrowed(input);
     }
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
@@ -88,7 +90,7 @@ fn strip_ansi(input: &str) -> String {
             out.push(ch);
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Parse pytest summary lines from shard stdout (handling multi-chunk outputs and ANSI colors).
@@ -101,6 +103,9 @@ pub fn parse_pytest_summary_counts(stdout: &str) -> TestCounts {
     let mut totals = TestCounts::default();
 
     for raw_line in stdout.lines() {
+        if !raw_line.contains(" in ") {
+            continue;
+        }
         let clean = strip_ansi(raw_line);
         let trimmed = clean.trim().trim_matches('=').trim();
         if trimmed.is_empty() {
@@ -252,10 +257,13 @@ pub fn merge_junit_xml(xml_documents: &[String]) -> String {
         }
     }
 
-    let mut out = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
-    out.push_str(&format!(
-        "<testsuites name=\"fast-pytest\" tests=\"{total_tests}\" errors=\"{total_errors}\" failures=\"{total_failures}\" skipped=\"{total_skipped}\" time=\"{total_time:.3}\">\n"
-    ));
+    let capacity = xml_documents.iter().map(String::len).sum::<usize>() + 256;
+    let mut out = String::with_capacity(capacity);
+    out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
+    let _ = writeln!(
+        out,
+        "<testsuites name=\"fast-pytest\" tests=\"{total_tests}\" errors=\"{total_errors}\" failures=\"{total_failures}\" skipped=\"{total_skipped}\" time=\"{total_time:.3}\">"
+    );
     for suite in suites {
         out.push_str("  ");
         out.push_str(suite);

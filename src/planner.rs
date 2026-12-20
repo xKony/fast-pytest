@@ -141,8 +141,37 @@ pub fn choose_worker_count(
     )
 }
 
+/// Choose worker count and build the execution plan in one pass so `verified_split_candidate`
+/// is evaluated at most once per parallel test file.
+pub fn choose_workers_and_build_plan(
+    tests: &[TestFile],
+    cache: &TimingCache,
+    explicit_jobs: Option<(usize, JobsSource)>,
+    available_cores: usize,
+    is_windows: bool,
+    split_opts: SplitOptions,
+) -> (WorkerSelection, ExecutionPlan) {
+    let (selection, precomputed_splits) = choose_worker_count_internal(
+        tests,
+        cache,
+        explicit_jobs,
+        available_cores,
+        is_windows,
+        split_opts,
+    );
+    let plan = build_plan_internal(
+        tests,
+        cache,
+        selection.jobs,
+        split_opts,
+        precomputed_splits.as_ref(),
+    );
+    (selection, plan)
+}
+
 /// Choose the target parallel worker count `P`, accounting for splittable outlier files
 /// when `split_opts.enabled` is true.
+#[cfg(test)]
 pub fn choose_worker_count_with_split(
     tests: &[TestFile],
     cache: &TimingCache,
@@ -151,15 +180,40 @@ pub fn choose_worker_count_with_split(
     is_windows: bool,
     split_opts: SplitOptions,
 ) -> WorkerSelection {
+    choose_worker_count_internal(
+        tests,
+        cache,
+        explicit_jobs,
+        available_cores,
+        is_windows,
+        split_opts,
+    )
+    .0
+}
+
+fn choose_worker_count_internal<'a>(
+    tests: &'a [TestFile],
+    cache: &'a TimingCache,
+    explicit_jobs: Option<(usize, JobsSource)>,
+    available_cores: usize,
+    is_windows: bool,
+    split_opts: SplitOptions,
+) -> (
+    WorkerSelection,
+    Option<HashMap<&'a str, Option<SplitCandidate<'a>>>>,
+) {
     if let Some((jobs, source)) = explicit_jobs {
-        return WorkerSelection {
-            jobs: jobs.max(1),
-            source,
-            total_est_secs: None,
-            startup_overhead_secs: None,
-            collection_overhead_secs: None,
-            predicted_secs: None,
-        };
+        return (
+            WorkerSelection {
+                jobs: jobs.max(1),
+                source,
+                total_est_secs: None,
+                startup_overhead_secs: None,
+                collection_overhead_secs: None,
+                predicted_secs: None,
+            },
+            None,
+        );
     }
 
     let parallel_tests: Vec<&TestFile> = tests
@@ -167,14 +221,17 @@ pub fn choose_worker_count_with_split(
         .filter(|t| !t.is_serial && !t.is_gui_serial)
         .collect();
     if parallel_tests.is_empty() {
-        return WorkerSelection {
-            jobs: 1,
-            source: JobsSource::ColdDefault,
-            total_est_secs: None,
-            startup_overhead_secs: None,
-            collection_overhead_secs: None,
-            predicted_secs: None,
-        };
+        return (
+            WorkerSelection {
+                jobs: 1,
+                source: JobsSource::ColdDefault,
+                total_est_secs: None,
+                startup_overhead_secs: None,
+                collection_overhead_secs: None,
+                predicted_secs: None,
+            },
+            None,
+        );
     }
 
     let cached_count = parallel_tests
@@ -184,14 +241,17 @@ pub fn choose_worker_count_with_split(
 
     // Require at least half of parallel files to have cached timings before auto-tuning.
     if cached_count * 2 < parallel_tests.len() {
-        return WorkerSelection {
-            jobs: cold_default_jobs(available_cores, is_windows),
-            source: JobsSource::ColdDefault,
-            total_est_secs: None,
-            startup_overhead_secs: None,
-            collection_overhead_secs: None,
-            predicted_secs: None,
-        };
+        return (
+            WorkerSelection {
+                jobs: cold_default_jobs(available_cores, is_windows),
+                source: JobsSource::ColdDefault,
+                total_est_secs: None,
+                startup_overhead_secs: None,
+                collection_overhead_secs: None,
+                predicted_secs: None,
+            },
+            None,
+        );
     }
 
     let mut total_est = 0.0_f64;
@@ -209,12 +269,15 @@ pub fn choose_worker_count_with_split(
     let core_cap = available_cores.max(1);
     let min_cutoff = split_cutoff_secs(total_est, core_cap, split_opts.threshold);
     let mut max_work_units = 0usize;
-    let profiles: Vec<FileProfile<'_>> = parallel_tests
+    let mut precomputed_splits: HashMap<&'a str, Option<SplitCandidate<'a>>> = HashMap::new();
+    let profiles: Vec<FileProfile<'a>> = parallel_tests
         .iter()
         .zip(file_ests)
         .map(|(&test, est)| {
             let split = if split_opts.enabled && est > min_cutoff {
-                verified_split_candidate(test, est, cache)
+                let candidate = verified_split_candidate(test, est, cache);
+                precomputed_splits.insert(test.key.as_str(), candidate.clone());
+                candidate
             } else {
                 None
             };
@@ -276,35 +339,41 @@ pub fn choose_worker_count_with_split(
         } else {
             DEFAULT_UNIX_STARTUP_SECS
         });
+        let per_file_imports: Vec<Vec<&'a str>> = parallel_tests
+            .iter()
+            .map(|t| t.affinity_imports.iter().map(String::as_str).collect())
+            .collect();
 
         for p in 2..=max_workers {
             let cutoff = split_cutoff_secs(total_est, p, split_opts.threshold);
-            let mut units_p: Vec<WorkUnit> = Vec::with_capacity(parallel_tests.len());
-            for (&test, profile) in parallel_tests.iter().zip(&profiles) {
+            let mut units_p: Vec<PlanUnit<'_>> = Vec::with_capacity(parallel_tests.len());
+            for ((&test, profile), imports) in
+                parallel_tests.iter().zip(&profiles).zip(&per_file_imports)
+            {
                 if let Some(ref split) = profile.split {
                     if profile.est > cutoff {
                         for &(node_id, node_secs) in &split.nodes {
-                            units_p.push(WorkUnit {
-                                target: node_id.to_string(),
+                            units_p.push(PlanUnit {
+                                target: node_id,
                                 estimated_secs: node_secs.max(0.01),
-                                affinity_imports: test.affinity_imports.iter().cloned().collect(),
-                                conftest_dir: test.conftest_dir.clone(),
+                                affinity_imports: imports.as_slice(),
+                                conftest_dir: test.conftest_dir.as_str(),
                             });
                         }
                         continue;
                     }
                 }
-                units_p.push(WorkUnit {
-                    target: test.key.clone(),
+                units_p.push(PlanUnit {
+                    target: test.key.as_str(),
                     estimated_secs: profile.est,
-                    affinity_imports: test.affinity_imports.iter().cloned().collect(),
-                    conftest_dir: test.conftest_dir.clone(),
+                    affinity_imports: imports.as_slice(),
+                    conftest_dir: test.conftest_dir.as_str(),
                 });
             }
             if units_p.len() < p {
                 continue;
             }
-            sort_work_units_lpt(&mut units_p);
+            sort_units_lpt(&mut units_p);
             let import_weights = compute_import_weights(&units_p);
             let buckets_p = pack_work_units(&units_p, p, &import_weights, &import_costs);
             let max_projected = buckets_p
@@ -370,22 +439,25 @@ pub fn choose_worker_count_with_split(
         }
     }
 
-    WorkerSelection {
-        jobs: best_p,
-        source: JobsSource::AutoTuned,
-        total_est_secs: Some(total_est),
-        startup_overhead_secs: Some(if use_import_cost_model {
-            cached_worker_startup(cache).unwrap_or(if is_windows {
-                DEFAULT_WINDOWS_STARTUP_SECS
+    (
+        WorkerSelection {
+            jobs: best_p,
+            source: JobsSource::AutoTuned,
+            total_est_secs: Some(total_est),
+            startup_overhead_secs: Some(if use_import_cost_model {
+                cached_worker_startup(cache).unwrap_or(if is_windows {
+                    DEFAULT_WINDOWS_STARTUP_SECS
+                } else {
+                    DEFAULT_UNIX_STARTUP_SECS
+                })
             } else {
-                DEFAULT_UNIX_STARTUP_SECS
-            })
-        } else {
-            worker_startup
-        }),
-        collection_overhead_secs: Some(best_collection_secs),
-        predicted_secs: Some(best_time),
-    }
+                worker_startup
+            }),
+            collection_overhead_secs: Some(best_collection_secs),
+            predicted_secs: Some(best_time),
+        },
+        Some(precomputed_splits),
+    )
 }
 
 /// Split cached overhead metadata into `(worker_startup, collection_overhead)` so that
@@ -522,11 +594,22 @@ pub fn build_plan(tests: &[TestFile], cache: &TimingCache, max_jobs: usize) -> E
 ///    heavier-import units first on ties.
 /// 4. Greedily place each unit into the bucket minimizing `load - affinity_credit`, rewarding
 ///    import and `conftest.py` overlap while keeping buckets within the LPT balance budget.
+#[cfg(test)]
 pub fn build_plan_with_options(
     tests: &[TestFile],
     cache: &TimingCache,
     max_jobs: usize,
     split_opts: SplitOptions,
+) -> ExecutionPlan {
+    build_plan_internal(tests, cache, max_jobs, split_opts, None)
+}
+
+fn build_plan_internal<'a>(
+    tests: &'a [TestFile],
+    cache: &'a TimingCache,
+    max_jobs: usize,
+    split_opts: SplitOptions,
+    precomputed_splits: Option<&HashMap<&'a str, Option<SplitCandidate<'a>>>>,
 ) -> ExecutionPlan {
     let mut gui_files = Vec::new();
     let mut serial_files = Vec::new();
@@ -587,7 +670,11 @@ pub fn build_plan_with_options(
 
     for (test, est) in parallel_tests {
         if split_opts.enabled && requested_workers > 1 && est > split_cutoff {
-            if let Some(split) = verified_split_candidate(test, est, cache) {
+            let split_opt = match precomputed_splits.and_then(|map| map.get(test.key.as_str())) {
+                Some(cached) => cached.clone(),
+                None => verified_split_candidate(test, est, cache),
+            };
+            if let Some(split) = split_opt {
                 split_files += 1;
                 split_test_count += split.nodes.len();
                 for (node_id, node_secs) in split.nodes {
@@ -610,11 +697,30 @@ pub fn build_plan_with_options(
     }
 
     let worker_count = requested_workers.min(work_units.len());
-    sort_work_units_lpt(&mut work_units);
-    let import_weights = compute_import_weights(&work_units);
+    work_units.sort_by(|a, b| {
+        b.estimated_secs
+            .total_cmp(&a.estimated_secs)
+            .then_with(|| b.affinity_imports.len().cmp(&a.affinity_imports.len()))
+            .then_with(|| a.target.cmp(&b.target))
+    });
+    let unit_imports: Vec<Vec<&str>> = work_units
+        .iter()
+        .map(|u| u.affinity_imports.iter().map(String::as_str).collect())
+        .collect();
+    let unit_refs: Vec<PlanUnit<'_>> = work_units
+        .iter()
+        .zip(&unit_imports)
+        .map(|(u, imports)| PlanUnit {
+            target: u.target.as_str(),
+            estimated_secs: u.estimated_secs,
+            affinity_imports: imports.as_slice(),
+            conftest_dir: u.conftest_dir.as_str(),
+        })
+        .collect();
+    let import_weights = compute_import_weights(&unit_refs);
     let import_costs = cached_import_costs(cache);
     let parallel_buckets =
-        pack_work_units(&work_units, worker_count, &import_weights, &import_costs);
+        pack_work_units(&unit_refs, worker_count, &import_weights, &import_costs);
 
     ExecutionPlan {
         parallel_buckets,
@@ -627,19 +733,27 @@ pub fn build_plan_with_options(
     }
 }
 
-fn sort_work_units_lpt(work_units: &mut [WorkUnit]) {
+#[derive(Clone, Copy)]
+struct PlanUnit<'a> {
+    target: &'a str,
+    estimated_secs: f64,
+    affinity_imports: &'a [&'a str],
+    conftest_dir: &'a str,
+}
+
+fn sort_units_lpt(units: &mut [PlanUnit<'_>]) {
     // LPT order: longest estimated duration first; on ties, place units with more imports
     // first so they seed buckets before pure-unit files.
-    work_units.sort_by(|a, b| {
+    units.sort_by(|a, b| {
         b.estimated_secs
             .total_cmp(&a.estimated_secs)
             .then_with(|| b.affinity_imports.len().cmp(&a.affinity_imports.len()))
-            .then_with(|| a.target.cmp(&b.target))
+            .then_with(|| a.target.cmp(b.target))
     });
 }
 
 fn estimate_target_bucket_secs(
-    work_units: &[WorkUnit],
+    work_units: &[PlanUnit<'_>],
     worker_count: usize,
     import_costs: &BTreeMap<String, f64>,
 ) -> f64 {
@@ -651,8 +765,7 @@ fn estimate_target_bucket_secs(
     let mut unique_imports: HashSet<&str> = HashSet::new();
     let mut lib_test_secs: HashMap<&str, f64> = HashMap::new();
     for unit in work_units {
-        for imp in &unit.affinity_imports {
-            let imp_str = imp.as_str();
+        for &imp_str in unit.affinity_imports {
             if import_costs.contains_key(imp_str) {
                 unique_imports.insert(imp_str);
                 *lib_test_secs.entry(imp_str).or_insert(0.0) += unit.estimated_secs;
@@ -684,10 +797,10 @@ fn estimate_target_bucket_secs(
     ((test_total_est + est_total_import_secs) / worker_count as f64).max(0.1)
 }
 
-fn pack_work_units(
-    work_units: &[WorkUnit],
+fn pack_work_units<'a>(
+    work_units: &[PlanUnit<'a>],
     worker_count: usize,
-    import_weights: &HashMap<&str, f64>,
+    import_weights: &HashMap<&'a str, f64>,
     import_costs: &BTreeMap<String, f64>,
 ) -> Vec<Bucket> {
     let target_bucket_secs = estimate_target_bucket_secs(work_units, worker_count, import_costs);
@@ -746,10 +859,9 @@ fn pack_work_units(
         }
 
         let state = &mut states[best_idx];
-        state.files.push(unit.target.clone());
+        state.files.push(unit.target.to_string());
         state.estimated_secs += unit.estimated_secs;
-        for imp in &unit.affinity_imports {
-            let imp_str = imp.as_str();
+        for &imp_str in unit.affinity_imports {
             if state.imports.insert(imp_str) {
                 if let Some(&cost) = import_costs.get(imp_str) {
                     state.import_secs += cost;
@@ -759,7 +871,7 @@ fn pack_work_units(
             *state.import_counts.entry(imp_str).or_insert(0) += 1;
         }
         if !unit.conftest_dir.is_empty() {
-            state.conftest_dirs.insert(unit.conftest_dir.as_str());
+            state.conftest_dirs.insert(unit.conftest_dir);
         }
     }
 
@@ -777,6 +889,7 @@ fn pack_work_units(
         .collect()
 }
 
+#[derive(Clone)]
 struct SplitCandidate<'a> {
     slowest_node: f64,
     nodes: Vec<(&'a str, f64)>,
@@ -838,14 +951,14 @@ fn verified_split_candidate<'a>(
 
 /// Compute per-import IDF weights across distinct source files so splitting one
 /// heavy-import file into many node IDs does not collapse that library's IDF weight.
-fn compute_import_weights<'a>(work_units: &'a [WorkUnit]) -> HashMap<&'a str, f64> {
+fn compute_import_weights<'a>(work_units: &[PlanUnit<'a>]) -> HashMap<&'a str, f64> {
     let mut file_imports: HashMap<&'a str, HashSet<&'a str>> = HashMap::new();
     for unit in work_units {
         let seen = file_imports
-            .entry(target_file_key(&unit.target))
+            .entry(target_file_key(unit.target))
             .or_default();
-        for imp in &unit.affinity_imports {
-            seen.insert(imp.as_str());
+        for &imp in unit.affinity_imports {
+            seen.insert(imp);
         }
     }
     let total_docs = file_imports.len();
@@ -901,7 +1014,7 @@ fn bucket_score(
     claimed_imports: &HashSet<&str>,
     import_weights: &HashMap<&str, f64>,
     import_costs: &BTreeMap<String, f64>,
-    unit: &WorkUnit,
+    unit: &PlanUnit<'_>,
     target_bucket_secs: f64,
     balance_budget: f64,
 ) -> f64 {
@@ -912,8 +1025,7 @@ fn bucket_score(
     let mut new_claimed_unknown_weight = 0.0_f64;
     if !unit.affinity_imports.is_empty() {
         let mut shared_weight = 0.0_f64;
-        for imp in &unit.affinity_imports {
-            let imp_str = imp.as_str();
+        for &imp_str in unit.affinity_imports {
             let known_cost = import_costs.get(imp_str).copied();
             if let Some(cost) = known_cost {
                 empty_import_secs += cost;
@@ -944,7 +1056,7 @@ fn bucket_score(
         return empty_import_secs;
     }
 
-    if !unit.conftest_dir.is_empty() && bucket_conftests.contains(unit.conftest_dir.as_str()) {
+    if !unit.conftest_dir.is_empty() && bucket_conftests.contains(unit.conftest_dir) {
         overlap += 0.25;
     }
 
@@ -1470,11 +1582,11 @@ mod tests {
                 .collect();
         let empty_conftests = HashSet::new();
 
-        let polars_unit = WorkUnit {
-            target: "tests/polars_next.py".to_string(),
+        let polars_unit = PlanUnit {
+            target: "tests/polars_next.py",
             estimated_secs: 0.5,
-            affinity_imports: vec!["bizapp".to_string(), "polars".to_string()],
-            conftest_dir: String::new(),
+            affinity_imports: &["bizapp", "polars"],
+            conftest_dir: "",
         };
 
         let empty_costs = BTreeMap::new();
@@ -1771,7 +1883,21 @@ mod tests {
         }
 
         // 21 distinct files: pandas appears in 2, helper appears in 3.
-        let weights = compute_import_weights(&units);
+        let unit_imports: Vec<Vec<&str>> = units
+            .iter()
+            .map(|u| u.affinity_imports.iter().map(String::as_str).collect())
+            .collect();
+        let unit_refs: Vec<PlanUnit<'_>> = units
+            .iter()
+            .zip(&unit_imports)
+            .map(|(u, imports)| PlanUnit {
+                target: u.target.as_str(),
+                estimated_secs: u.estimated_secs,
+                affinity_imports: imports.as_slice(),
+                conftest_dir: u.conftest_dir.as_str(),
+            })
+            .collect();
+        let weights = compute_import_weights(&unit_refs);
         let pandas_w = weights["pandas"];
         let helper_w = weights["helper"];
         assert!((pandas_w - import_idf_weight(2, 21)).abs() < 1e-9);

@@ -1,11 +1,13 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::reports::extract_xml_attr;
+use crate::worker::push_json_string;
 
 /// Cached per-file test durations (in seconds), keyed by normalized relative path.
 ///
@@ -74,8 +76,11 @@ pub fn cached_test_durations_for_file<'a>(
 ) -> Vec<(&'a str, f64)> {
     let prefix = format!("{file_key}::");
     cache
-        .range(prefix.clone()..)
-        .take_while(|(k, _)| k.starts_with(&prefix))
+        .range::<str, _>((
+            std::ops::Bound::Included(prefix.as_str()),
+            std::ops::Bound::Unbounded,
+        ))
+        .take_while(|(k, _)| k.starts_with(prefix.as_str()))
         .filter(|(_, v)| v.is_finite() && **v >= 0.0)
         .map(|(k, &v)| (k.as_str(), v))
         .collect()
@@ -98,12 +103,23 @@ pub fn merge_run_timings(
     if !test_durations.is_empty() {
         let updated_files: std::collections::HashSet<&str> =
             test_durations.keys().map(|k| target_file_key(k)).collect();
-        cache.retain(|k, _| {
-            let Some((file_part, _)) = k.split_once("::") else {
-                return true;
-            };
-            !updated_files.contains(file_part) || test_durations.contains_key(k)
-        });
+        let mut stale_keys: Vec<String> = Vec::new();
+        for file_key in updated_files {
+            let prefix = format!("{file_key}::");
+            stale_keys.extend(
+                cache
+                    .range::<str, _>((
+                        std::ops::Bound::Included(prefix.as_str()),
+                        std::ops::Bound::Unbounded,
+                    ))
+                    .take_while(|(k, _)| k.starts_with(prefix.as_str()))
+                    .filter(|(k, _)| !test_durations.contains_key(*k))
+                    .map(|(k, _)| k.clone()),
+            );
+        }
+        for stale in stale_keys {
+            cache.remove(&stale);
+        }
 
         for (test_key, &secs) in test_durations {
             if secs.is_finite() && secs >= 0.0 {
@@ -114,15 +130,15 @@ pub fn merge_run_timings(
 }
 
 fn insert_ema(cache: &mut TimingCache, key: &str, observed: f64) {
-    let updated = match cache
-        .get(key)
-        .copied()
-        .filter(|v| v.is_finite() && *v >= 0.0)
-    {
-        Some(prev) => (1.0 - TIMING_EMA_ALPHA) * prev + TIMING_EMA_ALPHA * observed,
-        None => observed,
-    };
-    cache.insert(key.to_string(), updated);
+    if let Some(slot) = cache.get_mut(key) {
+        *slot = if slot.is_finite() && *slot >= 0.0 {
+            (1.0 - TIMING_EMA_ALPHA) * *slot + TIMING_EMA_ALPHA * observed
+        } else {
+            observed
+        };
+    } else {
+        cache.insert(key.to_string(), observed);
+    }
 }
 
 /// Return the cached static shard overhead estimate (in seconds), if present and valid.
@@ -457,12 +473,14 @@ pub fn save_cache(path: &Path, cache: &TimingCache) -> Result<(), String> {
         }
     }
 
-    let mut out = String::from("{\n");
+    let mut out = String::with_capacity(cache.len() * 48 + 4);
+    out.push_str("{\n");
     let total = cache.len();
     for (idx, (key, secs)) in cache.iter().enumerate() {
-        let escaped = key.replace('\\', "\\\\").replace('"', "\\\"");
         let comma = if idx + 1 < total { "," } else { "" };
-        out.push_str(&format!("  \"{escaped}\": {secs:.4}{comma}\n"));
+        out.push_str("  ");
+        push_json_string(&mut out, key);
+        let _ = writeln!(out, ": {secs:.4}{comma}");
     }
     out.push_str("}\n");
 
@@ -690,8 +708,8 @@ fn parse_flat_json_map(content: &str) -> TimingCache {
 pub fn parse_junit_durations(xml: &str, shard_targets: &[String]) -> ParsedJunitDurations {
     let mut parsed = ParsedJunitDurations::default();
 
-    // Index normalized file keys for O(depth) exact/suffix-at-'/' lookup.
-    let mut file_index: HashMap<&str, &str> = HashMap::with_capacity(shard_targets.len());
+    // Index normalized file keys -> (file_key, dotted module path) for O(depth) lookup.
+    let mut file_index: HashMap<&str, (&str, String)> = HashMap::with_capacity(shard_targets.len());
     // Index exact dotted module paths (e.g. "tests.unit.test_math") -> file key.
     let mut module_index: HashMap<String, &str> = HashMap::with_capacity(shard_targets.len());
     // Index dot-separated module suffixes (e.g. "unit.test_math", "test_math") -> file key.
@@ -699,7 +717,7 @@ pub fn parse_junit_durations(xml: &str, shard_targets: &[String]) -> ParsedJunit
 
     for target in shard_targets {
         let key = target_file_key(target);
-        if !file_index.insert(key, key).is_none() {
+        if file_index.contains_key(key) {
             continue;
         }
         let dotted = key.strip_suffix(".py").unwrap_or(key).replace('/', ".");
@@ -710,7 +728,8 @@ pub fn parse_junit_durations(xml: &str, shard_targets: &[String]) -> ParsedJunit
                 suffix_index.entry(rest.to_string()).or_insert(key);
             }
         }
-        module_index.insert(dotted, key);
+        module_index.insert(dotted.clone(), key);
+        file_index.insert(key, (key, dotted));
     }
 
     let mut cursor = xml;
@@ -735,9 +754,9 @@ pub fn parse_junit_durations(xml: &str, shard_targets: &[String]) -> ParsedJunit
         let classname_attr = extract_xml_attr(tag, "classname");
         let matched = extract_xml_attr(tag, "file")
             .and_then(|raw| match_file_attr(raw, &file_index))
-            .map(|key| {
+            .map(|(key, dotted)| {
                 let class_suffix = classname_attr
-                    .and_then(|cn| extract_class_suffix(cn, key))
+                    .and_then(|cn| extract_class_suffix(cn, dotted))
                     .unwrap_or("");
                 (key, class_suffix)
             })
@@ -789,15 +808,11 @@ fn build_base_node_id(file_key: &str, class_suffix: &str, raw_name: &str) -> Opt
     }
 }
 
-fn extract_class_suffix<'a>(classname: &'a str, file_key: &str) -> Option<&'a str> {
-    let dotted = file_key
-        .strip_suffix(".py")
-        .unwrap_or(file_key)
-        .replace('/', ".");
-    if let Some(rest) = strip_module_prefix(classname, &dotted) {
+fn extract_class_suffix<'a>(classname: &'a str, dotted: &str) -> Option<&'a str> {
+    if let Some(rest) = strip_module_prefix(classname, dotted) {
         return Some(rest);
     }
-    let mut suffix = dotted.as_str();
+    let mut suffix = dotted;
     while let Some(dot) = suffix.find('.') {
         suffix = &suffix[dot + 1..];
         if let Some(rest) = strip_module_prefix(classname, suffix) {
@@ -817,20 +832,23 @@ fn strip_module_prefix<'a>(classname: &'a str, module: &str) -> Option<&'a str> 
     }
 }
 
-fn match_file_attr<'a>(raw: &str, file_index: &HashMap<&str, &'a str>) -> Option<&'a str> {
+fn match_file_attr<'a, 'b>(
+    raw: &str,
+    file_index: &'b HashMap<&str, (&'a str, String)>,
+) -> Option<(&'a str, &'b str)> {
     let norm: Cow<'_, str> = if raw.contains('\\') {
         Cow::Owned(raw.replace('\\', "/"))
     } else {
         Cow::Borrowed(raw)
     };
-    if let Some(&key) = file_index.get(norm.as_ref()) {
-        return Some(key);
+    if let Some(&(key, ref dotted)) = file_index.get(norm.as_ref()) {
+        return Some((key, dotted.as_str()));
     }
     let mut rest = norm.as_ref();
     while let Some(slash) = rest.find('/') {
         rest = &rest[slash + 1..];
-        if let Some(&key) = file_index.get(rest) {
-            return Some(key);
+        if let Some(&(key, ref dotted)) = file_index.get(rest) {
+            return Some((key, dotted.as_str()));
         }
     }
     None
@@ -1131,14 +1149,16 @@ mod tests {
         cache.insert("tests/test_a.py".to_string(), 1.25);
         save_cache(&cache_path, &cache).expect("initial save_cache");
 
-        // Overwrite existing file atomically with updated values.
+        // Overwrite existing file atomically with updated values, including control characters.
         cache.insert("tests/test_b.py".to_string(), 2.5);
+        cache.insert("tests/line\n\t\r\x07.py".to_string(), 0.75);
         save_cache(&cache_path, &cache).expect("overwrite save_cache");
 
         let loaded = load_cache(&cache_path);
-        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded.len(), 3);
         assert!((loaded["tests/test_a.py"] - 1.25).abs() < 1e-6);
         assert!((loaded["tests/test_b.py"] - 2.5).abs() < 1e-6);
+        assert!((loaded["tests/line\n\t\r\x07.py"] - 0.75).abs() < 1e-6);
 
         // No leftover temp files in parent directory.
         let leftover: Vec<_> = fs::read_dir(cache_path.parent().unwrap())
