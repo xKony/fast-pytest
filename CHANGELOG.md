@@ -6,9 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-20
+
 ### Added
 - Live terminal progress indicator (`src/progress.rs`) shown on interactive TTYs during parallel runs (#88).
 - Process-tree CPU time and peak RAM tracking in the benchmark runner.
+- Documentation set in `docs/` covering CLI & config reference, building & testing, architecture, and dependency policy (#100).
+- Top-level `CHANGELOG.md` and synced GitHub Release notes for `v0.1.0`–`v0.2.4` (#99).
+
+### Changed
+- Updated `CONTRIBUTING.md` with maintainer roles, GitHub Issues reporting link, and test policy covering unit and E2E suites (#101).
+- Linked `docs/`, `CONTRIBUTING.md`, `CHANGELOG.md`, and GitHub Issues from `README.md` (#100, #101).
 
 ### Fixed
 - Eliminated terminal cursor flicker and frame tearing in the progress indicator.
@@ -18,7 +26,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Interned packing metadata, hoisted IDF weights, and shared `affinity_imports` in the planner (#96, #75).
 
 ### Security
-- No security vulnerabilities fixed yet in unreleased changes.
+- Pinned `--repo` and `--signer-workflow` in `gh attestation verify` commands in `SECURITY.md` and `README.md` (#102).
+- Added a trust-boundary and security assessment table to `SECURITY.md` (#102).
+- Added `.env`, `.env.*`, `*.pem`, and `*.key` to `.gitignore` as defense in depth (#102).
+- No security vulnerabilities fixed in this release.
 
 ## [0.2.3] - 2026-12-20
 
@@ -119,7 +130,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Security
 - Initial release; no security vulnerabilities fixed in this release.
 
-[Unreleased]: https://github.com/xKony/fast-pytest/compare/v0.2.3...HEAD
+[Unreleased]: https://github.com/xKony/fast-pytest/compare/v0.2.4...HEAD
+[0.2.4]: https://github.com/xKony/fast-pytest/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/xKony/fast-pytest/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/xKony/fast-pytest/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/xKony/fast-pytest/compare/v0.2.0...v0.2.1
