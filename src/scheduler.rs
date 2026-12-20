@@ -97,7 +97,7 @@ pub fn resolve_scheduler_mode(
 
             let mut total = 0usize;
             let mut cached = 0usize;
-            for test in tests.iter().filter(|t| !t.is_serial) {
+            for test in tests.iter().filter(|t| !t.is_serial && !t.is_gui_serial) {
                 total += 1;
                 if cache.contains_key(&test.key) {
                     cached += 1;
@@ -792,6 +792,8 @@ mod tests {
         TestFile {
             key: key.to_string(),
             affinity_imports: std::collections::BTreeSet::new(),
+            gui_imports: std::collections::BTreeSet::new(),
+            is_gui_serial: false,
             conftest_dir: String::new(),
             is_serial: false,
             test_nodes: std::collections::BTreeSet::new(),
@@ -818,6 +820,7 @@ mod tests {
             parallel_buckets,
             work_units,
             serial_files: vec![],
+            gui_files: vec![],
             serial_affinity_imports: vec![],
             split_files: 0,
             split_test_count: 0,
@@ -953,6 +956,7 @@ mod tests {
                 .map(|i| unit(&format!("tests/test_{i}.py"), 1.0, &[], ""))
                 .collect(),
             serial_files: vec![],
+            gui_files: vec![],
             serial_affinity_imports: vec![],
             split_files: 0,
             split_test_count: 0,

@@ -1,6 +1,7 @@
 mod cache;
 mod changed;
 mod discovery;
+mod gui;
 mod imports;
 mod planner;
 mod process;
@@ -23,6 +24,7 @@ use cache::{
 };
 use changed::discover_changed_tests;
 use discovery::discover_test_files;
+use gui::{apply_live_display_gui_guard, DisplayEnv};
 use planner::{
     build_plan_with_options, choose_worker_count_with_split, ExecutionPlan, JobsSource,
     SplitOptions, DEFAULT_SPLIT_THRESHOLD,
@@ -84,7 +86,7 @@ fn run() -> Result<ExitCode, String> {
     };
 
     let plan_start = Instant::now();
-    let tests = if opts.changed {
+    let mut tests = if opts.changed {
         discover_changed_tests(
             &opts.root,
             &opts.search_paths,
@@ -104,6 +106,8 @@ fn run() -> Result<ExitCode, String> {
         }
         return Ok(empty_discovery_exit_code(opts.changed));
     }
+
+    let gui_guard = apply_live_display_gui_guard(&mut tests, &DisplayEnv::from_process_env());
 
     let mut timing_cache = if opts.use_cache {
         load_cache(&opts.cache_file)
@@ -160,6 +164,9 @@ fn run() -> Result<ExitCode, String> {
         "{}",
         format_plan_summary(tests.len(), &plan, dynamic_enabled, plan_ms)
     );
+    if let Some(notice) = gui_guard.format_notice() {
+        println!("{notice}");
+    }
 
     if opts.dry_run || opts.verbose {
         println!("  workers: {}", worker_selection.describe());
@@ -270,10 +277,17 @@ fn format_plan_summary(
     } else {
         String::new()
     };
-    let parallel_note = if dynamic_enabled {
+    let parallel_note = if plan.parallel_buckets.is_empty() && !plan.gui_files.is_empty() {
+        format!("into 1 gui lane ({} file(s))", plan.gui_files.len())
+    } else if dynamic_enabled {
         format!("across {} dynamic worker(s)", plan.parallel_buckets.len())
     } else {
         format!("into {} parallel shard(s)", plan.parallel_buckets.len())
+    };
+    let gui_note = if !plan.parallel_buckets.is_empty() && !plan.gui_files.is_empty() {
+        format!(" + 1 gui lane ({} file(s))", plan.gui_files.len())
+    } else {
+        String::new()
     };
     let serial_note = if plan.serial_files.is_empty() {
         String::new()
@@ -281,7 +295,7 @@ fn format_plan_summary(
         format!(" + {} serial file(s)", plan.serial_files.len())
     };
     format!(
-        "fast-pytest: planned {file_count} test file(s){split_note} {parallel_note}{serial_note} in {plan_ms:.1} ms"
+        "fast-pytest: planned {file_count} test file(s){split_note} {parallel_note}{gui_note}{serial_note} in {plan_ms:.1} ms"
     )
 }
 
@@ -333,6 +347,12 @@ fn format_plan_details(plan: &ExecutionPlan, dynamic_enabled: bool) -> String {
             for f in &b.files {
                 let _ = writeln!(out, "    - {f}");
             }
+        }
+    }
+    if !plan.gui_files.is_empty() {
+        let _ = writeln!(out, "  gui ({} files):", plan.gui_files.len());
+        for f in &plan.gui_files {
+            let _ = writeln!(out, "    - {f}");
         }
     }
     if !plan.serial_files.is_empty() {
@@ -1159,6 +1179,7 @@ pytest = "python -m pytest"
                     conftest_dir: String::new(),
                 },
             ],
+            gui_files: Vec::new(),
             serial_files: vec!["tests/test_serial.py".to_string()],
             serial_affinity_imports: Vec::new(),
             split_files: 0,

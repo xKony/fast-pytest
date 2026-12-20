@@ -324,11 +324,13 @@ where
     let temp_dir = TempDir::create()?;
     let fail_fast_triggered = AtomicBool::new(false);
     let parallel_count = plan.parallel_buckets.len();
-    let total_shards = parallel_count + usize::from(!plan.serial_files.is_empty());
+    let has_gui_lane = !plan.gui_files.is_empty();
+    let lane_count = parallel_count + usize::from(has_gui_lane);
+    let total_shards = lane_count + usize::from(!plan.serial_files.is_empty());
     let mut acc = RunAccumulator::with_capacity(total_shards);
 
     let python_cmd = resolve_python_worker_cmd(&config.pytest_cmd);
-    let need_script = python_cmd.is_some() && (parallel_count > 0 || !plan.serial_files.is_empty());
+    let need_script = python_cmd.is_some() && (lane_count > 0 || !plan.serial_files.is_empty());
     let script_path = if need_script {
         Some(write_worker_script(temp_dir.path())?)
     } else {
@@ -359,9 +361,10 @@ where
     };
 
     let mut serial_worker: Option<WarmWorker> = None;
-    if parallel_count > 0 {
-        let use_dynamic =
-            config.scheduler == SchedulerMode::Dynamic && dynamic_plan_fallback(plan).is_none();
+    if lane_count > 0 {
+        let use_dynamic = parallel_count > 0
+            && config.scheduler == SchedulerMode::Dynamic
+            && dynamic_plan_fallback(plan).is_none();
         if let (true, Some(py_cmd), Some(script)) =
             (use_dynamic, python_cmd.as_ref(), script_path.as_deref())
         {
@@ -371,58 +374,118 @@ where
                 .map(String::as_str)
                 .collect();
             let serial_imports_opt = (!plan.serial_files.is_empty()).then_some(&serial_imports);
-            let pool = run_dynamic_pool(
-                &plan.work_units,
-                parallel_count,
-                py_cmd,
-                script,
-                serial_imports_opt,
-                &ctx,
-                &mut on_shard_finish,
-            )?;
+            let mut gui_res: Option<Result<ShardResult, String>> = None;
+            let pool_res = thread::scope(|s| {
+                let ctx_ref = &ctx;
+                let gui_handle = has_gui_lane.then(|| {
+                    s.spawn(move || {
+                        let gui_junit = ctx_ref.temp_dir.join("junit-gui.xml");
+                        run_shard_process(
+                            "gui".to_string(),
+                            "gui",
+                            lane_count,
+                            &plan.gui_files,
+                            &gui_junit,
+                            ctx_ref,
+                        )
+                    })
+                });
+
+                let pool_res = run_dynamic_pool(
+                    &plan.work_units,
+                    parallel_count,
+                    py_cmd,
+                    script,
+                    serial_imports_opt,
+                    ctx_ref,
+                    &mut on_shard_finish,
+                );
+                if pool_res.is_err() {
+                    ctx_ref.abort.store(true, Ordering::SeqCst);
+                }
+
+                if let Some(handle) = gui_handle {
+                    gui_res =
+                        Some(handle.join().unwrap_or_else(|_| {
+                            Err("gui lane worker thread panicked".to_string())
+                        }));
+                }
+                pool_res
+            });
+
+            let pool = pool_res?;
             serial_worker = pool.serial_worker;
             acc.failed_files.extend(pool.failed_files);
             for sr in pool.results {
                 acc.record(sr);
             }
+            if let Some(res) = gui_res {
+                let mut first_err: Option<String> = None;
+                record_lane_result(
+                    res,
+                    &plan.gui_files,
+                    &mut acc,
+                    &ctx,
+                    &mut first_err,
+                    &mut on_shard_finish,
+                );
+                if let Some(err) = first_err {
+                    if let Some(worker) = serial_worker.take() {
+                        worker.shutdown();
+                    }
+                    return Err(err);
+                }
+            }
         } else {
+            enum LaneId {
+                Bucket(usize),
+                Gui,
+            }
+
             let mut first_err: Option<String> = None;
             thread::scope(|s| {
-                let (tx, rx) = mpsc::channel::<(usize, Result<ShardResult, String>)>();
+                let (tx, rx) = mpsc::channel::<(LaneId, Result<ShardResult, String>)>();
                 let ctx_ref = &ctx;
 
                 for (bucket_idx, bucket) in plan.parallel_buckets.iter().enumerate() {
                     let tx_clone = tx.clone();
                     s.spawn(move || {
-                        let res = run_bucket(bucket, parallel_count, ctx_ref);
-                        let _ = tx_clone.send((bucket_idx, res));
+                        let res = run_bucket(bucket, lane_count, ctx_ref);
+                        let _ = tx_clone.send((LaneId::Bucket(bucket_idx), res));
+                    });
+                }
+                if has_gui_lane {
+                    let tx_clone = tx.clone();
+                    s.spawn(move || {
+                        let gui_junit = ctx_ref.temp_dir.join("junit-gui.xml");
+                        let res = run_shard_process(
+                            "gui".to_string(),
+                            "gui",
+                            lane_count,
+                            &plan.gui_files,
+                            &gui_junit,
+                            ctx_ref,
+                        );
+                        let _ = tx_clone.send((LaneId::Gui, res));
                     });
                 }
                 drop(tx);
 
-                for (bucket_idx, res) in rx {
-                    match res {
-                        Ok(sr) => {
-                            if sr.aborted || sr.outcome != RunOutcome::Passed {
-                                acc.mark_failed_targets(&plan.parallel_buckets[bucket_idx].files);
-                            }
-                            if sr.aborted {
-                                continue;
-                            }
-                            if config.fail_fast && sr.outcome == RunOutcome::Failed {
-                                fail_fast_triggered.store(true, Ordering::SeqCst);
-                            }
-                            on_shard_finish(&sr);
-                            acc.record(sr);
+                for (lane_id, res) in rx {
+                    let targets = match lane_id {
+                        LaneId::Bucket(bucket_idx) => {
+                            plan.parallel_buckets[bucket_idx].files.as_slice()
                         }
-                        Err(err) => {
-                            acc.mark_failed_targets(&plan.parallel_buckets[bucket_idx].files);
-                            if first_err.is_none() {
-                                first_err = Some(err);
-                                ctx.abort.store(true, Ordering::SeqCst);
-                            }
-                        }
-                    }
+                        LaneId::Gui => plan.gui_files.as_slice(),
+                    };
+                    record_lane_result(
+                        res,
+                        targets,
+                        &mut acc,
+                        &ctx,
+                        &mut first_err,
+                        &mut on_shard_finish,
+                    );
                 }
             });
 
@@ -490,6 +553,38 @@ where
         startup_overheads: acc.startup_overheads,
         collection_samples: acc.collection_samples,
     })
+}
+
+fn record_lane_result(
+    res: Result<ShardResult, String>,
+    targets: &[String],
+    acc: &mut RunAccumulator,
+    ctx: &RunContext<'_>,
+    first_err: &mut Option<String>,
+    on_shard_finish: &mut impl FnMut(&ShardResult),
+) {
+    match res {
+        Ok(sr) => {
+            if sr.aborted || sr.outcome != RunOutcome::Passed {
+                acc.mark_failed_targets(targets);
+            }
+            if sr.aborted {
+                return;
+            }
+            if ctx.config.fail_fast && sr.outcome == RunOutcome::Failed {
+                ctx.abort.store(true, Ordering::SeqCst);
+            }
+            on_shard_finish(&sr);
+            acc.record(sr);
+        }
+        Err(err) => {
+            acc.mark_failed_targets(targets);
+            if first_err.is_none() {
+                *first_err = Some(err);
+                ctx.abort.store(true, Ordering::SeqCst);
+            }
+        }
+    }
 }
 
 fn run_bucket(
@@ -1017,6 +1112,7 @@ exit "$EXIT_CODE"
                 },
             ],
             work_units: vec![],
+            gui_files: Vec::new(),
             serial_files: vec!["tests/test_serial.py".to_string()],
             serial_affinity_imports: Vec::new(),
             split_files: 0,
@@ -1150,6 +1246,7 @@ exit "$EXIT_CODE"
                 affinity_groups: vec![],
             }],
             work_units: vec![],
+            gui_files: Vec::new(),
             serial_files: vec!["tests/test_serial.py".to_string()],
             serial_affinity_imports: Vec::new(),
             split_files: 0,
@@ -1211,6 +1308,7 @@ exit "$EXIT_CODE"
                 },
             ],
             work_units: vec![],
+            gui_files: Vec::new(),
             serial_files: vec!["tests/test_serial.py".to_string()],
             serial_affinity_imports: Vec::new(),
             split_files: 0,
@@ -1363,6 +1461,7 @@ def main(args):
                 work_unit("tests/test_fail_after_pass.py", 20.0),
                 work_unit("tests/test_hang_until_aborted.py", 10.0),
             ],
+            gui_files: vec![],
             serial_files: vec![],
             serial_affinity_imports: vec![],
             split_files: 0,
@@ -1495,6 +1594,7 @@ def main(args):
                 work_unit("tests/test_fail_fast.py", 20.0),
                 work_unit("tests/test_never_run.py", 10.0),
             ],
+            gui_files: vec![],
             serial_files: vec![],
             serial_affinity_imports: vec![],
             split_files: 0,
@@ -1600,6 +1700,7 @@ def main(args):
         ExecutionPlan {
             parallel_buckets,
             work_units,
+            gui_files: Vec::new(),
             serial_files: Vec::new(),
             serial_affinity_imports: Vec::new(),
             split_files: 0,
@@ -1684,6 +1785,7 @@ def main(args):
                 },
             ],
             work_units: vec![],
+            gui_files: vec![],
             serial_files: vec![],
             serial_affinity_imports: vec![],
             split_files: 0,
@@ -1770,6 +1872,7 @@ def main(args):
                 work_unit("tests/test_crash.py", 20.0),
                 work_unit("tests/test_never_run.py", 10.0),
             ],
+            gui_files: vec![],
             serial_files: vec![],
             serial_affinity_imports: vec![],
             split_files: 0,
@@ -1843,6 +1946,7 @@ def main(args, plugins=None):
                 affinity_imports: vec!["pandas".to_string()],
                 conftest_dir: String::new(),
             }],
+            gui_files: vec![],
             serial_files: vec![],
             serial_affinity_imports: vec![],
             split_files: 0,
@@ -1968,6 +2072,7 @@ def main(args, plugins=None):
                     conftest_dir: String::new(),
                 },
             ],
+            gui_files: Vec::new(),
             serial_files: vec!["tests/test_serial.py".to_string()],
             serial_affinity_imports: vec!["openpyxl".to_string(), "polars".to_string()],
             split_files: 0,

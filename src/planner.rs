@@ -162,7 +162,10 @@ pub fn choose_worker_count_with_split(
         };
     }
 
-    let parallel_tests: Vec<&TestFile> = tests.iter().filter(|t| !t.is_serial).collect();
+    let parallel_tests: Vec<&TestFile> = tests
+        .iter()
+        .filter(|t| !t.is_serial && !t.is_gui_serial)
+        .collect();
     if parallel_tests.is_empty() {
         return WorkerSelection {
             jobs: 1,
@@ -489,6 +492,9 @@ impl Bucket {
 pub struct ExecutionPlan {
     pub parallel_buckets: Vec<Bucket>,
     pub work_units: Vec<WorkUnit>,
+    /// Live-display GUI test files executed sequentially inside a single dedicated
+    /// process concurrently with non-GUI parallel shards (never split).
+    pub gui_files: Vec<String>,
     pub serial_files: Vec<String>,
     /// Sorted, deduplicated affinity imports across `serial_files` used to elect the
     /// best-matching warm dynamic worker for the serial lane.
@@ -522,6 +528,7 @@ pub fn build_plan_with_options(
     max_jobs: usize,
     split_opts: SplitOptions,
 ) -> ExecutionPlan {
+    let mut gui_files = Vec::new();
     let mut serial_files = Vec::new();
     let mut serial_import_set: BTreeSet<String> = BTreeSet::new();
     let mut parallel_tests: Vec<(&TestFile, f64)> = Vec::new();
@@ -532,6 +539,8 @@ pub fn build_plan_with_options(
             for imp in &test.affinity_imports {
                 serial_import_set.insert(imp.clone());
             }
+        } else if test.is_gui_serial {
+            gui_files.push(test.key.clone());
         } else {
             let est = estimate_file_duration(test, cache);
             parallel_tests.push((test, est));
@@ -539,10 +548,28 @@ pub fn build_plan_with_options(
     }
     let serial_affinity_imports: Vec<String> = serial_import_set.into_iter().collect();
 
+    // When live-display GUI files are present and all cached non-GUI tests together take
+    // no longer than spawning a separate Python worker, run them inside the single GUI
+    // process to avoid extra interpreter startup and double-import overhead.
+    if !gui_files.is_empty() && !parallel_tests.is_empty() {
+        let cached_parallel = parallel_tests
+            .iter()
+            .filter(|(t, _)| cache.contains_key(&t.key))
+            .count();
+        let total_non_gui_est: f64 = parallel_tests.iter().map(|(_, est)| *est).sum();
+        let (worker_startup, collection_overhead) = resolve_overhead_model(cache, cfg!(windows));
+        let shard_overhead = worker_startup + collection_overhead;
+        if cached_parallel * 2 >= parallel_tests.len() && total_non_gui_est <= shard_overhead {
+            gui_files.extend(parallel_tests.drain(..).map(|(t, _)| t.key.clone()));
+            gui_files.sort();
+        }
+    }
+
     if parallel_tests.is_empty() {
         return ExecutionPlan {
             parallel_buckets: Vec::new(),
             work_units: Vec::new(),
+            gui_files,
             serial_files,
             serial_affinity_imports,
             split_files: 0,
@@ -592,6 +619,7 @@ pub fn build_plan_with_options(
     ExecutionPlan {
         parallel_buckets,
         work_units,
+        gui_files,
         serial_files,
         serial_affinity_imports,
         split_files,
@@ -841,7 +869,7 @@ fn verified_split_nodes<'a>(
     test: &'a TestFile,
     cache: &'a TimingCache,
 ) -> Option<Vec<(&'a str, f64)>> {
-    if test.is_serial || !test.split_safe || test.test_nodes.len() < 2 {
+    if test.is_serial || test.is_gui_serial || !test.split_safe || test.test_nodes.len() < 2 {
         return None;
     }
     let cached = cached_test_durations_for_file(cache, &test.key);
@@ -1015,6 +1043,8 @@ mod tests {
         TestFile {
             key: key.to_string(),
             affinity_imports: imports.iter().map(|s| (*s).to_string()).collect(),
+            gui_imports: std::collections::BTreeSet::new(),
+            is_gui_serial: false,
             conftest_dir: conftest.to_string(),
             is_serial: serial,
             test_nodes: std::collections::BTreeSet::new(),
@@ -1242,6 +1272,8 @@ mod tests {
         TestFile {
             key: key.to_string(),
             affinity_imports: imports.iter().map(|s| (*s).to_string()).collect(),
+            gui_imports: std::collections::BTreeSet::new(),
+            is_gui_serial: false,
             conftest_dir: String::new(),
             is_serial: false,
             test_nodes: nodes.iter().map(|n| format!("{key}::{n}")).collect(),
@@ -1948,6 +1980,63 @@ mod tests {
             "import-cost-aware tuning ({}) should select fewer workers than legacy constant-overhead model ({})",
             sel_with_costs.jobs,
             sel_legacy.jobs
+        );
+    }
+
+    #[test]
+    fn build_plan_should_keep_gui_files_in_concurrent_gui_lane_without_splitting() {
+        let mut gui = make_splittable_test(
+            "tests/test_ui.py",
+            &["PySide6"],
+            &["test_a", "test_b"],
+            false,
+        );
+        gui.is_gui_serial = true;
+        let tests = vec![
+            gui,
+            make_test("tests/test_slow_a.py", &[], "", false),
+            make_test("tests/test_slow_b.py", &[], "", false),
+        ];
+        let mut cache = TimingCache::new();
+        cache.insert("tests/test_ui.py".to_string(), 12.0);
+        cache.insert("tests/test_ui.py::test_a".to_string(), 6.0);
+        cache.insert("tests/test_ui.py::test_b".to_string(), 6.0);
+        cache.insert("tests/test_slow_a.py".to_string(), 3.0);
+        cache.insert("tests/test_slow_b.py".to_string(), 3.0);
+        cache.insert(crate::cache::WORKER_STARTUP_KEY.to_string(), 0.5);
+
+        let plan = build_plan(&tests, &cache, 4);
+        assert_eq!(plan.gui_files, vec!["tests/test_ui.py"]);
+        assert!(plan.serial_files.is_empty());
+        assert_eq!(plan.split_files, 0);
+        assert_eq!(plan.parallel_buckets.len(), 2);
+    }
+
+    #[test]
+    fn build_plan_should_fold_tiny_cached_non_gui_tests_into_gui_lane() {
+        let mut gui = make_test("tests/test_ui.py", &["PySide6"], "", false);
+        gui.is_gui_serial = true;
+        let tests = vec![
+            gui,
+            make_test("tests/test_unit_a.py", &[], "", false),
+            make_test("tests/test_unit_b.py", &[], "", false),
+        ];
+        let mut cache = TimingCache::new();
+        cache.insert("tests/test_ui.py".to_string(), 12.0);
+        cache.insert("tests/test_unit_a.py".to_string(), 0.15);
+        cache.insert("tests/test_unit_b.py".to_string(), 0.20);
+        cache.insert(crate::cache::WORKER_STARTUP_KEY.to_string(), 0.55);
+
+        let plan = build_plan(&tests, &cache, 4);
+        assert!(plan.parallel_buckets.is_empty());
+        assert!(plan.work_units.is_empty());
+        assert_eq!(
+            plan.gui_files,
+            vec![
+                "tests/test_ui.py",
+                "tests/test_unit_a.py",
+                "tests/test_unit_b.py",
+            ]
         );
     }
 }

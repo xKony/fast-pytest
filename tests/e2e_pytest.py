@@ -40,7 +40,10 @@ def resolve_binary(argv: list[str]) -> Path:
 
 
 def run_cmd(
-    args: list[str], cwd: Path, check: bool = True
+    args: list[str],
+    cwd: Path,
+    check: bool = True,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     proc = subprocess.run(
         args,
@@ -49,6 +52,7 @@ def run_cmd(
         text=True,
         encoding="utf-8",
         errors="replace",
+        env=env,
     )
     if check and proc.returncode != 0:
         raise AssertionError(
@@ -176,7 +180,7 @@ def main() -> None:
         setup_sample_repo(repo)
 
         # 1. Parallel run + serial lane + aggregated summary + timing cache + merged JUnit XML
-        print("[1/9] Parallel run, serial lane, summary counts, cache, merged JUnit XML...")
+        print("[1/10] Parallel run, serial lane, summary counts, cache, merged JUnit XML...")
         res = run_cmd(
             [
                 str(binary),
@@ -228,7 +232,7 @@ def main() -> None:
         assert len(root.findall("testsuite")) >= 2
 
         # 2. Forwarded --junitxml after `--` should also merge cleanly
-        print("[2/9] Forwarded --junitxml after `--`...")
+        print("[2/10] Forwarded --junitxml after `--`...")
         res_fwd = run_cmd(
             [
                 str(binary),
@@ -246,7 +250,7 @@ def main() -> None:
         assert int(fwd_tree.getroot().attrib["tests"]) == 8
 
         # 3. [tool.fast-pytest] project config in pyproject.toml
-        print("[3/9] [tool.fast-pytest] config in pyproject.toml...")
+        print("[3/10] [tool.fast-pytest] config in pyproject.toml...")
         write_file(
             repo / "tests" / "test_pattern_serial.py",
             """import os
@@ -298,7 +302,7 @@ jobs = 2
         run_cmd(["git", "checkout", "--", "pyproject.toml"], repo)
 
         # 4. --changed mode (Python import graph + non-Python data file)
-        print("[4/9] --changed mode (Python import + data file)...")
+        print("[4/10] --changed mode (Python import + data file)...")
         write_file(
             repo / "pkg" / "math_ops.py",
             """def add(a: int, b: int) -> int:
@@ -327,7 +331,7 @@ def unused_branch(x: int) -> int:
         run_cmd(["git", "checkout", "--", "data/sample.json"], repo)
 
         # 5. Exit code 5 when no tests collected
-        print("[5/9] Exit code 5 when -k selects nothing...")
+        print("[5/10] Exit code 5 when -k selects nothing...")
         res_empty = run_cmd(
             [
                 str(binary),
@@ -348,7 +352,7 @@ def unused_branch(x: int) -> int:
         assert "NO TESTS COLLECTED" in res_empty.stdout, res_empty.stdout
 
         # 6. Cross-shard fail-fast (-x) cancels slow sibling shard and skips serial lane
-        print("[6/9] Cross-shard fail-fast (-x)...")
+        print("[6/10] Cross-shard fail-fast (-x)...")
         ff_repo = tmp_dir / "failfast-repo"
         ff_repo.mkdir()
         write_file(
@@ -395,7 +399,7 @@ def test_serial_skipped():
             and importlib.util.find_spec("coverage") is not None
         )
         if has_pytest_cov:
-            print("[7/9] Coverage isolation & combining (--cov)...")
+            print("[7/10] Coverage isolation & combining (--cov)...")
             res_cov = run_cmd(
                 [
                     str(binary),
@@ -435,11 +439,11 @@ def test_serial_skipped():
                 f"expected exit code 1 for --cov-fail-under=100, got {res_cov_fail.returncode}"
             )
         else:
-            print("[7/9] Skipping --cov E2E test (pytest-cov not installed in this Python)")
+            print("[7/10] Skipping --cov E2E test (pytest-cov not installed in this Python)")
 
         # 8. Slow outlier file splitting (per-test cache, parametrized tests,
         #    class methods, module-fixture & serial safety fallbacks, newly added test fallback)
-        print("[8/9] Slow outlier file splitting & safety guardrails...")
+        print("[8/10] Slow outlier file splitting & safety guardrails...")
         split_repo = tmp_dir / "split-repo"
         split_repo.mkdir()
         write_file(
@@ -605,7 +609,7 @@ def test_serial_2():
 
         # 9. Dynamic work-stealing with persistent warm workers, stale-cache speedup,
         #    dynamic fail-fast, and --static fallback
-        print("[9/9] Dynamic work-stealing, warm worker reuse, fail-fast, and --static fallback...")
+        print("[9/10] Dynamic work-stealing, warm worker reuse, fail-fast, and --static fallback...")
         dyn_repo = tmp_dir / "dynamic-repo"
         dyn_repo.mkdir()
         write_file(
@@ -845,6 +849,122 @@ def test_queued():
             f"dynamic fail-fast took too long ({dyn_ff_elapsed:.2f}s)"
         )
         assert "FAILED (1 failed)" in res_dyn_ff.stdout, res_dyn_ff.stdout
+
+        # Live-display GUI guard serializes Qt test files (preventing focus conflicts &
+        # outlier splitting) unless QT_QPA_PLATFORM is set to a headless backend.
+        print("[10/10] Live-display GUI auto-serialization and offscreen bypass...")
+        gui_repo = tmp_dir / "gui-repo"
+        gui_repo.mkdir()
+        write_file(
+            gui_repo / "tests" / "test_unit.py",
+            """def test_fast_unit():
+    assert 1 + 1 == 2
+""",
+        )
+        for name in ("test_ui_a.py", "test_ui_b.py"):
+            write_file(
+                gui_repo / "tests" / name,
+                """import os
+import time
+
+try:
+    from PySide6.QtWidgets import QApplication  # noqa: F401
+except ImportError:
+    pass
+
+
+def test_popup_one():
+    time.sleep(0.15)
+    assert os.environ.get("PYTEST_SHARD_ID") is not None
+
+
+def test_popup_two():
+    time.sleep(0.15)
+    assert True
+""",
+            )
+        gui_cache = gui_repo / ".fast-pytest-cache.json"
+        live_env = os.environ.copy()
+        live_env["QT_QPA_PLATFORM"] = "xcb"
+        res_gui_live_dry = run_cmd(
+            [
+                str(binary),
+                "-j",
+                "4",
+                "--dry-run",
+                "--cache-file",
+                str(gui_cache),
+                "--pytest",
+                pytest_override,
+            ],
+            gui_repo,
+            env=live_env,
+        )
+        assert "grouped 2 GUI test file(s) (PySide6)" in res_gui_live_dry.stdout, (
+            res_gui_live_dry.stdout
+        )
+        assert "QT_QPA_PLATFORM=offscreen" in res_gui_live_dry.stdout, (
+            res_gui_live_dry.stdout
+        )
+        assert "gui (2 files):" in res_gui_live_dry.stdout, res_gui_live_dry.stdout
+
+        res_gui_live = run_cmd(
+            [
+                str(binary),
+                "-j",
+                "4",
+                "--cache-file",
+                str(gui_cache),
+                "--pytest",
+                pytest_override,
+            ],
+            gui_repo,
+            env=live_env,
+        )
+        assert "PASSED (5 passed)" in res_gui_live.stdout, res_gui_live.stdout
+        assert "[PASS] gui" in res_gui_live.stdout, res_gui_live.stdout
+
+        # Warm cache still keeps Qt files grouped in one GUI lane (no node splitting),
+        # and folds tiny non-GUI tests into that single process to avoid extra spawn cost.
+        res_gui_live_warm = run_cmd(
+            [
+                str(binary),
+                "-j",
+                "4",
+                "--dry-run",
+                "--cache-file",
+                str(gui_cache),
+                "--pytest",
+                pytest_override,
+            ],
+            gui_repo,
+            env=live_env,
+        )
+        assert "split into" not in res_gui_live_warm.stdout, res_gui_live_warm.stdout
+        assert "into 1 gui lane (3 file(s))" in res_gui_live_warm.stdout, (
+            res_gui_live_warm.stdout
+        )
+        assert "gui (3 files):" in res_gui_live_warm.stdout, res_gui_live_warm.stdout
+
+        # With QT_QPA_PLATFORM=offscreen, Qt files run in parallel and outlier splitting works.
+        offscreen_env = os.environ.copy()
+        offscreen_env["QT_QPA_PLATFORM"] = "offscreen"
+        res_gui_offscreen = run_cmd(
+            [
+                str(binary),
+                "-j",
+                "4",
+                "--dry-run",
+                "--cache-file",
+                str(gui_cache),
+                "--pytest",
+                pytest_override,
+            ],
+            gui_repo,
+            env=offscreen_env,
+        )
+        assert "grouped" not in res_gui_offscreen.stdout, res_gui_offscreen.stdout
+        assert "gui (" not in res_gui_offscreen.stdout, res_gui_offscreen.stdout
 
         print("All E2E tests passed!")
     finally:

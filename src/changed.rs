@@ -9,7 +9,7 @@ use crate::discovery::{
     read_python_source, resolve_walk_roots, walk_files, wildcard_match, LocalModuleResolver,
     TestFile, PARALLEL_READ_THRESHOLD,
 };
-use crate::imports::{expand_affinity_imports, extract_import_targets, ModulePath};
+use crate::imports::{expand_affinity_and_gui_imports, extract_import_targets, ModulePath};
 use crate::pytest_config::load_pytest_config;
 
 /// Root-level config/fixture files whose modification conservatively triggers all tests.
@@ -299,6 +299,8 @@ pub fn discover_changed_tests(
                 TestFile {
                     key: key.clone(),
                     affinity_imports: BTreeSet::new(),
+                    gui_imports: BTreeSet::new(),
+                    is_gui_serial: false,
                     conftest_dir,
                     is_serial: analysis.is_serial,
                     test_nodes: analysis.test_nodes,
@@ -311,8 +313,10 @@ pub fn discover_changed_tests(
     let mut resolver = LocalModuleResolver::new(root);
     let mut results = Vec::with_capacity(selected_analyzed.len());
     for (mut test, import_targets) in selected_analyzed.into_iter().flatten() {
-        test.affinity_imports =
-            expand_affinity_imports(&import_targets, |target| resolver.lookup(target));
+        let (affinity_imports, gui_imports) =
+            expand_affinity_and_gui_imports(&import_targets, |target| resolver.lookup(target));
+        test.affinity_imports = affinity_imports;
+        test.gui_imports = gui_imports;
         results.push(test);
     }
 

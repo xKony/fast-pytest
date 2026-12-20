@@ -6,8 +6,8 @@ use std::rc::Rc;
 #[cfg(test)]
 use crate::imports::for_each_logical_code_line;
 use crate::imports::{
-    expand_affinity_imports, extract_import_targets, for_each_logical_code_line_with_strings,
-    ImportTargetExtractor,
+    expand_affinity_and_gui_imports, extract_import_targets,
+    for_each_logical_code_line_with_strings, ImportTargetExtractor,
 };
 use crate::pytest_config::{load_pytest_config, PytestConfig};
 
@@ -83,6 +83,10 @@ pub struct TestFile {
     pub key: String,
     /// Top-level non-stdlib imported module names (used for import-affinity clustering).
     pub affinity_imports: BTreeSet<String>,
+    /// Direct and transitive GUI / desktop-focus toolkit module names (including stdlib `tkinter`/`turtle`).
+    pub gui_imports: BTreeSet<String>,
+    /// True if auto-assigned to the dedicated single-process GUI lane due to live-display conflicts.
+    pub is_gui_serial: bool,
     /// Nearest ancestor directory containing a `conftest.py`, relative to root.
     pub conftest_dir: String,
     /// True if marked `@pytest.mark.serial` or matched by `--serial-pattern`.
@@ -298,6 +302,8 @@ pub fn discover_test_files_with_config(
                 TestFile {
                     key: key.clone(),
                     affinity_imports: BTreeSet::new(),
+                    gui_imports: BTreeSet::new(),
+                    is_gui_serial: false,
                     conftest_dir,
                     is_serial: analysis.is_serial,
                     test_nodes: analysis.test_nodes,
@@ -312,8 +318,10 @@ pub fn discover_test_files_with_config(
     let mut results = Vec::with_capacity(file_results.len());
     for res in file_results {
         let (mut test, import_targets) = res?;
-        test.affinity_imports =
-            expand_affinity_imports(&import_targets, |target| resolver.lookup(target));
+        let (affinity_imports, gui_imports) =
+            expand_affinity_and_gui_imports(&import_targets, |target| resolver.lookup(target));
+        test.affinity_imports = affinity_imports;
+        test.gui_imports = gui_imports;
         results.push(test);
     }
 

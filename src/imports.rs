@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
+use crate::gui::classify_gui_module;
+
 /// Python standard library modules excluded from third-party import affinity signatures.
 const STDLIB_MODULES: &[&str] = &[
     "__future__",
@@ -256,14 +258,38 @@ pub fn affinity_imports_from_targets(targets: &BTreeSet<String>) -> BTreeSet<Str
 /// (and `None` for third-party or unresolved symbol targets). Targets are scanned in reverse
 /// order so deeper resolved modules (e.g. `bizapp.excel_verifier`) shadow their bare parent
 /// (`bizapp`), avoiding pulling in unrelated re-exports from package `__init__.py` files.
+#[cfg(test)]
 pub(crate) fn expand_affinity_imports<F>(
     direct_targets: &BTreeSet<String>,
-    mut lookup_local: F,
+    lookup_local: F,
 ) -> BTreeSet<String>
 where
     F: FnMut(&str) -> Option<Rc<BTreeSet<String>>>,
 {
+    expand_affinity_and_gui_imports(direct_targets, lookup_local).0
+}
+
+/// Expand `direct_targets` into `(affinity_imports, gui_imports)` by propagating imports
+/// through local project modules up to [`MAX_TRANSITIVE_IMPORT_DEPTH`] hops.
+///
+/// Unlike `affinity_imports`, `gui_imports` also records stdlib GUI modules such as
+/// `tkinter` and `turtle` so live-display serialization catches them too.
+pub(crate) fn expand_affinity_and_gui_imports<F>(
+    direct_targets: &BTreeSet<String>,
+    mut lookup_local: F,
+) -> (BTreeSet<String>, BTreeSet<String>)
+where
+    F: FnMut(&str) -> Option<Rc<BTreeSet<String>>>,
+{
     let mut affinity = affinity_imports_from_targets(direct_targets);
+    let mut gui_imports = BTreeSet::new();
+    for target in direct_targets {
+        if let Some(top) = target.split('.').next() {
+            if classify_gui_module(top).is_some() {
+                gui_imports.insert(top.to_string());
+            }
+        }
+    }
     let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut queue: std::collections::VecDeque<(Rc<BTreeSet<String>>, usize)> =
         std::collections::VecDeque::new();
@@ -273,6 +299,7 @@ where
         0,
         &mut visited,
         &mut affinity,
+        &mut gui_imports,
         &mut queue,
         &mut lookup_local,
     );
@@ -283,12 +310,13 @@ where
             depth,
             &mut visited,
             &mut affinity,
+            &mut gui_imports,
             &mut queue,
             &mut lookup_local,
         );
     }
 
-    affinity
+    (affinity, gui_imports)
 }
 
 fn enqueue_local_targets<F>(
@@ -296,6 +324,7 @@ fn enqueue_local_targets<F>(
     depth: usize,
     visited: &mut std::collections::HashSet<String>,
     affinity: &mut BTreeSet<String>,
+    gui_imports: &mut BTreeSet<String>,
     queue: &mut std::collections::VecDeque<(Rc<BTreeSet<String>>, usize)>,
     lookup_local: &mut F,
 ) where
@@ -329,6 +358,9 @@ fn enqueue_local_targets<F>(
             if let Some(child_top) = child.split('.').next() {
                 if !is_stdlib(child_top) {
                     affinity.insert(child_top.to_string());
+                }
+                if classify_gui_module(child_top).is_some() {
+                    gui_imports.insert(child_top.to_string());
                 }
             }
         }
@@ -910,5 +942,33 @@ def f(): pass
         let affinity = expand_affinity_imports(&direct, |m| graph.get(m).map(Rc::clone));
         assert!(affinity.contains("m4"));
         assert!(!affinity.contains("too_deep"));
+    }
+
+    #[test]
+    fn expand_affinity_and_gui_imports_should_detect_direct_stdlib_and_transitive_gui() {
+        let mut graph: std::collections::HashMap<&str, Rc<BTreeSet<String>>> =
+            std::collections::HashMap::new();
+        graph.insert(
+            "myapp.ui",
+            Rc::new(
+                ["PySide6.QtWidgets".to_string(), "tkinter".to_string()]
+                    .into_iter()
+                    .collect(),
+            ),
+        );
+
+        let direct_tk: BTreeSet<String> = ["tkinter.ttk".to_string()].into_iter().collect();
+        let (aff_tk, gui_tk) =
+            expand_affinity_and_gui_imports(&direct_tk, |m| graph.get(m).map(Rc::clone));
+        assert!(aff_tk.is_empty());
+        assert!(gui_tk.contains("tkinter"));
+
+        let direct_trans: BTreeSet<String> = ["myapp.ui".to_string()].into_iter().collect();
+        let (aff_trans, gui_trans) =
+            expand_affinity_and_gui_imports(&direct_trans, |m| graph.get(m).map(Rc::clone));
+        assert!(aff_trans.contains("PySide6"));
+        assert!(!aff_trans.contains("tkinter"));
+        assert!(gui_trans.contains("PySide6"));
+        assert!(gui_trans.contains("tkinter"));
     }
 }
