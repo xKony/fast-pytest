@@ -11,3 +11,7 @@ repository = "https://github.com/xKony/fast-pytest"
 lto = true
 codegen-units = 1
 strip = true
+
+[lints.clippy]
+perf = "warn"
+redundant_clone = "warn"

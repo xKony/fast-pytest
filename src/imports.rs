@@ -546,8 +546,10 @@ impl ImportTargetExtractor {
         }
 
         if let Some(base) = self.active_from_base.as_deref() {
-            let ended = line.contains(')');
-            let chunk = line.split(')').next().unwrap_or("").trim();
+            let (chunk, ended) = match line.split_once(')') {
+                Some((before, _)) => (before.trim(), true),
+                None => (line, false),
+            };
             collect_from_imported_names(base, chunk, &mut self.targets);
             if ended {
                 self.active_from_base = None;
@@ -590,8 +592,10 @@ impl ImportTargetExtractor {
 
             let names_part = raw_names.trim();
             if let Some(after_open) = names_part.strip_prefix('(') {
-                let ended = after_open.contains(')');
-                let chunk = after_open.split(')').next().unwrap_or("").trim();
+                let (chunk, ended) = match after_open.split_once(')') {
+                    Some((before, _)) => (before.trim(), true),
+                    None => (after_open, false),
+                };
                 collect_from_imported_names(&base, chunk, &mut self.targets);
                 if !ended {
                     self.active_from_base = Some(base);

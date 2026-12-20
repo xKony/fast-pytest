@@ -25,10 +25,10 @@ use crate::worker::{
 };
 
 /// Outcome of checking whether dynamic work-stealing can run for a plan and pytest command.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum DynamicDispatch {
     /// Dynamic work-stealing pool will run using the resolved Python command.
-    Enabled,
+    Enabled(PythonWorkerCmd),
     /// Dynamic mode was selected, but degrades to static sharding for the given reason.
     Fallback(&'static str),
     /// Static sharding was selected directly.
@@ -61,7 +61,7 @@ pub fn resolve_dynamic_dispatch(
         return DynamicDispatch::Fallback(reason);
     }
     match resolve_python_worker_cmd(pytest_cmd) {
-        Some(_) => DynamicDispatch::Enabled,
+        Some(py_cmd) => DynamicDispatch::Enabled(py_cmd),
         None => DynamicDispatch::Fallback("non-Python pytest command"),
     }
 }
@@ -297,17 +297,24 @@ impl RunAccumulator {
 pub fn run_plan<F>(
     plan: &ExecutionPlan,
     config: &RunConfig,
+    dynamic_dispatch: Option<&DynamicDispatch>,
     on_shard_finish: F,
 ) -> Result<RunSummary, String>
 where
     F: FnMut(&ShardResult),
 {
     install_signal_handler();
+    let pre_resolved_python = match dynamic_dispatch {
+        Some(DynamicDispatch::Enabled(py_cmd)) => Some(Some(py_cmd.clone())),
+        Some(DynamicDispatch::Fallback("non-Python pytest command")) => Some(None),
+        _ => None,
+    };
     run_plan_with_options(
         plan,
         config,
         MAX_CMDLINE_LEN,
         cancel_flag(),
+        pre_resolved_python,
         on_shard_finish,
     )
 }
@@ -317,6 +324,7 @@ fn run_plan_with_options<F>(
     config: &RunConfig,
     max_cmdline_len: usize,
     cancel: &AtomicBool,
+    pre_resolved_python: Option<Option<PythonWorkerCmd>>,
     mut on_shard_finish: F,
 ) -> Result<RunSummary, String>
 where
@@ -331,7 +339,10 @@ where
     let total_shards = lane_count + usize::from(!plan.serial_files.is_empty());
     let mut acc = RunAccumulator::with_capacity(total_shards);
 
-    let python_cmd = resolve_python_worker_cmd(&config.pytest_cmd);
+    let python_cmd = match pre_resolved_python {
+        Some(resolved) => resolved,
+        None => resolve_python_worker_cmd(&config.pytest_cmd),
+    };
     let need_script = python_cmd.is_some() && (lane_count > 0 || !plan.serial_files.is_empty());
     let script_path = if need_script {
         Some(write_worker_script(temp_dir.path())?)
@@ -539,6 +550,9 @@ where
             &acc.coverage_files,
             &config.root,
             &config.pytest_cmd,
+            python_cmd.as_ref(),
+            temp_dir.path(),
+            cancel,
         )?;
         if !cov_ok && outcome == RunOutcome::Passed {
             outcome = RunOutcome::Failed;
@@ -651,32 +665,43 @@ pub(crate) const MAX_CMDLINE_LEN: usize = 7_000;
 #[cfg(not(windows))]
 pub(crate) const MAX_CMDLINE_LEN: usize = 100_000;
 
-/// Split `files` into contiguous chunks so each process invocation stays within `max_cmdline_len`.
-fn chunk_files_for_cmdline(
-    files: &[String],
+/// Split `items` into contiguous chunks so each process invocation stays within `max_cmdline_len`.
+pub(crate) fn chunk_for_cmdline<T>(
+    items: &[T],
     base_len: usize,
     max_cmdline_len: usize,
-) -> Vec<&[String]> {
-    if files.is_empty() {
+    item_len: impl Fn(&T) -> usize,
+) -> Vec<&[T]> {
+    if items.is_empty() {
         return Vec::new();
     }
     let mut chunks = Vec::new();
     let mut start = 0;
     let mut current_len = base_len;
 
-    for (idx, file) in files.iter().enumerate() {
-        // Account for space separator and potential quoting around the path.
-        let arg_cost = file.len() + 3;
+    for (idx, item) in items.iter().enumerate() {
+        // Account for space separator and potential quoting around the argument.
+        let arg_cost = item_len(item) + 3;
         if idx > start && current_len + arg_cost > max_cmdline_len {
-            chunks.push(&files[start..idx]);
+            chunks.push(&items[start..idx]);
             start = idx;
             current_len = base_len + arg_cost;
         } else {
             current_len += arg_cost;
         }
     }
-    chunks.push(&files[start..]);
+    chunks.push(&items[start..]);
     chunks
+}
+
+/// Split `files` into contiguous chunks so each process invocation stays within `max_cmdline_len`.
+#[cfg(test)]
+fn chunk_files_for_cmdline(
+    files: &[String],
+    base_len: usize,
+    max_cmdline_len: usize,
+) -> Vec<&[String]> {
+    chunk_for_cmdline(files, base_len, max_cmdline_len, String::len)
 }
 
 fn run_shard_process(
@@ -734,7 +759,7 @@ fn run_shard_process(
             0
         };
 
-    let chunks = chunk_files_for_cmdline(files, base_len, ctx.max_cmdline_len);
+    let chunks = chunk_for_cmdline(files, base_len, ctx.max_cmdline_len, String::len);
     let multi_chunk = chunks.len() > 1;
 
     let start = Instant::now();
@@ -1021,8 +1046,7 @@ mod tests {
         let chunks = chunk_files_for_cmdline(&files, 20, 100);
         assert_eq!(chunks.len(), 5);
         assert!(chunks.iter().all(|c| c.len() == 2));
-        let flattened: Vec<&String> = chunks.into_iter().flat_map(|c| c.iter()).collect();
-        assert_eq!(flattened.len(), 10);
+        assert_eq!(chunks.into_iter().flat_map(|c| c.iter()).count(), 10);
     }
 
     /// Create a cross-platform stub "pytest" script in `dir` that:
@@ -1147,7 +1171,7 @@ exit "$EXIT_CODE"
         let cancel = AtomicBool::new(false);
         let mut streamed_labels = Vec::new();
 
-        let summary = run_plan_with_options(&plan, &config, MAX_CMDLINE_LEN, &cancel, |sr| {
+        let summary = run_plan_with_options(&plan, &config, MAX_CMDLINE_LEN, &cancel, None, |sr| {
             streamed_labels.push(sr.label.clone());
         })
         .expect("run_plan_with_options");
@@ -1281,7 +1305,7 @@ exit "$EXIT_CODE"
         let cancel = AtomicBool::new(true);
         let mut callbacks = 0;
 
-        let err = run_plan_with_options(&plan, &config, MAX_CMDLINE_LEN, &cancel, |_| {
+        let err = run_plan_with_options(&plan, &config, MAX_CMDLINE_LEN, &cancel, None, |_| {
             callbacks += 1;
         })
         .expect_err("expected cancelled run to return Err");
@@ -1354,7 +1378,7 @@ exit "$EXIT_CODE"
         let cancel = AtomicBool::new(false);
         let mut streamed_labels = Vec::new();
 
-        let summary = run_plan_with_options(&plan, &config, MAX_CMDLINE_LEN, &cancel, |sr| {
+        let summary = run_plan_with_options(&plan, &config, MAX_CMDLINE_LEN, &cancel, None, |sr| {
             streamed_labels.push(sr.label.clone());
         })
         .expect("run_plan_with_options with fail_fast + junit_output");
@@ -1507,7 +1531,7 @@ def main(args):
         let cancel = AtomicBool::new(false);
         let mut reported = Vec::new();
 
-        let summary = run_plan_with_options(&plan, &config, MAX_CMDLINE_LEN, &cancel, |sr| {
+        let summary = run_plan_with_options(&plan, &config, MAX_CMDLINE_LEN, &cancel, None, |sr| {
             reported.push((sr.label.clone(), sr.outcome, sr.aborted, sr.counts.passed));
         })
         .expect("dynamic fail-fast run");
@@ -1640,7 +1664,7 @@ def main(args):
         let cancel = AtomicBool::new(false);
         let mut reported_count = 0usize;
 
-        let summary = run_plan_with_options(&plan, &config, MAX_CMDLINE_LEN, &cancel, |_| {
+        let summary = run_plan_with_options(&plan, &config, MAX_CMDLINE_LEN, &cancel, None, |_| {
             reported_count += 1;
         })
         .expect("dynamic fail-fast run with 0-unit aborted worker");
@@ -1778,7 +1802,10 @@ def main(args):
         let cmd = PytestCmd::new("python", vec!["-m".to_string(), "pytest".to_string()]);
         assert!(matches!(
             resolve_dynamic_dispatch(SchedulerMode::Dynamic, &plan, &cmd),
-            DynamicDispatch::Enabled
+            DynamicDispatch::Enabled(py_cmd)
+                if py_cmd.program == Path::new("python")
+                    && py_cmd.prefix_args.is_empty()
+                    && py_cmd.extra_pytest_args.is_empty()
         ));
     }
 
@@ -1830,7 +1857,7 @@ def main(args):
         };
         let cancel = AtomicBool::new(false);
         let start = Instant::now();
-        let res = run_plan_with_options(&plan, &config, MAX_CMDLINE_LEN, &cancel, |_| {});
+        let res = run_plan_with_options(&plan, &config, MAX_CMDLINE_LEN, &cancel, None, |_| {});
         let elapsed = start.elapsed();
 
         assert!(res.is_err(), "expected spawn error, got {res:?}");
@@ -1917,7 +1944,7 @@ def main(args):
         };
         let cancel = AtomicBool::new(false);
         let start = Instant::now();
-        let res = run_plan_with_options(&plan, &config, MAX_CMDLINE_LEN, &cancel, |_| {});
+        let res = run_plan_with_options(&plan, &config, MAX_CMDLINE_LEN, &cancel, None, |_| {});
         let elapsed = start.elapsed();
 
         assert!(res.is_err(), "expected worker crash error, got {res:?}");
@@ -1991,7 +2018,7 @@ def main(args, plugins=None):
         };
         let cancel = AtomicBool::new(false);
 
-        let summary = run_plan_with_options(&plan, &config, MAX_CMDLINE_LEN, &cancel, |_| {})
+        let summary = run_plan_with_options(&plan, &config, MAX_CMDLINE_LEN, &cancel, None, |_| {})
             .expect("static timing plugin run");
 
         assert_eq!(summary.outcome, RunOutcome::Passed);
@@ -2117,7 +2144,7 @@ def main(args, plugins=None):
         };
         let cancel = AtomicBool::new(false);
 
-        let summary = run_plan_with_options(&plan, &config, MAX_CMDLINE_LEN, &cancel, |_| {})
+        let summary = run_plan_with_options(&plan, &config, MAX_CMDLINE_LEN, &cancel, None, |_| {})
             .expect("dynamic run with warm serial handoff");
 
         assert_eq!(summary.outcome, RunOutcome::Passed);

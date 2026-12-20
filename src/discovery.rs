@@ -2,14 +2,25 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 #[cfg(test)]
 use crate::imports::for_each_logical_code_line;
 use crate::imports::{
     expand_affinity_and_gui_imports, extract_import_targets,
-    for_each_logical_code_line_with_strings, ImportTargetExtractor,
+    for_each_logical_code_line_with_strings, ImportTargetExtractor, ModulePath,
 };
-use crate::pytest_config::{load_pytest_config, PytestConfig};
+use crate::pytest_config::{load_pytest_config_with_cached_pyproject, PytestConfig};
+
+/// Return the cached logical CPU count reported by `std::thread::available_parallelism()`.
+pub(crate) fn available_cores() -> usize {
+    static CORES: OnceLock<usize> = OnceLock::new();
+    *CORES.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    })
+}
 
 /// Minimum file count before spawning scoped worker threads for parallel reads and analysis.
 pub(crate) const PARALLEL_READ_THRESHOLD: usize = 16;
@@ -26,9 +37,7 @@ where
     if len < threshold {
         return items.iter().map(&f).collect();
     }
-    let available = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
+    let available = available_cores();
     let num_threads = available.min(8).min(len.div_ceil(8)).max(1);
     if num_threads <= 1 {
         return items.iter().map(&f).collect();
@@ -67,13 +76,13 @@ const IGNORED_DIRS: &[&str] = &[
     ".pytest_cache",
     ".mypy_cache",
     ".ruff_cache",
+    ".hypothesis",
     ".tox",
     ".nox",
     ".eggs",
     "target",
     "dist",
     "build",
-    ".generated-suite",
 ];
 
 /// Metadata collected for a single Python test file without executing Python.
@@ -198,12 +207,24 @@ pub fn resolve_walk_roots(
 
 /// Discover test files under `root` (restricted to `search_paths` if non-empty,
 /// or pytest's configured `testpaths` when present).
+#[cfg(test)]
 pub fn discover_test_files(
     root: &Path,
     search_paths: &[PathBuf],
     serial_patterns: &[String],
 ) -> Result<Vec<TestFile>, String> {
-    let pytest_cfg = load_pytest_config(root);
+    discover_test_files_with_cached_pyproject(root, search_paths, serial_patterns, None)
+}
+
+/// Discover test files under `root`, reusing `cached_pyproject` when `pyproject.toml`
+/// was already read while loading `[tool.fast-pytest]`.
+pub fn discover_test_files_with_cached_pyproject(
+    root: &Path,
+    search_paths: &[PathBuf],
+    serial_patterns: &[String],
+    cached_pyproject: Option<&str>,
+) -> Result<Vec<TestFile>, String> {
+    let pytest_cfg = load_pytest_config_with_cached_pyproject(root, cached_pyproject);
     discover_test_files_with_config(root, search_paths, serial_patterns, &pytest_cfg)
 }
 
@@ -326,63 +347,115 @@ pub fn discover_test_files_with_config(
     Ok(results)
 }
 
+const TOP_PKG_ROOT_FILE: u8 = 1 << 0;
+const TOP_PKG_ROOT_DIR: u8 = 1 << 1;
+const TOP_PKG_SRC_FILE: u8 = 1 << 2;
+const TOP_PKG_SRC_DIR: u8 = 1 << 3;
+
 /// Demand-driven, memoized resolver for local Python module imports.
+///
+/// Indexes top-level entries of `root` and `root/src` once up front so third-party
+/// imports require zero `stat()` syscalls, and lazily indexes each imported local
+/// package's `.py` files via `read_dir` to eliminate repeated miss probes.
 pub(crate) struct LocalModuleResolver<'a> {
     root: &'a Path,
-    top_pkg_local: HashMap<String, bool>,
+    top_pkgs: HashMap<String, u8>,
+    indexed_tops: HashSet<String>,
+    module_paths: HashMap<String, PathBuf>,
     module_imports: HashMap<String, Option<Rc<BTreeSet<String>>>>,
 }
 
 impl<'a> LocalModuleResolver<'a> {
     pub(crate) fn new(root: &'a Path) -> Self {
+        let mut top_pkgs: HashMap<String, u8> = HashMap::new();
+        Self::scan_top_level(&mut top_pkgs, root, TOP_PKG_ROOT_FILE, TOP_PKG_ROOT_DIR);
+        Self::scan_top_level(
+            &mut top_pkgs,
+            &root.join("src"),
+            TOP_PKG_SRC_FILE,
+            TOP_PKG_SRC_DIR,
+        );
         Self {
             root,
-            top_pkg_local: HashMap::new(),
+            top_pkgs,
+            indexed_tops: HashSet::new(),
+            module_paths: HashMap::new(),
             module_imports: HashMap::new(),
         }
     }
 
-    fn is_top_pkg_local(&mut self, top: &str) -> bool {
-        if let Some(&cached) = self.top_pkg_local.get(top) {
-            return cached;
+    fn scan_top_level(top_pkgs: &mut HashMap<String, u8>, dir: &Path, file_bit: u8, dir_bit: u8) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let file_name = entry.file_name();
+            let name = file_name.to_string_lossy();
+            if ft.is_dir() {
+                if !IGNORED_DIRS.contains(&name.as_ref()) {
+                    *top_pkgs.entry(name.into_owned()).or_insert(0) |= dir_bit;
+                }
+            } else if ft.is_file() || (ft.is_symlink() && entry.path().is_file()) {
+                if let Some(stem) = name.strip_suffix(".py") {
+                    if !stem.is_empty() {
+                        *top_pkgs.entry(stem.to_string()).or_insert(0) |= file_bit;
+                    }
+                }
+            }
         }
-        let py_name = format!("{top}.py");
-        let src_dir = self.root.join("src");
-        let exists = self.root.join(top).is_dir()
-            || self.root.join(&py_name).is_file()
-            || src_dir.join(top).is_dir()
-            || src_dir.join(&py_name).is_file();
-        self.top_pkg_local.insert(top.to_string(), exists);
-        exists
     }
 
-    fn resolve_module_path(&self, target: &str) -> Option<PathBuf> {
-        let rel_base = target.replace('.', "/");
-        for prefix in ["", "src/"] {
-            let file_rel = format!("{prefix}{rel_base}.py");
-            let file_path = self.root.join(&file_rel);
-            if file_path.is_file() {
-                return Some(file_path);
-            }
-            let init_rel = format!("{prefix}{rel_base}/__init__.py");
-            let init_path = self.root.join(&init_rel);
-            if init_path.is_file() {
-                return Some(init_path);
-            }
+    fn ensure_top_indexed(&mut self, top: &str, mask: u8) {
+        if !self.indexed_tops.insert(top.to_string()) {
+            return;
         }
-        None
+        if mask & TOP_PKG_ROOT_FILE != 0 {
+            self.module_paths
+                .entry(top.to_string())
+                .or_insert_with(|| self.root.join(format!("{top}.py")));
+        }
+        if mask & TOP_PKG_ROOT_DIR != 0 {
+            self.index_package_dir(&self.root.join(top));
+        }
+        if mask & TOP_PKG_SRC_FILE != 0 {
+            self.module_paths
+                .entry(top.to_string())
+                .or_insert_with(|| self.root.join("src").join(format!("{top}.py")));
+        }
+        if mask & TOP_PKG_SRC_DIR != 0 {
+            self.index_package_dir(&self.root.join("src").join(top));
+        }
+    }
+
+    fn index_package_dir(&mut self, dir: &Path) {
+        let root = self.root;
+        let _ = walk_files(dir, &[], &mut |path, name| {
+            if !name.ends_with(".py") {
+                return;
+            }
+            if let Ok(rel) = path.strip_prefix(root) {
+                let key = normalize_rel_path(rel);
+                if let Some(mod_path) = ModulePath::from_file_key(&key) {
+                    self.module_paths
+                        .entry(mod_path.canonical())
+                        .or_insert_with(|| path.to_path_buf());
+                }
+            }
+        });
     }
 
     pub(crate) fn lookup(&mut self, target: &str) -> Option<Rc<BTreeSet<String>>> {
         let top = target.split('.').next()?;
-        if !self.is_top_pkg_local(top) {
-            return None;
-        }
+        let &mask = self.top_pkgs.get(top)?;
         if let Some(cached) = self.module_imports.get(target) {
             return cached.as_ref().map(Rc::clone);
         }
-        let parsed = self.resolve_module_path(target).and_then(|path| {
-            let source = read_python_source(&path).ok()?;
+        self.ensure_top_indexed(top, mask);
+        let parsed = self.module_paths.get(target).and_then(|path| {
+            let source = read_python_source(path).ok()?;
             let rel = path.strip_prefix(self.root).ok()?;
             let key = normalize_rel_path(rel);
             Some(Rc::new(extract_import_targets(&source, &key)))
@@ -730,13 +803,25 @@ fn is_scoped_lifecycle_hook(fn_name: &str) -> bool {
     )
 }
 
+fn contains_call_token(line: &str, needle: &str) -> bool {
+    let bytes = line.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut offset = 0;
+    while let Some(rel) = line[offset..].find(needle) {
+        let idx = offset + rel;
+        if idx == 0 || !is_ident(bytes[idx - 1]) {
+            return true;
+        }
+        offset = idx + 1;
+    }
+    false
+}
+
 fn contains_dynamic_test_hook(line: &str) -> bool {
     line.contains("pytest_generate_tests")
         || line.contains("globals()[")
-        || line.starts_with("exec(")
-        || line.contains(" exec(")
-        || line.starts_with("setattr(")
-        || line.contains(" setattr(")
+        || contains_call_token(line, "exec(")
+        || contains_call_token(line, "setattr(")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -844,36 +929,16 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
 
-    struct TempDirGuard(PathBuf);
-
-    impl TempDirGuard {
-        fn new(label: &str) -> Self {
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "fast-pytest-discovery-{label}-{}-{nanos}-{seq}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&path).expect("create temp test dir");
-            Self(path)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    #[test]
+    fn contains_dynamic_test_hook_should_match_non_ident_boundaries() {
+        assert!(contains_dynamic_test_hook("exec('def test_a(): pass')"));
+        assert!(contains_dynamic_test_hook("(exec('x'))"));
+        assert!(contains_dynamic_test_hook("x=setattr(cls, 'test_a', fn)"));
+        assert!(contains_dynamic_test_hook("globals()['test_a'] = fn"));
+        assert!(!contains_dynamic_test_hook("cursor.execute('SELECT 1')"));
+        assert!(!contains_dynamic_test_hook("my_exec('foo')"));
+        assert!(!contains_dynamic_test_hook("custom_setattr(a, b, c)"));
     }
 
     #[test]
@@ -923,7 +988,7 @@ mod tests {
 
     #[test]
     fn discover_test_files_should_skip_symlink_directory_cycles() {
-        let dir = TempDirGuard::new("symlink-cycle");
+        let dir = crate::process::TempDir::create().expect("create temp dir");
         let tests_dir = dir.path().join("tests");
         fs::create_dir_all(&tests_dir).unwrap();
         fs::write(tests_dir.join("test_ok.py"), "def test_ok(): pass\n").unwrap();
@@ -964,7 +1029,7 @@ mod tests {
 
     #[test]
     fn discover_test_files_should_respect_ignored_dirs_and_norecursedirs_with_search_paths() {
-        let dir = TempDirGuard::new("search-paths-ignore");
+        let dir = crate::process::TempDir::create().expect("create temp dir");
         fs::write(
             dir.path().join("pytest.ini"),
             "[pytest]\nnorecursedirs = custom_skip\n",
@@ -1010,7 +1075,7 @@ mod tests {
 
     #[test]
     fn discover_test_files_should_handle_non_utf8_python_files() {
-        let dir = TempDirGuard::new("non-utf8");
+        let dir = crate::process::TempDir::create().expect("create temp dir");
         fs::create_dir_all(dir.path().join("tests")).unwrap();
         fs::write(
             dir.path().join("tests/test_latin1.py"),
@@ -1026,7 +1091,7 @@ mod tests {
 
     #[test]
     fn discover_test_files_should_deduplicate_normalized_search_paths() {
-        let dir = TempDirGuard::new("dedup-paths");
+        let dir = crate::process::TempDir::create().expect("create temp dir");
         fs::create_dir_all(dir.path().join("tests/sub")).unwrap();
         fs::write(dir.path().join("tests/test_a.py"), "def test_a(): pass\n").unwrap();
 
@@ -1048,7 +1113,7 @@ mod tests {
 
     #[test]
     fn discover_test_files_should_error_on_missing_search_path() {
-        let dir = TempDirGuard::new("missing-search-path");
+        let dir = crate::process::TempDir::create().expect("create temp dir");
         let err = discover_test_files(dir.path(), &[PathBuf::from("tests/nonexistent.py")], &[])
             .expect_err("missing search path should fail");
         assert!(
@@ -1190,7 +1255,7 @@ def test_café(shared_café):
 
     #[test]
     fn discover_test_files_should_disable_split_for_scoped_ancestor_conftest() {
-        let dir = TempDirGuard::new("ancestor-conftest-scope");
+        let dir = crate::process::TempDir::create().expect("create temp dir");
         let root = dir.path();
 
         fs::create_dir_all(root.join("tests/scoped/nested")).unwrap();
@@ -1343,7 +1408,7 @@ class TestGroup:
 
     #[test]
     fn discover_test_files_should_propagate_transitive_third_party_imports() {
-        let guard = TempDirGuard::new("transitive-affinity");
+        let guard = crate::process::TempDir::create().expect("create temp dir");
         let root = guard.path();
         fs::create_dir_all(root.join("bizapp")).unwrap();
         fs::create_dir_all(root.join("tests")).unwrap();

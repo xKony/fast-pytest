@@ -14,22 +14,21 @@ mod worker;
 use std::env;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, ExitCode};
-use std::thread;
+use std::process::ExitCode;
 use std::time::Instant;
 
 use cache::{
     has_partial_run_flags, load_cache, merge_run_timings, save_cache, update_import_costs,
     update_startup_overhead, update_worker_startup,
 };
-use changed::discover_changed_tests;
-use discovery::discover_test_files;
+use changed::discover_changed_tests_with_cached_pyproject;
+use discovery::{available_cores, discover_test_files_with_cached_pyproject};
 use gui::{apply_live_display_gui_guard, DisplayEnv};
 use planner::{
     choose_workers_and_build_plan, ExecutionPlan, JobsSource, SplitOptions, DEFAULT_SPLIT_THRESHOLD,
 };
 use process::is_cancelled;
-use pytest_config::load_fast_pytest_config;
+use pytest_config::load_fast_pytest_config_with_source;
 use reports::{extract_coverage_config, extract_junitxml_arg};
 use runner::{
     dynamic_plan_fallback, has_fail_fast_flag, resolve_dynamic_dispatch, run_plan, DynamicDispatch,
@@ -54,6 +53,7 @@ struct CliOptions {
     dry_run: bool,
     verbose: bool,
     extra_pytest_args: Vec<String>,
+    cached_pyproject: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -86,15 +86,21 @@ fn run() -> Result<ExitCode, String> {
 
     let plan_start = Instant::now();
     let mut tests = if opts.changed {
-        discover_changed_tests(
+        discover_changed_tests_with_cached_pyproject(
             &opts.root,
             &opts.search_paths,
             &opts.serial_patterns,
             opts.base_ref.as_deref(),
             &opts.cache_file,
+            opts.cached_pyproject.as_deref(),
         )?
     } else {
-        discover_test_files(&opts.root, &opts.search_paths, &opts.serial_patterns)?
+        discover_test_files_with_cached_pyproject(
+            &opts.root,
+            &opts.search_paths,
+            &opts.serial_patterns,
+            opts.cached_pyproject.as_deref(),
+        )?
     };
 
     if tests.is_empty() {
@@ -114,9 +120,7 @@ fn run() -> Result<ExitCode, String> {
         Default::default()
     };
 
-    let cores = thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4);
+    let cores = available_cores();
     let (worker_selection, plan) = choose_workers_and_build_plan(
         &tests,
         &timing_cache,
@@ -135,22 +139,21 @@ fn run() -> Result<ExitCode, String> {
     );
 
     let mut resolved_pytest_cmd = opts.pytest_cmd;
-    let dynamic_fallback = if scheduler_selection.mode == SchedulerMode::Dynamic {
+    let dynamic_dispatch = if scheduler_selection.mode == SchedulerMode::Dynamic {
         if let Some(reason) = dynamic_plan_fallback(&plan) {
-            Some(reason)
+            DynamicDispatch::Fallback(reason)
         } else {
             let cmd = resolved_pytest_cmd.get_or_insert_with(|| detect_pytest_cmd(&opts.root));
-            match resolve_dynamic_dispatch(scheduler_selection.mode, &plan, cmd) {
-                DynamicDispatch::Enabled => None,
-                DynamicDispatch::Fallback(reason) => Some(reason),
-                DynamicDispatch::NotRequested => None,
-            }
+            resolve_dynamic_dispatch(scheduler_selection.mode, &plan, cmd)
         }
     } else {
-        None
+        DynamicDispatch::NotRequested
     };
-    let dynamic_enabled =
-        scheduler_selection.mode == SchedulerMode::Dynamic && dynamic_fallback.is_none();
+    let dynamic_fallback = match &dynamic_dispatch {
+        DynamicDispatch::Fallback(reason) => Some(*reason),
+        DynamicDispatch::Enabled(_) | DynamicDispatch::NotRequested => None,
+    };
+    let dynamic_enabled = matches!(dynamic_dispatch, DynamicDispatch::Enabled(_));
 
     println!(
         "{}",
@@ -198,7 +201,9 @@ fn run() -> Result<ExitCode, String> {
     };
 
     let verbose = opts.verbose;
-    let summary = run_plan(&plan, &config, |sr| print_shard_result(sr, verbose))?;
+    let summary = run_plan(&plan, &config, Some(&dynamic_dispatch), |sr| {
+        print_shard_result(sr, verbose)
+    })?;
 
     if record_timings
         && (!summary.updated_timings.is_empty()
@@ -391,6 +396,25 @@ fn find_venv_pytest(venv_dir: &Path) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+fn command_exists_on_path(name: &str) -> bool {
+    let Some(path_var) = env::var_os("PATH") else {
+        return false;
+    };
+    let exe_name;
+    let candidates: [&str; 2] = if cfg!(windows) && !name.ends_with(".exe") {
+        exe_name = format!("{name}.exe");
+        [exe_name.as_str(), name]
+    } else {
+        [name, name]
+    };
+    for dir in env::split_paths(&path_var) {
+        if candidates.iter().any(|c| dir.join(c).is_file()) {
+            return true;
+        }
+    }
+    false
+}
+
 fn detect_pytest_cmd(root: &Path) -> PytestCmd {
     // 1. Prefer an existing project-local virtual environment to avoid uv re-sync races
     //    and spawn overhead across parallel workers.
@@ -410,13 +434,7 @@ fn detect_pytest_cmd(root: &Path) -> PytestCmd {
     }
 
     // 3. Only use `uv run --no-sync pytest` for actual uv-managed projects (uv.lock present).
-    if root.join("uv.lock").is_file()
-        && Command::new("uv")
-            .arg("--version")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    {
+    if root.join("uv.lock").is_file() && command_exists_on_path("uv") {
         return PytestCmd::new(
             "uv",
             vec![
@@ -592,7 +610,7 @@ where
     }
 
     let root = resolve_root(&raw_root, cwd)?;
-    let project_cfg = load_fast_pytest_config(&root)?;
+    let (project_cfg, cached_pyproject) = load_fast_pytest_config_with_source(&root)?;
 
     let explicit_jobs = cli_jobs
         .map(|j| (j, JobsSource::Cli))
@@ -659,6 +677,7 @@ where
         dry_run,
         verbose,
         extra_pytest_args,
+        cached_pyproject,
     }))
 }
 
@@ -819,29 +838,9 @@ NOTES:
 mod tests {
     use super::*;
     use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
-    struct TestDir(PathBuf);
-
-    impl TestDir {
-        fn new(tag: &str) -> Self {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let dir = std::env::temp_dir().join(format!(
-                "fast-pytest-main-{tag}-{}-{nanos}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&dir).expect("create test temp dir");
-            Self(dir)
-        }
-    }
-
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    fn make_temp_dir() -> crate::process::TempDir {
+        crate::process::TempDir::create().expect("create test temp dir")
     }
 
     #[test]
@@ -865,8 +864,8 @@ mod tests {
 
     #[test]
     fn parse_args_from_should_normalize_relative_root_and_cache_file() {
-        let tmp = TestDir::new("rel-root");
-        let backend = tmp.0.join("backend");
+        let tmp = make_temp_dir();
+        let backend = tmp.path().join("backend");
         fs::create_dir_all(&backend).unwrap();
 
         let opts = parse_args_from(
@@ -876,13 +875,13 @@ mod tests {
                 "--cache-file".to_string(),
                 "backend/.custom-cache.json".to_string(),
             ],
-            &tmp.0,
+            tmp.path(),
         )
         .unwrap()
         .expect("expected CliOptions");
 
         assert!(opts.root.is_absolute());
-        assert_eq!(opts.root, resolve_path(Path::new("backend"), &tmp.0));
+        assert_eq!(opts.root, resolve_path(Path::new("backend"), tmp.path()));
         assert!(opts.cache_file.is_absolute());
         assert_eq!(
             opts.cache_file.strip_prefix(&opts.root).unwrap(),
@@ -892,9 +891,12 @@ mod tests {
 
     #[test]
     fn parse_args_from_should_reject_missing_root_directory() {
-        let tmp = TestDir::new("missing-root");
-        let err = parse_args_from(["--root".to_string(), "does-not-exist".to_string()], &tmp.0)
-            .expect_err("expected error for missing --root");
+        let tmp = make_temp_dir();
+        let err = parse_args_from(
+            ["--root".to_string(), "does-not-exist".to_string()],
+            tmp.path(),
+        )
+        .expect_err("expected error for missing --root");
 
         assert!(
             err.contains("root path does not exist or is not a directory"),
@@ -904,8 +906,8 @@ mod tests {
 
     #[test]
     fn detect_pytest_cmd_should_return_absolute_venv_path_for_normalized_root() {
-        let tmp = TestDir::new("venv-abs");
-        let backend = tmp.0.join("backend");
+        let tmp = make_temp_dir();
+        let backend = tmp.path().join("backend");
         let venv_pytest = if cfg!(windows) {
             backend.join(".venv").join("Scripts").join("pytest.exe")
         } else {
@@ -914,13 +916,13 @@ mod tests {
         fs::create_dir_all(venv_pytest.parent().unwrap()).unwrap();
         fs::write(&venv_pytest, "").unwrap();
 
-        let opts = parse_args_from(["--root".to_string(), "backend".to_string()], &tmp.0)
+        let opts = parse_args_from(["--root".to_string(), "backend".to_string()], tmp.path())
             .unwrap()
             .expect("expected CliOptions");
         let cmd = detect_pytest_cmd(&opts.root);
 
         assert!(cmd.program.is_absolute());
-        assert_eq!(cmd.program, resolve_path(&venv_pytest, &tmp.0));
+        assert_eq!(cmd.program, resolve_path(&venv_pytest, tmp.path()));
     }
 
     #[test]
@@ -938,8 +940,8 @@ mod tests {
         assert_eq!(single.program, PathBuf::from("/opt/my python/bin/python"));
         assert_eq!(single.args, vec!["-m", "pytest"]);
 
-        let tmp = TestDir::new("spaced-pytest-bin");
-        let spaced_dir = tmp.0.join("Program Files").join("Python");
+        let tmp = make_temp_dir();
+        let spaced_dir = tmp.path().join("Program Files").join("Python");
         fs::create_dir_all(&spaced_dir).unwrap();
         let exe = spaced_dir.join("pytest.exe");
         fs::write(&exe, "").unwrap();
@@ -951,8 +953,8 @@ mod tests {
 
     #[test]
     fn parse_args_from_should_support_equals_and_compact_jobs_syntax() {
-        let tmp = TestDir::new("equals-flags");
-        let backend = tmp.0.join("backend");
+        let tmp = make_temp_dir();
+        let backend = tmp.path().join("backend");
         fs::create_dir_all(&backend).unwrap();
 
         let opts = parse_args_from(
@@ -964,25 +966,25 @@ mod tests {
                 "--cache-file=custom.json".to_string(),
                 "--pytest=python -m pytest".to_string(),
             ],
-            &tmp.0,
+            tmp.path(),
         )
         .unwrap()
         .expect("expected CliOptions");
 
         assert_eq!(opts.explicit_jobs, Some((6, JobsSource::Cli)));
-        assert_eq!(opts.root, resolve_path(Path::new("backend"), &tmp.0));
+        assert_eq!(opts.root, resolve_path(Path::new("backend"), tmp.path()));
         assert!(opts.changed);
         assert_eq!(opts.base_ref.as_deref(), Some("main"));
         assert_eq!(opts.serial_patterns, vec!["*excel*".to_string()]);
         assert_eq!(
             opts.cache_file,
-            resolve_path(Path::new("custom.json"), &tmp.0)
+            resolve_path(Path::new("custom.json"), tmp.path())
         );
         let cmd = opts.pytest_cmd.expect("expected pytest_cmd");
         assert_eq!(cmd.program, PathBuf::from("python"));
         assert_eq!(cmd.args, vec!["-m", "pytest"]);
 
-        let compact = parse_args_from(["-j3".to_string()], &tmp.0)
+        let compact = parse_args_from(["-j3".to_string()], tmp.path())
             .unwrap()
             .expect("expected CliOptions for -j3");
         assert_eq!(compact.explicit_jobs, Some((3, JobsSource::Cli)));
@@ -996,14 +998,14 @@ mod tests {
             "--jobs=",
             "-j=",
         ] {
-            let err = parse_args_from([empty_flag.to_string()], &tmp.0)
+            let err = parse_args_from([empty_flag.to_string()], tmp.path())
                 .expect_err(&format!("expected error for {empty_flag}"));
             assert!(
                 err.contains("missing value") || err.contains("invalid --jobs"),
                 "unexpected error for {empty_flag}: {err}"
             );
         }
-        let err = parse_args_from(["--base=--output=/tmp/pwn".to_string()], &tmp.0)
+        let err = parse_args_from(["--base=--output=/tmp/pwn".to_string()], tmp.path())
             .expect_err("expected leading-dash --base error");
         assert!(
             err.contains("must not start with '-'"),
@@ -1019,8 +1021,8 @@ mod tests {
 
     #[test]
     fn parse_args_from_should_apply_pyproject_config_and_allow_cli_overrides() {
-        let tmp = TestDir::new("pyproject-cfg");
-        let proj = tmp.0.join("proj");
+        let tmp = make_temp_dir();
+        let proj = tmp.path().join("proj");
         fs::create_dir_all(&proj).unwrap();
         fs::write(
             proj.join("pyproject.toml"),
@@ -1037,19 +1039,22 @@ pytest = "python -m pytest"
         .unwrap();
 
         // 1. Defaults come from [tool.fast-pytest].
-        let opts = parse_args_from(["--root".to_string(), "proj".to_string()], &tmp.0)
+        let opts = parse_args_from(["--root".to_string(), "proj".to_string()], tmp.path())
             .unwrap()
             .expect("expected CliOptions");
         assert_eq!(opts.explicit_jobs, Some((3, JobsSource::Config)));
         assert_eq!(opts.serial_patterns, vec!["*excel*"]);
         assert_eq!(
             opts.cache_file,
-            resolve_path(Path::new("proj/.cache/timings.json"), &tmp.0)
+            resolve_path(Path::new("proj/.cache/timings.json"), tmp.path())
         );
         assert!(opts.use_cache);
         assert_eq!(
             opts.junit_output,
-            Some(resolve_path(Path::new("proj/reports/junit.xml"), &tmp.0))
+            Some(resolve_path(
+                Path::new("proj/reports/junit.xml"),
+                tmp.path()
+            ))
         );
         let cmd = opts.pytest_cmd.expect("expected pytest_cmd from config");
         assert_eq!(cmd.program, PathBuf::from("python"));
@@ -1064,7 +1069,7 @@ pytest = "python -m pytest"
                 "--no-cache".to_string(),
                 "--junitxml=custom.xml".to_string(),
             ],
-            &tmp.0,
+            tmp.path(),
         )
         .unwrap()
         .expect("expected overridden CliOptions");
@@ -1073,17 +1078,17 @@ pytest = "python -m pytest"
         assert!(!opts2.use_cache);
         assert_eq!(
             opts2.junit_output,
-            Some(resolve_path(Path::new("custom.xml"), &tmp.0))
+            Some(resolve_path(Path::new("custom.xml"), tmp.path()))
         );
     }
 
     #[test]
     fn parse_args_from_should_handle_version_flags() {
-        let tmp = TestDir::new("version-flag");
-        assert!(parse_args_from(["-V".to_string()], &tmp.0)
+        let tmp = make_temp_dir();
+        assert!(parse_args_from(["-V".to_string()], tmp.path())
             .unwrap()
             .is_none());
-        assert!(parse_args_from(["--version".to_string()], &tmp.0)
+        assert!(parse_args_from(["--version".to_string()], tmp.path())
             .unwrap()
             .is_none());
         assert_eq!(
@@ -1091,15 +1096,15 @@ pytest = "python -m pytest"
             format!("fast-pytest {}", env!("CARGO_PKG_VERSION"))
         );
 
-        let err = parse_args_from(["--version=1".to_string()], &tmp.0)
+        let err = parse_args_from(["--version=1".to_string()], tmp.path())
             .expect_err("expected error for --version=1");
         assert!(err.contains("unknown option"), "unexpected error: {err}");
     }
 
     #[test]
     fn parse_args_from_should_parse_scheduler_flags_and_config_override() {
-        let tmp = TestDir::new("scheduler-flag");
-        let proj = tmp.0.join("proj");
+        let tmp = make_temp_dir();
+        let proj = tmp.path().join("proj");
         fs::create_dir_all(&proj).unwrap();
         fs::write(
             proj.join("pyproject.toml"),
@@ -1107,25 +1112,25 @@ pytest = "python -m pytest"
         )
         .unwrap();
 
-        let from_cfg = parse_args_from(["--root=proj".to_string()], &tmp.0)
+        let from_cfg = parse_args_from(["--root=proj".to_string()], tmp.path())
             .unwrap()
             .expect("opts from config");
         assert_eq!(from_cfg.scheduler, SchedulerMode::Static);
 
         let cli_override = parse_args_from(
             ["--root=proj".to_string(), "--scheduler=dynamic".to_string()],
-            &tmp.0,
+            tmp.path(),
         )
         .unwrap()
         .expect("opts overridden to dynamic");
         assert_eq!(cli_override.scheduler, SchedulerMode::Dynamic);
 
-        let static_alias = parse_args_from(["--static".to_string()], &tmp.0)
+        let static_alias = parse_args_from(["--static".to_string()], tmp.path())
             .unwrap()
             .expect("opts with --static");
         assert_eq!(static_alias.scheduler, SchedulerMode::Static);
 
-        let err = parse_args_from(["--scheduler=invalid".to_string()], &tmp.0)
+        let err = parse_args_from(["--scheduler=invalid".to_string()], tmp.path())
             .expect_err("expected error for invalid --scheduler");
         assert!(
             err.contains("invalid --scheduler"),

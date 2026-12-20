@@ -2,12 +2,12 @@ use std::borrow::Cow;
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::sync::atomic::AtomicBool;
 
-use crate::process::TempDir;
-use crate::runner::{PytestCmd, MAX_CMDLINE_LEN};
+use crate::process::{run_child_cancellable, run_child_cancellable_with_stdin};
+use crate::runner::{chunk_for_cmdline, PytestCmd, MAX_CMDLINE_LEN};
 use crate::worker::{push_json_string, resolve_python_worker_cmd, PythonWorkerCmd};
 
 /// Aggregated pytest outcome counts across one or more shards.
@@ -24,7 +24,7 @@ pub struct TestCounts {
 }
 
 impl TestCounts {
-    pub fn merge(&mut self, other: &TestCounts) {
+    pub fn merge(&mut self, other: &Self) {
         self.passed += other.passed;
         self.failed += other.failed;
         self.errors += other.errors;
@@ -334,21 +334,69 @@ fn find_testsuite_open(s: &str) -> Option<usize> {
     None
 }
 
-pub(crate) fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+/// Iterate over XML attributes on an opening tag slice in a single linear pass.
+///
+/// Matches standard double-quoted attributes (`name="value"`) preceded by ASCII whitespace.
+pub(crate) fn for_each_xml_attr<'a>(tag: &'a str, mut on_attr: impl FnMut(&'a str, &'a str)) {
     let bytes = tag.as_bytes();
-    let mut offset = 0;
-    while let Some(rel) = tag[offset..].find(attr) {
-        let idx = offset + rel;
-        let after = idx + attr.len();
-        if idx > 0 && bytes[idx - 1].is_ascii_whitespace() && tag[after..].starts_with("=\"") {
-            let val_start = after + 2;
-            let rest = &tag[val_start..];
-            let end = rest.find('"')?;
-            return Some(&rest[..end]);
-        }
-        offset = idx + 1;
+    let len = bytes.len();
+    let mut i = 0;
+
+    // Skip the opening tag name (e.g. `<testcase`).
+    while i < len && !bytes[i].is_ascii_whitespace() {
+        i += 1;
     }
-    None
+
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] == b'/' || bytes[i] == b'>' {
+            break;
+        }
+        let name_start = i;
+        while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'>' {
+            i += 1;
+        }
+        let name_end = i;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let quote = bytes[i];
+        if quote != b'"' && quote != b'\'' {
+            while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                i += 1;
+            }
+            continue;
+        }
+        let val_start = i + 1;
+        let Some(rel_end) = tag[val_start..].find(quote as char) else {
+            break;
+        };
+        let val_end = val_start + rel_end;
+        on_attr(&tag[name_start..name_end], &tag[val_start..val_end]);
+        i = val_end + 1;
+    }
+}
+
+fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+    let mut found = None;
+    for_each_xml_attr(tag, |name, val| {
+        if found.is_none() && name == attr {
+            found = Some(val);
+        }
+    });
+    found
 }
 
 fn parse_xml_u64_attr(tag: &str, attr: &str) -> Option<u64> {
@@ -477,30 +525,13 @@ fn build_coverage_cmd(pytest_cmd: &PytestCmd) -> (PathBuf, Vec<String>) {
 
 /// Split `paths` into contiguous chunks so each `coverage combine` invocation stays
 /// within `max_cmdline_len`.
+#[cfg(test)]
 fn chunk_paths_for_cmdline<'a>(
     paths: &'a [&'a PathBuf],
     base_len: usize,
     max_cmdline_len: usize,
 ) -> Vec<&'a [&'a PathBuf]> {
-    if paths.is_empty() {
-        return Vec::new();
-    }
-    let mut chunks = Vec::new();
-    let mut start = 0;
-    let mut current_len = base_len;
-
-    for (idx, path) in paths.iter().enumerate() {
-        let arg_cost = path.as_os_str().len() + 3;
-        if idx > start && current_len + arg_cost > max_cmdline_len {
-            chunks.push(&paths[start..idx]);
-            start = idx;
-            current_len = base_len + arg_cost;
-        } else {
-            current_len += arg_cost;
-        }
-    }
-    chunks.push(&paths[start..]);
-    chunks
+    chunk_for_cmdline(paths, base_len, max_cmdline_len, |p| p.as_os_str().len())
 }
 
 /// Exit code returned by [`COVERAGE_FINALIZE_SCRIPT`] (and `coverage report`) when
@@ -568,21 +599,10 @@ def main():
         kind = spec["kind"]
         target = spec.get("target")
         try:
-            if kind == "term":
+            if kind in ("term", "term-missing"):
                 kwargs = {"file": sys.stdout}
-                if target == "skip-covered":
-                    kwargs["skip_covered"] = True
-                total = cov.report(**kwargs)
-                if fail_under is not None:
-                    checked_fail_under = True
-                    ok, precision = check_fail_under(total, fail_under, cov)
-                    if not ok:
-                        passed_threshold = False
-                        sys.stdout.write(
-                            f"Coverage failure: total of {total:.{precision}f} is less than fail-under={fail_under:.2f}\n"
-                        )
-            elif kind == "term-missing":
-                kwargs = {"file": sys.stdout, "show_missing": True}
+                if kind == "term-missing":
+                    kwargs["show_missing"] = True
                 if target == "skip-covered":
                     kwargs["skip_covered"] = True
                 total = cov.report(**kwargs)
@@ -692,9 +712,10 @@ fn finalize_coverage_single_process(
     existing: &[&PathBuf],
     target_cov_file: &Path,
     root: &Path,
+    temp_dir: &Path,
+    cancel: &AtomicBool,
 ) -> Result<bool, String> {
-    let script_dir = TempDir::create()?;
-    let script_path = script_dir.path().join("fast_pytest_coverage.py");
+    let script_path = temp_dir.join("fast_pytest_coverage.py");
     fs::write(&script_path, COVERAGE_FINALIZE_SCRIPT).map_err(|e| {
         format!(
             "failed to write coverage finalizer script {}: {e}",
@@ -710,32 +731,22 @@ fn finalize_coverage_single_process(
     cmd.current_dir(root);
     cmd.env("COVERAGE_FILE", target_cov_file);
     cmd.env("PYTHONUTF8", "1");
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
 
-    let mut child = cmd.spawn().map_err(|e| {
-        format!(
-            "failed to spawn coverage finalizer via `{}`: {e}",
-            py_cmd.program.display()
-        )
-    })?;
+    let abort = AtomicBool::new(false);
+    let Some((status, stdout_bytes, stderr_bytes)) = run_child_cancellable_with_stdin(
+        &mut cmd,
+        "coverage finalizer",
+        &py_cmd.program,
+        Some(payload.as_bytes()),
+        cancel,
+        &abort,
+    )?
+    else {
+        return Err("coverage finalization aborted".to_string());
+    };
 
-    let stdin = child.stdin.take();
-    let output = std::thread::scope(|scope| {
-        let writer = scope.spawn(move || {
-            if let Some(mut stdin) = stdin {
-                let _ = stdin.write_all(payload.as_bytes());
-            }
-        });
-        let output = child.wait_with_output();
-        let _ = writer.join();
-        output
-    })
-    .map_err(|e| format!("failed waiting on coverage finalizer: {e}"))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
     if !stdout.trim().is_empty() {
         println!("{}", stdout.trim_end());
     }
@@ -743,15 +754,14 @@ fn finalize_coverage_single_process(
         eprintln!("{}", stderr.trim_end());
     }
 
-    if output.status.success() {
+    if status.success() {
         return Ok(true);
     }
-    if output.status.code() == Some(COVERAGE_FAIL_UNDER_EXIT_CODE) {
+    if status.code() == Some(COVERAGE_FAIL_UNDER_EXIT_CODE) {
         return Ok(false);
     }
     Err(format!(
-        "coverage finalization failed with status {}: {}{}",
-        output.status,
+        "coverage finalization failed with status {status}: {}{}",
         stderr.trim(),
         if stderr.trim().is_empty() {
             stdout.trim()
@@ -775,6 +785,9 @@ pub fn finalize_coverage(
     data_files: &[PathBuf],
     root: &Path,
     pytest_cmd: &PytestCmd,
+    resolved_python: Option<&PythonWorkerCmd>,
+    temp_dir: &Path,
+    cancel: &AtomicBool,
 ) -> Result<bool, String> {
     let existing: Vec<&PathBuf> = data_files.iter().filter(|p| p.is_file()).collect();
     if existing.is_empty() {
@@ -782,13 +795,23 @@ pub fn finalize_coverage(
     }
 
     let target_cov_file = resolve_target_coverage_file(root);
-    if let Some(py_cmd) = resolve_python_worker_cmd(pytest_cmd) {
+    let owned_py;
+    let py_cmd = match resolved_python {
+        Some(cmd) => Some(cmd),
+        None => {
+            owned_py = resolve_python_worker_cmd(pytest_cmd);
+            owned_py.as_ref()
+        }
+    };
+    if let Some(py_cmd) = py_cmd {
         return finalize_coverage_single_process(
-            &py_cmd,
+            py_cmd,
             cov_cfg,
             &existing,
             &target_cov_file,
             root,
+            temp_dir,
+            cancel,
         );
     }
 
@@ -799,6 +822,7 @@ pub fn finalize_coverage(
         root,
         pytest_cmd,
         MAX_CMDLINE_LEN,
+        cancel,
     )
 }
 
@@ -823,6 +847,7 @@ fn finalize_coverage_with_budget(
         return Ok(true);
     }
     let target_cov_file = resolve_target_coverage_file(root);
+    let cancel = AtomicBool::new(false);
     finalize_coverage_cli_with_budget(
         cov_cfg,
         &existing,
@@ -830,6 +855,7 @@ fn finalize_coverage_with_budget(
         root,
         pytest_cmd,
         max_cmdline_len,
+        &cancel,
     )
 }
 
@@ -840,8 +866,10 @@ fn finalize_coverage_cli_with_budget(
     root: &Path,
     pytest_cmd: &PytestCmd,
     max_cmdline_len: usize,
+    cancel: &AtomicBool,
 ) -> Result<bool, String> {
     let (cov_prog, cov_prefix_args) = build_coverage_cmd(pytest_cmd);
+    let abort = AtomicBool::new(false);
 
     // 1. Combine shard coverage files into the target coverage file, chunking invocations
     //    within `max_cmdline_len` so large suites never exceed OS command-line limits.
@@ -852,7 +880,7 @@ fn finalize_coverage_cli_with_budget(
             .rcfile
             .as_ref()
             .map_or(0, |rc| "--rcfile=".len() + rc.len() + 3);
-    let chunks = chunk_paths_for_cmdline(existing, base_len, max_cmdline_len);
+    let chunks = chunk_for_cmdline(existing, base_len, max_cmdline_len, |p| p.as_os_str().len());
 
     for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
         let mut combine = Command::new(&cov_prog);
@@ -871,15 +899,14 @@ fn finalize_coverage_cli_with_budget(
         combine.env("COVERAGE_FILE", target_cov_file);
         combine.env("PYTHONUTF8", "1");
 
-        let combine_out = combine.output().map_err(|e| {
-            format!(
-                "failed to run coverage combine via `{}`: {e}",
-                cov_prog.display()
-            )
-        })?;
-        if !combine_out.status.success() {
-            let stderr = String::from_utf8_lossy(&combine_out.stderr);
-            let stdout = String::from_utf8_lossy(&combine_out.stdout);
+        let Some((combine_status, combine_stdout, combine_stderr)) =
+            run_child_cancellable(&mut combine, "coverage combine", &cov_prog, cancel, &abort)?
+        else {
+            return Err("coverage combine aborted".to_string());
+        };
+        if !combine_status.success() {
+            let stderr = String::from_utf8_lossy(&combine_stderr);
+            let stdout = String::from_utf8_lossy(&combine_stdout);
             return Err(format!(
                 "coverage combine failed: {}{}",
                 stderr.trim(),
@@ -909,24 +936,13 @@ fn finalize_coverage_cli_with_budget(
         cmd.env("PYTHONUTF8", "1");
 
         match kind {
-            "term" => {
+            "term" | "term-missing" => {
                 cmd.arg("report");
-                if let Some(t) = target {
-                    if t == "skip-covered" {
-                        cmd.arg("--skip-covered");
-                    }
+                if kind == "term-missing" {
+                    cmd.arg("-m");
                 }
-                if let Some(min) = &cov_cfg.fail_under {
-                    cmd.arg(format!("--fail-under={min}"));
-                    checked_fail_under = true;
-                }
-            }
-            "term-missing" => {
-                cmd.arg("report").arg("-m");
-                if let Some(t) = target {
-                    if t == "skip-covered" {
-                        cmd.arg("--skip-covered");
-                    }
+                if target == Some("skip-covered") {
+                    cmd.arg("--skip-covered");
                 }
                 if let Some(min) = &cov_cfg.fail_under {
                     cmd.arg(format!("--fail-under={min}"));
@@ -970,25 +986,25 @@ fn finalize_coverage_cli_with_budget(
             cmd.arg(format!("--rcfile={rc}"));
         }
 
-        let output = cmd
-            .output()
-            .map_err(|e| format!("failed to run coverage {kind}: {e}"))?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let label = format!("coverage {kind}");
+        let Some((status, stdout_bytes, stderr_bytes)) =
+            run_child_cancellable(&mut cmd, &label, &cov_prog, cancel, &abort)?
+        else {
+            return Err(format!("coverage {kind} aborted"));
+        };
+        let stdout = String::from_utf8_lossy(&stdout_bytes);
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         if !stdout.trim().is_empty() {
             println!("{}", stdout.trim_end());
         }
         if !stderr.trim().is_empty() {
             eprintln!("{}", stderr.trim_end());
         }
-        if !output.status.success() {
+        if !status.success() {
             if matches!(kind, "term" | "term-missing") && cov_cfg.fail_under.is_some() {
                 passed_threshold = false;
             } else {
-                return Err(format!(
-                    "coverage {kind} failed with status {}",
-                    output.status
-                ));
+                return Err(format!("coverage {kind} failed with status {status}"));
             }
         }
     }
@@ -1005,11 +1021,18 @@ fn finalize_coverage_cli_with_budget(
             cmd.current_dir(root);
             cmd.env("COVERAGE_FILE", target_cov_file);
             cmd.env("PYTHONUTF8", "1");
-            let output = cmd
-                .output()
-                .map_err(|e| format!("failed to check coverage threshold: {e}"))?;
-            if !output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
+            let Some((status, stdout_bytes, _)) = run_child_cancellable(
+                &mut cmd,
+                "coverage threshold check",
+                &cov_prog,
+                cancel,
+                &abort,
+            )?
+            else {
+                return Err("coverage threshold check aborted".to_string());
+            };
+            if !status.success() {
+                let stdout = String::from_utf8_lossy(&stdout_bytes);
                 if !stdout.trim().is_empty() {
                     println!("{}", stdout.trim_end());
                 }
@@ -1153,17 +1176,8 @@ tests/test_b.py .F
 
     #[test]
     fn finalize_coverage_should_chunk_combine_invocations_and_append_subsequent_chunks() {
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir = std::env::temp_dir().join(format!(
-            "fast-pytest-cov-chunk-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
+        let temp_dir = crate::process::TempDir::create().expect("create temp dir");
+        let dir = temp_dir.path();
 
         let log_file = dir.join("combine-calls.log");
         let stub = if cfg!(windows) {
@@ -1205,7 +1219,7 @@ tests/test_b.py .F
         let pytest_cmd = PytestCmd::new(&stub, vec!["-m".to_string(), "pytest".to_string()]);
 
         // Small budget forces multiple `coverage combine` invocations.
-        let ok = finalize_coverage_with_budget(&cov_cfg, &data_files, &dir, &pytest_cmd, 180)
+        let ok = finalize_coverage_with_budget(&cov_cfg, &data_files, dir, &pytest_cmd, 180)
             .expect("finalize_coverage_with_budget");
         assert!(ok);
 
@@ -1233,8 +1247,6 @@ tests/test_b.py .F
                 "missing {marker} in combine calls:\n{log_text}"
             );
         }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1368,7 +1380,7 @@ tests/test_b.py .F
             return;
         };
 
-        let dir = TempDir::create().expect("create temp dir");
+        let dir = crate::process::TempDir::create().expect("create temp dir");
         let pkg_dir = dir.path().join("coverage");
         fs::create_dir_all(&pkg_dir).expect("create fake coverage pkg");
         let log_path = dir.path().join("calls.json");
@@ -1471,8 +1483,17 @@ class Coverage:
             rcfile: Some("pyproject.toml".to_string()),
         };
 
-        let ok = finalize_coverage_single_process(&py_cmd, &cfg, &[&d0, &d1], &target, dir.path())
-            .expect("single-process coverage pass");
+        let cancel = AtomicBool::new(false);
+        let ok = finalize_coverage_single_process(
+            &py_cmd,
+            &cfg,
+            &[&d0, &d1],
+            &target,
+            dir.path(),
+            dir.path(),
+            &cancel,
+        )
+        .expect("single-process coverage pass");
         assert!(ok);
 
         let log_json = fs::read_to_string(&log_path).expect("read fake coverage log");
@@ -1512,17 +1533,48 @@ class Coverage:
             append: false,
             rcfile: None,
         };
-        let threshold_ok =
-            finalize_coverage_single_process(&py_cmd, &silent_cfg, &[&d0], &target, dir.path())
-                .expect("silent fail-under check should return Ok(false)");
+        let threshold_ok = finalize_coverage_single_process(
+            &py_cmd,
+            &silent_cfg,
+            &[&d0],
+            &target,
+            dir.path(),
+            dir.path(),
+            &cancel,
+        )
+        .expect("silent fail-under check should return Ok(false)");
         assert!(!threshold_ok);
 
         // Verify combine errors propagate as Err.
         env::set_var("FAKE_COV_COMBINE_FAIL", "1");
-        let err =
-            finalize_coverage_single_process(&py_cmd, &silent_cfg, &[&d0], &target, dir.path())
-                .expect_err("combine failure should return Err");
+        let err = finalize_coverage_single_process(
+            &py_cmd,
+            &silent_cfg,
+            &[&d0],
+            &target,
+            dir.path(),
+            dir.path(),
+            &cancel,
+        )
+        .expect_err("combine failure should return Err");
         assert!(err.contains("boom combine"), "unexpected error: {err}");
+
+        // Verify cancellation returns interrupted error without spawning.
+        let cancelled = AtomicBool::new(true);
+        let cancel_err = finalize_coverage_single_process(
+            &py_cmd,
+            &silent_cfg,
+            &[&d0],
+            &target,
+            dir.path(),
+            dir.path(),
+            &cancelled,
+        )
+        .expect_err("cancelled coverage finalizer should return Err");
+        assert!(
+            cancel_err.contains("interrupted"),
+            "unexpected error: {cancel_err}"
+        );
 
         match prev_pythonpath {
             Some(v) => env::set_var("PYTHONPATH", v),

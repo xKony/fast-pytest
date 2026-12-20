@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::reports::extract_xml_attr;
+use crate::reports::for_each_xml_attr;
 use crate::worker::push_json_string;
 
 /// Cached per-file test durations (in seconds), keyed by normalized relative path.
@@ -733,15 +733,47 @@ pub fn parse_junit_durations(xml: &str, shard_targets: &[String]) -> ParsedJunit
     }
 
     let mut cursor = xml;
-    while let Some(start) = cursor.find("<testcase ") {
-        let rest = &cursor[start..];
+    while let Some(lt_rel) = cursor.find('<') {
+        let rest = &cursor[lt_rel..];
+        if let Some(after_cdata) = rest.strip_prefix("<![CDATA[") {
+            cursor = after_cdata
+                .find("]]>")
+                .map_or("", |i| &after_cdata[i + 3..]);
+            continue;
+        }
+        if let Some(after_comment) = rest.strip_prefix("<!--") {
+            cursor = after_comment
+                .find("-->")
+                .map_or("", |i| &after_comment[i + 3..]);
+            continue;
+        }
+        if let Some(skip_tag) = matched_skip_xml_tag(rest) {
+            cursor = skip_xml_element(rest, skip_tag);
+            continue;
+        }
+        if !is_xml_open_tag(rest, "testcase") {
+            cursor = &rest[1..];
+            continue;
+        }
         let Some(end) = rest.find('>') else {
             break;
         };
         let tag = &rest[..end];
         cursor = &rest[end + 1..];
 
-        let Some(time_str) = extract_xml_attr(tag, "time") else {
+        let mut time_attr: Option<&str> = None;
+        let mut classname_attr: Option<&str> = None;
+        let mut file_attr: Option<&str> = None;
+        let mut name_attr: Option<&str> = None;
+        for_each_xml_attr(tag, |attr, val| match attr {
+            "time" => time_attr = Some(val),
+            "classname" => classname_attr = Some(val),
+            "file" => file_attr = Some(val),
+            "name" => name_attr = Some(val),
+            _ => {}
+        });
+
+        let Some(time_str) = time_attr else {
             continue;
         };
         let Ok(secs) = time_str.parse::<f64>() else {
@@ -751,8 +783,7 @@ pub fn parse_junit_durations(xml: &str, shard_targets: &[String]) -> ParsedJunit
             continue;
         }
 
-        let classname_attr = extract_xml_attr(tag, "classname");
-        let matched = extract_xml_attr(tag, "file")
+        let matched = file_attr
             .and_then(|raw| match_file_attr(raw, &file_index))
             .map(|(key, dotted)| {
                 let class_suffix = classname_attr
@@ -768,7 +799,7 @@ pub fn parse_junit_durations(xml: &str, shard_targets: &[String]) -> ParsedJunit
         if let Some((key, class_suffix)) = matched {
             *parsed.file_durations.entry(key.to_string()).or_insert(0.0) += secs;
 
-            if let Some(raw_name) = extract_xml_attr(tag, "name") {
+            if let Some(raw_name) = name_attr {
                 if let Some(node_id) = build_base_node_id(key, class_suffix, raw_name) {
                     *parsed.test_durations.entry(node_id).or_insert(0.0) += secs;
                 }
@@ -777,6 +808,57 @@ pub fn parse_junit_durations(xml: &str, shard_targets: &[String]) -> ParsedJunit
     }
 
     parsed
+}
+
+const SKIP_XML_ELEMENTS: &[&str] = &["system-out", "system-err", "failure", "error", "skipped"];
+
+fn is_xml_open_tag(rest: &str, tag_name: &str) -> bool {
+    let Some(after_lt) = rest.strip_prefix('<') else {
+        return false;
+    };
+    let Some(after_name) = after_lt.strip_prefix(tag_name) else {
+        return false;
+    };
+    matches!(
+        after_name.as_bytes().first().copied(),
+        Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')
+    )
+}
+
+fn matched_skip_xml_tag(rest: &str) -> Option<&'static str> {
+    SKIP_XML_ELEMENTS
+        .iter()
+        .copied()
+        .find(|tag| is_xml_open_tag(rest, tag))
+}
+
+fn skip_xml_element<'a>(rest: &'a str, tag_name: &str) -> &'a str {
+    let Some(open_end) = rest.find('>') else {
+        return "";
+    };
+    if rest[..open_end].trim_end().ends_with('/') {
+        return &rest[open_end + 1..];
+    }
+    let close_prefix = format!("</{tag_name}");
+    let mut cursor = &rest[open_end + 1..];
+    while let Some(lt_rel) = cursor.find('<') {
+        let cur = &cursor[lt_rel..];
+        if let Some(after_cdata) = cur.strip_prefix("<![CDATA[") {
+            cursor = after_cdata
+                .find("]]>")
+                .map_or("", |i| &after_cdata[i + 3..]);
+            continue;
+        }
+        if let Some(after_close) = cur.strip_prefix(&close_prefix) {
+            if let Some(gt_rel) = after_close.find('>') {
+                if after_close[..gt_rel].trim().is_empty() {
+                    return &after_close[gt_rel + 1..];
+                }
+            }
+        }
+        cursor = &cur[1..];
+    }
+    ""
 }
 
 fn build_base_node_id(file_key: &str, class_suffix: &str, raw_name: &str) -> Option<String> {
@@ -1134,16 +1216,33 @@ mod tests {
     }
 
     #[test]
+    fn parse_junit_durations_should_skip_cdata_and_output_elements() {
+        let xml = r#"
+<testsuites>
+  <testsuite name="pytest" tests="1">
+    <testcase classname="tests.test_real" name="test_ok" time="0.500">
+      <system-out><![CDATA[printed <testcase file="tests/test_fake.py" name="test_bogus" time="999.0" />]]></system-out>
+      <failure message="err">&lt;testcase file="tests/test_fake.py" time="500.0" /&gt;<testcase file="tests/test_fake.py" name="test_nested" time="100.0" /></failure>
+    </testcase>
+    <testcase classname="tests.test_real" name="test_skipped" time="0.250">
+      <skipped message="x">&lt;skipped&gt;<testcase file="tests/test_fake.py" time="42.0" /></skipped>
+    </testcase>
+  </testsuite>
+</testsuites>
+"#;
+        let files = vec![
+            "tests/test_real.py".to_string(),
+            "tests/test_fake.py".to_string(),
+        ];
+        let durations = parse_junit_durations(xml, &files);
+        assert!((durations.file_durations["tests/test_real.py"] - 0.75).abs() < 1e-6);
+        assert!(!durations.file_durations.contains_key("tests/test_fake.py"));
+    }
+
+    #[test]
     fn save_cache_should_create_parent_dirs_and_roundtrip_atomically() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let root = std::env::temp_dir().join(format!(
-            "fast-pytest-cache-atomic-{}-{nanos}",
-            std::process::id()
-        ));
-        let cache_path = root.join("nested").join("dir").join("timings.json");
+        let root = crate::process::TempDir::create().expect("create temp dir");
+        let cache_path = root.path().join("nested").join("dir").join("timings.json");
 
         let mut cache = BTreeMap::new();
         cache.insert("tests/test_a.py".to_string(), 1.25);
@@ -1166,8 +1265,6 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(leftover, vec!["timings.json".to_string()]);
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -433,14 +433,44 @@ pub fn run_child_cancellable(
     cancel: &AtomicBool,
     abort: &AtomicBool,
 ) -> Result<Option<ChildOutput>, String> {
+    run_child_cancellable_with_stdin(cmd, label, program, None, cancel, abort)
+}
+
+/// Spawn `cmd` with piped stdout/stderr (and optional stdin payload) and poll until completion,
+/// cancellation, or abort, terminating the full process tree if cancelled or aborted.
+///
+/// Returns `Ok(None)` when `abort` is set, or `Err(...)` when `cancel` is set or spawning/waiting
+/// fails.
+pub fn run_child_cancellable_with_stdin(
+    cmd: &mut Command,
+    label: &str,
+    program: &Path,
+    stdin_payload: Option<&[u8]>,
+    cancel: &AtomicBool,
+    abort: &AtomicBool,
+) -> Result<Option<ChildOutput>, String> {
+    if stdin_payload.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = ManagedChild::spawn(cmd, label, program)?;
+
+    let writer_handle = stdin_payload.map(|payload| {
+        let mut stdin_pipe = child.take_stdin();
+        let data = payload.to_vec();
+        thread::spawn(move || {
+            use std::io::Write as _;
+            if let Some(ref mut pipe) = stdin_pipe {
+                let _ = pipe.write_all(&data);
+            }
+        })
+    });
 
     let mut stdout_pipe = child.take_stdout();
     let mut stderr_pipe = child.take_stderr();
 
-    // Use detached reader threads rather than `thread::scope` so cancellation returns
-    // immediately even if a grandchild process inherited stdout/stderr pipe handles.
+    // Use detached reader/writer threads rather than `thread::scope` so cancellation returns
+    // immediately even if a grandchild process inherited pipe handles.
     let out_handle = thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(ref mut pipe) = stdout_pipe {
@@ -479,6 +509,9 @@ pub fn run_child_cancellable(
         }
     };
 
+    if let Some(handle) = writer_handle {
+        let _ = handle.join();
+    }
     let stdout_bytes = out_handle.join().unwrap_or_default();
     let stderr_bytes = err_handle.join().unwrap_or_default();
     Ok(Some((status, stdout_bytes, stderr_bytes)))

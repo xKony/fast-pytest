@@ -10,7 +10,7 @@ use crate::discovery::{
     TestFile, PARALLEL_READ_THRESHOLD,
 };
 use crate::imports::{expand_affinity_and_gui_imports, extract_import_targets, ModulePath};
-use crate::pytest_config::load_pytest_config;
+use crate::pytest_config::load_pytest_config_with_cached_pyproject;
 
 /// Root-level config/fixture files whose modification conservatively triggers all tests.
 const FULL_RUN_TRIGGERS: &[&str] = &[
@@ -49,12 +49,33 @@ impl FileInterner {
 /// Collects Git changes *before* walking the repo so clean trees return immediately
 /// with zero file reads. Otherwise loads `PytestConfig` once and combines test discovery
 /// with reverse-import-graph construction so every `.py` file is read and parsed at most once.
+#[cfg(test)]
 pub fn discover_changed_tests(
     root: &Path,
     search_paths: &[PathBuf],
     serial_patterns: &[String],
     base_ref: Option<&str>,
     cache_file: &Path,
+) -> Result<Vec<TestFile>, String> {
+    discover_changed_tests_with_cached_pyproject(
+        root,
+        search_paths,
+        serial_patterns,
+        base_ref,
+        cache_file,
+        None,
+    )
+}
+
+/// Discover test files affected by changed files in Git, reusing `cached_pyproject`
+/// when `pyproject.toml` was already read while loading `[tool.fast-pytest]`.
+pub fn discover_changed_tests_with_cached_pyproject(
+    root: &Path,
+    search_paths: &[PathBuf],
+    serial_patterns: &[String],
+    base_ref: Option<&str>,
+    cache_file: &Path,
+    cached_pyproject: Option<&str>,
 ) -> Result<Vec<TestFile>, String> {
     let ignored_cache_key = cache_file
         .strip_prefix(root)
@@ -67,7 +88,7 @@ pub fn discover_changed_tests(
         return Ok(Vec::new());
     }
 
-    let pytest_cfg = load_pytest_config(root);
+    let pytest_cfg = load_pytest_config_with_cached_pyproject(root, cached_pyproject);
 
     if changed_files
         .iter()
@@ -917,28 +938,11 @@ mod tests {
 
     #[test]
     fn collect_git_changed_files_should_work_in_monorepo_subdir_with_untracked_dirs_and_renames() {
-        use std::path::PathBuf;
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        struct TempRepo(PathBuf);
-        impl Drop for TempRepo {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let repo_root = std::env::temp_dir().join(format!(
-            "fast-pytest-git-e2e-{}-{nanos}",
-            std::process::id()
-        ));
+        let _guard = crate::process::TempDir::create().expect("create temp repo");
+        let repo_root = _guard.path().to_path_buf();
         let backend = repo_root.join("backend");
         fs::create_dir_all(backend.join("src")).unwrap();
         fs::create_dir_all(repo_root.join("frontend")).unwrap();
-        let _guard = TempRepo(repo_root.clone());
 
         let run_git = |args: &[&str]| {
             let out = Command::new("git")
@@ -988,27 +992,10 @@ mod tests {
 
     #[test]
     fn filter_changed_tests_should_handle_non_utf8_python_files() {
-        use std::path::PathBuf;
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        struct TempRepo(PathBuf);
-        impl Drop for TempRepo {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let repo_root = std::env::temp_dir().join(format!(
-            "fast-pytest-changed-latin1-{}-{nanos}",
-            std::process::id()
-        ));
+        let _guard = crate::process::TempDir::create().expect("create temp repo");
+        let repo_root = _guard.path().to_path_buf();
         fs::create_dir_all(repo_root.join("src/pkg")).unwrap();
         fs::create_dir_all(repo_root.join("tests")).unwrap();
-        let _guard = TempRepo(repo_root.clone());
 
         let run_git = |args: &[&str]| {
             let out = Command::new("git")
@@ -1102,28 +1089,12 @@ mod tests {
 
     #[test]
     fn discover_changed_tests_should_select_tests_for_excel_and_reference_files() {
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        struct TempRepo(PathBuf);
-        impl Drop for TempRepo {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let repo_root = std::env::temp_dir().join(format!(
-            "fast-pytest-changed-excel-{}-{nanos}",
-            std::process::id()
-        ));
+        let _guard = crate::process::TempDir::create().expect("create temp repo");
+        let repo_root = _guard.path().to_path_buf();
         fs::create_dir_all(repo_root.join("app")).unwrap();
         fs::create_dir_all(repo_root.join("data/inputs")).unwrap();
         fs::create_dir_all(repo_root.join("data/golden_sheets")).unwrap();
         fs::create_dir_all(repo_root.join("tests")).unwrap();
-        let _guard = TempRepo(repo_root.clone());
 
         let run_git = |args: &[&str]| {
             let out = Command::new("git")
@@ -1303,25 +1274,9 @@ mod tests {
 
     #[test]
     fn collect_git_changed_files_should_diff_against_valid_base_ref() {
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        struct TempRepo(PathBuf);
-        impl Drop for TempRepo {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let repo_root = std::env::temp_dir().join(format!(
-            "fast-pytest-git-base-{}-{nanos}",
-            std::process::id()
-        ));
+        let _guard = crate::process::TempDir::create().expect("create temp repo");
+        let repo_root = _guard.path().to_path_buf();
         fs::create_dir_all(repo_root.join("src")).unwrap();
-        let _guard = TempRepo(repo_root.clone());
 
         let run_git = |args: &[&str]| {
             let out = Command::new("git")
@@ -1356,26 +1311,10 @@ mod tests {
 
     #[test]
     fn discover_changed_tests_should_disable_split_for_scoped_ancestor_conftest() {
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        struct TempRepo(PathBuf);
-        impl Drop for TempRepo {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let repo_root = std::env::temp_dir().join(format!(
-            "fast-pytest-changed-conftest-scope-{}-{nanos}",
-            std::process::id()
-        ));
+        let _guard = crate::process::TempDir::create().expect("create temp repo");
+        let repo_root = _guard.path().to_path_buf();
         fs::create_dir_all(repo_root.join("tests/scoped/nested")).unwrap();
         fs::create_dir_all(repo_root.join("tests/func_only")).unwrap();
-        let _guard = TempRepo(repo_root.clone());
 
         let run_git = |args: &[&str]| {
             let out = Command::new("git")

@@ -298,15 +298,27 @@ def _main() -> None:
                 _rebind_closed_log_handlers(persistent_err)
 
             elapsed = time.monotonic() - t0
+            try:
+                out_bytes = os.lseek(cached_out_fd, 0, os.SEEK_END)
+            except OSError:
+                out_bytes = -1
+            try:
+                err_bytes = os.lseek(cached_err_fd, 0, os.SEEK_END)
+            except OSError:
+                err_bytes = -1
             if active_plugin is not None:
                 payload = json.dumps(
                     active_plugin.to_payload(),
                     separators=(",", ":"),
                     ensure_ascii=False,
                 )
-                proto_out.write(f"DONE {exit_code} {elapsed:.6f} {payload}\n")
+                proto_out.write(
+                    f"DONE {exit_code} {elapsed:.6f} {out_bytes} {err_bytes} {payload}\n"
+                )
             else:
-                proto_out.write(f"DONE {exit_code} {elapsed:.6f}\n")
+                proto_out.write(
+                    f"DONE {exit_code} {elapsed:.6f} {out_bytes} {err_bytes}\n"
+                )
             proto_out.flush()
     finally:
         if cached_out_fd >= 0:
@@ -598,11 +610,11 @@ impl WarmWorker {
         let outcome = RunOutcome::from_pytest_exit(done.exit_code);
         let mut combined_stdout = String::new();
         let mut combined_stderr = String::new();
-        let batch_stdout = fs::read_to_string(&self.out_path).ok();
+        let batch_stdout = read_worker_output(&self.out_path, done.out_bytes);
         if let Some(ref out_str) = batch_stdout {
             append_output(&mut combined_stdout, out_str);
         }
-        if let Ok(err_str) = fs::read_to_string(&self.err_path) {
+        if let Some(err_str) = read_worker_output(&self.err_path, done.err_bytes) {
             append_output(&mut combined_stderr, &err_str);
         }
 
@@ -1111,11 +1123,11 @@ fn run_persistent_worker(
         let unit_outcome = RunOutcome::from_pytest_exit(done.exit_code);
         unit_outcomes.push(unit_outcome);
 
-        let batch_stdout = fs::read_to_string(&out_path).ok();
+        let batch_stdout = read_worker_output(&out_path, done.out_bytes);
         if let Some(ref out_str) = batch_stdout {
             append_output(&mut combined_stdout, out_str);
         }
-        if let Ok(err_str) = fs::read_to_string(&err_path) {
+        if let Some(err_str) = read_worker_output(&err_path, done.err_bytes) {
             append_output(&mut combined_stderr, &err_str);
         }
 
@@ -1301,35 +1313,64 @@ pub(crate) struct TimingPayload {
     pub test_durations: BTreeMap<String, f64>,
 }
 
+fn read_worker_output(path: &Path, known_bytes: Option<u64>) -> Option<String> {
+    if known_bytes == Some(0) {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+
 /// Parsed response from a persistent worker's `DONE` protocol line.
 #[derive(Debug, Clone, PartialEq)]
 struct DonePayload {
     exit_code: i32,
     elapsed_secs: f64,
+    out_bytes: Option<u64>,
+    err_bytes: Option<u64>,
     collection_secs: f64,
     counts: Option<TestCounts>,
     file_durations: BTreeMap<String, f64>,
     test_durations: BTreeMap<String, f64>,
 }
 
+fn split_next_token(s: &str) -> (&str, &str) {
+    match s.find(char::is_whitespace) {
+        Some(idx) => (&s[..idx], s[idx..].trim_start()),
+        None => (s, ""),
+    }
+}
+
 fn parse_done_line(line: &str) -> Option<DonePayload> {
     let trimmed = line.trim();
     let rest = trimmed.strip_prefix("DONE ")?.trim_start();
-    let (code_str, after_code) = match rest.find(char::is_whitespace) {
-        Some(idx) => (&rest[..idx], rest[idx..].trim_start()),
-        None => (rest, ""),
-    };
+    let (code_str, after_code) = split_next_token(rest);
     let exit_code = code_str.parse::<i32>().ok()?;
 
-    let (elapsed_str, json_str) = match after_code.find(char::is_whitespace) {
-        Some(idx) => (&after_code[..idx], after_code[idx..].trim_start()),
-        None => (after_code, ""),
-    };
+    let (elapsed_str, after_elapsed) = split_next_token(after_code);
     let elapsed_secs = elapsed_str
         .parse::<f64>()
         .ok()
         .filter(|v| v.is_finite() && *v >= 0.0)
         .unwrap_or(0.0);
+
+    // Optional `<out_bytes> <err_bytes>` tokens precede the JSON timing payload.
+    // Negative byte counts represent unknown size (fallback to reading the file).
+    let (out_bytes, err_bytes, json_str) =
+        if after_elapsed.is_empty() || after_elapsed.starts_with('{') {
+            (None, None, after_elapsed)
+        } else {
+            let (out_tok, after_out) = split_next_token(after_elapsed);
+            let (err_tok, after_err) = split_next_token(after_out);
+            let parse_opt_size = |tok: &str| -> Option<Option<u64>> {
+                let signed = tok.parse::<i64>().ok()?;
+                Some((signed >= 0).then_some(signed as u64))
+            };
+            if let (Some(ob), Some(eb)) = (parse_opt_size(out_tok), parse_opt_size(err_tok)) {
+                (ob, eb, after_err)
+            } else {
+                (None, None, after_elapsed)
+            }
+        };
 
     let timing = (!json_str.is_empty())
         .then(|| parse_timing_payload_json(json_str))
@@ -1339,6 +1380,8 @@ fn parse_done_line(line: &str) -> Option<DonePayload> {
     Some(DonePayload {
         exit_code,
         elapsed_secs,
+        out_bytes,
+        err_bytes,
         collection_secs: timing.collection_secs,
         counts: timing.counts,
         file_durations: timing.file_durations,
@@ -1506,30 +1549,6 @@ pub(crate) fn push_json_string(out: &mut String, s: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    struct TestDir(PathBuf);
-
-    impl TestDir {
-        fn new(tag: &str) -> Self {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let dir = std::env::temp_dir().join(format!(
-                "fast-pytest-worker-{tag}-{}-{nanos}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&dir).expect("create test temp dir");
-            Self(dir)
-        }
-    }
-
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
 
     #[test]
     fn resolve_python_worker_cmd_should_handle_python_module_and_uv_invocations() {
@@ -1592,8 +1611,8 @@ mod tests {
 
     #[test]
     fn resolve_python_worker_cmd_should_find_sibling_venv_python_and_reject_custom_wrappers() {
-        let tmp = TestDir::new("venv-sibling");
-        let bin_dir = tmp.0.join("Scripts");
+        let tmp = crate::process::TempDir::create().expect("create temp dir");
+        let bin_dir = tmp.path().join("Scripts");
         fs::create_dir_all(&bin_dir).unwrap();
         let pytest_bin = bin_dir.join(if cfg!(windows) {
             "pytest.exe"
@@ -1684,6 +1703,32 @@ mod tests {
         assert_eq!(
             with_json.test_durations.get("tests/a.py::test_one"),
             Some(&0.15)
+        );
+    }
+
+    #[test]
+    fn parse_done_line_should_parse_optional_byte_counts_and_skip_zero_byte_reads() {
+        let with_sizes = parse_done_line(r#"DONE 0 0.250000 0 128 {"collect":0.05}"#)
+            .expect("DONE with byte counts and json");
+        assert_eq!(with_sizes.out_bytes, Some(0));
+        assert_eq!(with_sizes.err_bytes, Some(128));
+        assert!((with_sizes.collection_secs - 0.05).abs() < 1e-6);
+
+        let unknown_size = parse_done_line("DONE 0 0.100000 -1 0\n").expect("DONE with -1 size");
+        assert_eq!(unknown_size.out_bytes, None);
+        assert_eq!(unknown_size.err_bytes, Some(0));
+
+        let tmp = crate::process::TempDir::create().expect("create temp dir");
+        let nonempty = tmp.path().join("out.txt");
+        fs::write(&nonempty, "hello").expect("write out.txt");
+        assert_eq!(read_worker_output(&nonempty, Some(0)), None);
+        assert_eq!(
+            read_worker_output(&nonempty, Some(5)).as_deref(),
+            Some("hello")
+        );
+        assert_eq!(
+            read_worker_output(&nonempty, None).as_deref(),
+            Some("hello")
         );
     }
 }
