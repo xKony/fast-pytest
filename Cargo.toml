@@ -1,6 +1,6 @@
 [package]
 name = "fast-pytest"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "Smart parallel pytest runner with import-affinity bucketing, duration balancing, and changed-test selection"
 license = "MIT"
@@ -11,3 +11,7 @@ repository = "https://github.com/xKony/fast-pytest"
 lto = true
 codegen-units = 1
 strip = true
+
+[lints.clippy]
+perf = "warn"
+redundant_clone = "warn"

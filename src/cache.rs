@@ -1,11 +1,13 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::reports::extract_xml_attr;
+use crate::reports::for_each_xml_attr;
+use crate::worker::push_json_string;
 
 /// Cached per-file test durations (in seconds), keyed by normalized relative path.
 ///
@@ -42,6 +44,12 @@ const IMPORT_NEW_RIDGE: f64 = 1e-3;
 const BASE_NEW_RIDGE: f64 = 0.05;
 const IMPORT_FIT_MAX_ITERS: usize = 60;
 const IMPORT_FIT_TOL: f64 = 1e-6;
+const CONTRADICTION_MIN_SECS: f64 = 0.15;
+const CONTRADICTION_RATIO: f64 = 0.85;
+
+fn is_lower_bound_contradiction(prior: f64, observed_upper: f64) -> bool {
+    prior - observed_upper > CONTRADICTION_MIN_SECS && observed_upper < prior * CONTRADICTION_RATIO
+}
 
 /// One Python process's newly imported affinity libraries paired with its measured
 /// `_TimingPlugin` collection duration (seconds).
@@ -74,8 +82,11 @@ pub fn cached_test_durations_for_file<'a>(
 ) -> Vec<(&'a str, f64)> {
     let prefix = format!("{file_key}::");
     cache
-        .range(prefix.clone()..)
-        .take_while(|(k, _)| k.starts_with(&prefix))
+        .range::<str, _>((
+            std::ops::Bound::Included(prefix.as_str()),
+            std::ops::Bound::Unbounded,
+        ))
+        .take_while(|(k, _)| k.starts_with(prefix.as_str()))
         .filter(|(_, v)| v.is_finite() && **v >= 0.0)
         .map(|(k, &v)| (k.as_str(), v))
         .collect()
@@ -98,12 +109,23 @@ pub fn merge_run_timings(
     if !test_durations.is_empty() {
         let updated_files: std::collections::HashSet<&str> =
             test_durations.keys().map(|k| target_file_key(k)).collect();
-        cache.retain(|k, _| {
-            let Some((file_part, _)) = k.split_once("::") else {
-                return true;
-            };
-            !updated_files.contains(file_part) || test_durations.contains_key(k)
-        });
+        let mut stale_keys: Vec<String> = Vec::new();
+        for file_key in updated_files {
+            let prefix = format!("{file_key}::");
+            stale_keys.extend(
+                cache
+                    .range::<str, _>((
+                        std::ops::Bound::Included(prefix.as_str()),
+                        std::ops::Bound::Unbounded,
+                    ))
+                    .take_while(|(k, _)| k.starts_with(prefix.as_str()))
+                    .filter(|(k, _)| !test_durations.contains_key(*k))
+                    .map(|(k, _)| k.clone()),
+            );
+        }
+        for stale in stale_keys {
+            cache.remove(&stale);
+        }
 
         for (test_key, &secs) in test_durations {
             if secs.is_finite() && secs >= 0.0 {
@@ -114,15 +136,15 @@ pub fn merge_run_timings(
 }
 
 fn insert_ema(cache: &mut TimingCache, key: &str, observed: f64) {
-    let updated = match cache
-        .get(key)
-        .copied()
-        .filter(|v| v.is_finite() && *v >= 0.0)
-    {
-        Some(prev) => (1.0 - TIMING_EMA_ALPHA) * prev + TIMING_EMA_ALPHA * observed,
-        None => observed,
-    };
-    cache.insert(key.to_string(), updated);
+    if let Some(slot) = cache.get_mut(key) {
+        *slot = if slot.is_finite() && *slot >= 0.0 {
+            (1.0 - TIMING_EMA_ALPHA) * *slot + TIMING_EMA_ALPHA * observed
+        } else {
+            observed
+        };
+    } else {
+        cache.insert(key.to_string(), observed);
+    }
 }
 
 /// Return the cached static shard overhead estimate (in seconds), if present and valid.
@@ -208,65 +230,181 @@ pub fn update_import_costs(cache: &mut TimingCache, samples: &[CollectionSample]
         return;
     }
 
-    let mut lib_set: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-    for (imports, _) in &valid_samples {
-        for imp in *imports {
-            if !imp.is_empty() {
-                lib_set.insert(imp.as_str());
+    let num_rows = valid_samples.len();
+    let mut lib_row_counts: std::collections::BTreeMap<&str, usize> =
+        std::collections::BTreeMap::new();
+    let mut lib_min_raw_y: HashMap<&str, f64> = HashMap::new();
+    let mut min_raw_y_all = f64::INFINITY;
+    let mut has_truly_empty_sample = false;
+    let mut deduped_samples: Vec<(Vec<&str>, f64)> = Vec::with_capacity(num_rows);
+
+    for &(imports, y) in &valid_samples {
+        min_raw_y_all = min_raw_y_all.min(y);
+        let mut unique: Vec<&str> = imports
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .collect();
+        unique.sort_unstable();
+        unique.dedup();
+        if unique.is_empty() {
+            has_truly_empty_sample = true;
+        }
+        for &imp in &unique {
+            *lib_row_counts.entry(imp).or_insert(0) += 1;
+            lib_min_raw_y
+                .entry(imp)
+                .and_modify(|cur| *cur = cur.min(y))
+                .or_insert(y);
+        }
+        deduped_samples.push((unique, y));
+    }
+
+    let existing_costs = cached_import_costs(cache);
+    let base_prior = cached_base_collection(cache);
+
+    // Partition libraries into active (identifiable in this batch), frozen (ubiquitous
+    // with a non-contradicted prior), and excluded (unidentifiable without a prior, or
+    // ubiquitous with a prior contradicted by a faster observed sample).
+    let mut active_libs: Vec<&str> = Vec::new();
+    let mut frozen_prior_sum = 0.0_f64;
+    let mut frozen_libs: HashSet<&str> = HashSet::new();
+    let single_sample_multi_import = num_rows == 1 && deduped_samples[0].0.len() > 1;
+
+    for (&lib, &count) in &lib_row_counts {
+        let prior = existing_costs.get(lib).copied();
+        let min_y = lib_min_raw_y.get(lib).copied().unwrap_or(f64::INFINITY);
+        let directly_contradicted = prior.is_some_and(|p| is_lower_bound_contradiction(p, min_y));
+        let is_ubiquitous = count == num_rows;
+
+        if is_ubiquitous {
+            match prior {
+                None => {
+                    // Indistinguishable from the baseline intercept; do not commit a bogus cost.
+                    continue;
+                }
+                Some(_) if directly_contradicted => {
+                    // Drop a physically impossible prior for an unidentifiable ubiquitous library
+                    // so it stops poisoning future regressions and shard scoring.
+                    cache.remove(&format!("{IMPORT_COST_PREFIX}{lib}"));
+                    continue;
+                }
+                Some(p) if num_rows > 1 || single_sample_multi_import => {
+                    // Hold an existing non-contradicted ubiquitous prior steady rather than
+                    // letting it absorb the shared minimum collection time of sibling libraries.
+                    frozen_libs.insert(lib);
+                    frozen_prior_sum += p;
+                    continue;
+                }
+                Some(_) => {
+                    // Explicit single-sample, single-library partial update: allow fitting against
+                    // the stiff baseline prior.
+                }
             }
         }
+        active_libs.push(lib);
     }
-    let libs: Vec<&str> = lib_set.into_iter().collect();
-    let lib_index: HashMap<&str, usize> = libs
+
+    // If no active libraries remain and there is no genuinely import-free sample, avoid
+    // pushing uncached library import costs into `base_collection_secs`.
+    if active_libs.is_empty() && !has_truly_empty_sample {
+        return;
+    }
+
+    let lib_index: HashMap<&str, usize> = active_libs
         .iter()
         .enumerate()
         .map(|(idx, &name)| (name, idx))
         .collect();
-    let base_idx = libs.len();
+    let base_idx = active_libs.len();
     let num_vars = base_idx + 1;
 
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); num_vars];
-    let mut rows: Vec<(Vec<usize>, f64)> = Vec::with_capacity(valid_samples.len());
-    for (row_idx, (imports, y)) in valid_samples.into_iter().enumerate() {
-        let mut indices: Vec<usize> = imports
+    let mut rows: Vec<(Vec<usize>, f64)> = Vec::with_capacity(num_rows);
+    let mut raw_row_contradictions: Vec<Vec<usize>> = Vec::new();
+
+    for (row_idx, (unique_imports, y_raw)) in deduped_samples.iter().enumerate() {
+        let mut indices: Vec<usize> = unique_imports
             .iter()
-            .filter_map(|imp| lib_index.get(imp.as_str()).copied())
+            .filter_map(|imp| lib_index.get(imp).copied())
             .collect();
-        indices.sort_unstable();
-        indices.dedup();
         indices.push(base_idx);
         for &var_idx in &indices {
             adj[var_idx].push(row_idx);
         }
-        rows.push((indices, y));
+
+        // Check whether the sum of all priors covering this row (including frozen ubiquitous
+        // libraries) significantly exceeds the observed collection time.
+        let all_libs_have_prior = unique_imports
+            .iter()
+            .all(|imp| frozen_libs.contains(imp) || existing_costs.contains_key(*imp));
+        if all_libs_have_prior {
+            if let Some(bp) = base_prior {
+                let sum_p: f64 = unique_imports
+                    .iter()
+                    .filter_map(|imp| existing_costs.get(*imp))
+                    .sum::<f64>()
+                    + bp;
+                if is_lower_bound_contradiction(sum_p, *y_raw) {
+                    raw_row_contradictions.push(indices.clone());
+                }
+            }
+        }
+
+        let y_adj = (y_raw - frozen_prior_sum).max(0.0);
+        rows.push((indices, y_adj));
     }
 
-    let existing_costs = cached_import_costs(cache);
     let mut priors: Vec<Option<f64>> = Vec::with_capacity(num_vars);
+    let mut min_raw_ys: Vec<f64> = Vec::with_capacity(num_vars);
+    let mut directly_contradicted: Vec<bool> = vec![false; num_vars];
+    let mut contradicted: Vec<bool> = vec![false; num_vars];
+
+    for (idx, &lib) in active_libs.iter().enumerate() {
+        let prior = existing_costs.get(lib).copied();
+        let min_y = lib_min_raw_y.get(lib).copied().unwrap_or(f64::INFINITY);
+        priors.push(prior);
+        min_raw_ys.push(min_y);
+        if prior.is_some_and(|p| is_lower_bound_contradiction(p, min_y)) {
+            directly_contradicted[idx] = true;
+            contradicted[idx] = true;
+        }
+    }
+    priors.push(base_prior);
+    min_raw_ys.push(min_raw_y_all);
+    if base_prior.is_some_and(|p| is_lower_bound_contradiction(p, min_raw_y_all)) {
+        directly_contradicted[base_idx] = true;
+        contradicted[base_idx] = true;
+    }
+    for indices in raw_row_contradictions {
+        for var_idx in indices {
+            contradicted[var_idx] = true;
+        }
+    }
+
+    let has_empty_sample = rows.iter().any(|(indices, _)| indices.len() == 1);
     let mut lambdas: Vec<f64> = Vec::with_capacity(num_vars);
     let mut w: Vec<f64> = Vec::with_capacity(num_vars);
-
-    for &lib in &libs {
-        let prior = existing_costs.get(lib).copied();
-        priors.push(prior);
-        lambdas.push(if prior.is_some() {
-            IMPORT_PRIOR_RIDGE
+    for (idx, &prior) in priors.iter().enumerate() {
+        let is_base = idx == base_idx;
+        let lam = if contradicted[idx] || prior.is_none() {
+            if is_base {
+                BASE_NEW_RIDGE
+            } else {
+                IMPORT_NEW_RIDGE
+            }
+        } else if is_base && !has_empty_sample {
+            BASE_PRIOR_RIDGE_NO_EMPTY
         } else {
-            IMPORT_NEW_RIDGE
+            IMPORT_PRIOR_RIDGE
+        };
+        lambdas.push(lam);
+        w.push(if contradicted[idx] {
+            0.0
+        } else {
+            prior.unwrap_or(0.0)
         });
-        w.push(prior.unwrap_or(0.0));
     }
-    let has_empty_sample = rows.iter().any(|(indices, _)| indices.len() == 1);
-    let base_prior = cached_base_collection(cache);
-    priors.push(base_prior);
-    // Keep a previously learned baseline collection cost stiff when no import-free sample
-    // is present so a single library changing speed does not shift the global baseline.
-    lambdas.push(match (base_prior, has_empty_sample) {
-        (Some(_), true) => IMPORT_PRIOR_RIDGE,
-        (Some(_), false) => BASE_PRIOR_RIDGE_NO_EMPTY,
-        (None, _) => BASE_NEW_RIDGE,
-    });
-    w.push(base_prior.unwrap_or(0.0));
 
     let mut residuals: Vec<f64> = rows
         .iter()
@@ -279,7 +417,11 @@ pub fn update_import_costs(cache: &mut TimingCache, samples: &[CollectionSample]
             if adj[var_idx].is_empty() {
                 continue;
             }
-            let prior_val = priors[var_idx].unwrap_or(0.0);
+            let prior_val = if contradicted[var_idx] {
+                0.0
+            } else {
+                priors[var_idx].unwrap_or(0.0)
+            };
             let lam = lambdas[var_idx];
             let mut num = lam * prior_val;
             let mut den = lam;
@@ -302,16 +444,34 @@ pub fn update_import_costs(cache: &mut TimingCache, samples: &[CollectionSample]
         }
     }
 
-    for (idx, &lib) in libs.iter().enumerate() {
-        let updated = match priors[idx] {
-            Some(prev) => (1.0 - IMPORT_COST_EMA_ALPHA) * prev + IMPORT_COST_EMA_ALPHA * w[idx],
-            None => w[idx],
+    for (idx, &lib) in active_libs.iter().enumerate() {
+        let updated = if contradicted[idx] {
+            if directly_contradicted[idx] {
+                w[idx].min(min_raw_ys[idx])
+            } else {
+                w[idx]
+            }
+        } else {
+            match priors[idx] {
+                Some(prev) => (1.0 - IMPORT_COST_EMA_ALPHA) * prev + IMPORT_COST_EMA_ALPHA * w[idx],
+                None => w[idx],
+            }
         };
         cache.insert(format!("{IMPORT_COST_PREFIX}{lib}"), updated);
     }
-    let updated_base = match priors[base_idx] {
-        Some(prev) => (1.0 - IMPORT_COST_EMA_ALPHA) * prev + IMPORT_COST_EMA_ALPHA * w[base_idx],
-        None => w[base_idx],
+    let updated_base = if contradicted[base_idx] {
+        if directly_contradicted[base_idx] {
+            w[base_idx].min(min_raw_ys[base_idx])
+        } else {
+            w[base_idx]
+        }
+    } else {
+        match priors[base_idx] {
+            Some(prev) => {
+                (1.0 - IMPORT_COST_EMA_ALPHA) * prev + IMPORT_COST_EMA_ALPHA * w[base_idx]
+            }
+            None => w[base_idx],
+        }
     };
     cache.insert(BASE_COLLECTION_KEY.to_string(), updated_base);
 }
@@ -342,6 +502,64 @@ fn update_overhead_metric(cache: &mut TimingCache, key: &str, observed_samples: 
     cache.insert(key.to_string(), updated);
 }
 
+/// Flags found inside a single pytest short-option cluster (e.g. `-qx`, `-rx`, `-qk`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ShortFlagScan {
+    /// Cluster contains `-x` (`--exitfirst`) as a flag (not as an option value).
+    pub(crate) has_fail_fast: bool,
+    /// Cluster contains `-k` or `-m` as a selection flag.
+    pub(crate) has_selection: bool,
+    /// The final flag in the cluster expects a value in the next CLI argument.
+    pub(crate) consumes_next: bool,
+}
+
+/// Inspect a single short-option token (e.g. `-qx`, `-rx`, `-qk`) using pytest/argparse
+/// rules where value-taking short options swallow the remainder of the token or next arg.
+pub(crate) fn scan_pytest_short_flags(arg: &str) -> ShortFlagScan {
+    let none = ShortFlagScan {
+        has_fail_fast: false,
+        has_selection: false,
+        consumes_next: false,
+    };
+    let Some(cluster) = arg.strip_prefix('-') else {
+        return none;
+    };
+    if cluster.is_empty() || cluster.starts_with('-') {
+        return none;
+    }
+
+    let bytes = cluster.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        let is_last = idx + 1 == bytes.len();
+        match b {
+            b'x' => {
+                return ShortFlagScan {
+                    has_fail_fast: true,
+                    has_selection: false,
+                    consumes_next: false,
+                };
+            }
+            b'k' | b'm' => {
+                return ShortFlagScan {
+                    has_fail_fast: false,
+                    has_selection: true,
+                    consumes_next: is_last,
+                };
+            }
+            // Value-taking pytest short options swallow the rest of the token (or next arg).
+            b'r' | b'o' | b'c' | b'p' | b'W' | b'n' => {
+                return ShortFlagScan {
+                    has_fail_fast: false,
+                    has_selection: false,
+                    consumes_next: is_last,
+                };
+            }
+            _ => {}
+        }
+    }
+    none
+}
+
 /// Returns true if pytest `extra_args` contain selection or early-exit flags that
 /// would execute only a subset of tests and therefore poison full-file timing caches.
 pub fn has_partial_run_flags(extra_args: &[String]) -> bool {
@@ -349,6 +567,7 @@ pub fn has_partial_run_flags(extra_args: &[String]) -> bool {
     while let Some(arg) = iter.next() {
         let s = arg.as_str();
         match s {
+            "--" => break,
             "-k" | "-m" | "-x" | "--exitfirst" | "--lf" | "--last-failed" | "--ff"
             | "--failed-first" | "--collect-only" | "--co" | "--deselect" | "--ignore"
             | "--ignore-glob" | "--sw" | "--stepwise" | "--sw-skip" | "--stepwise-skip" => {
@@ -360,14 +579,19 @@ pub fn has_partial_run_flags(extra_args: &[String]) -> bool {
                 }
             }
             _ => {
-                if s.starts_with("-k")
-                    || s.starts_with("-m")
-                    || s.starts_with("--deselect=")
+                if s.starts_with("--deselect=")
                     || s.starts_with("--ignore=")
                     || s.starts_with("--ignore-glob=")
                     || s.strip_prefix("--maxfail=").is_some_and(|val| val != "0")
                 {
                     return true;
+                }
+                let scan = scan_pytest_short_flags(s);
+                if scan.has_fail_fast || scan.has_selection {
+                    return true;
+                }
+                if scan.consumes_next {
+                    iter.next();
                 }
             }
         }
@@ -393,12 +617,14 @@ pub fn save_cache(path: &Path, cache: &TimingCache) -> Result<(), String> {
         }
     }
 
-    let mut out = String::from("{\n");
+    let mut out = String::with_capacity(cache.len() * 48 + 4);
+    out.push_str("{\n");
     let total = cache.len();
     for (idx, (key, secs)) in cache.iter().enumerate() {
-        let escaped = key.replace('\\', "\\\\").replace('"', "\\\"");
         let comma = if idx + 1 < total { "," } else { "" };
-        out.push_str(&format!("  \"{escaped}\": {secs:.4}{comma}\n"));
+        out.push_str("  ");
+        push_json_string(&mut out, key);
+        let _ = writeln!(out, ": {secs:.4}{comma}");
     }
     out.push_str("}\n");
 
@@ -483,17 +709,28 @@ impl<'a> FlatJsonParser<'a> {
                         'r' => out.push('\r'),
                         't' => out.push('\t'),
                         'u' => {
-                            let mut hex = [0u8; 4];
-                            for slot in &mut hex {
-                                let (_, h) = chars.next()?;
-                                if !h.is_ascii_hexdigit() {
+                            let code = parse_hex_u16(&mut chars)?;
+                            let decoded = if (0xD800..=0xDBFF).contains(&code) {
+                                // High surrogate must be followed immediately by a low surrogate.
+                                let (_, backslash) = chars.next()?;
+                                let (_, u_char) = chars.next()?;
+                                if backslash != '\\' || u_char != 'u' {
                                     return None;
                                 }
-                                *slot = h as u8;
-                            }
-                            let hex_str = std::str::from_utf8(&hex).ok()?;
-                            let code = u32::from_str_radix(hex_str, 16).ok()?;
-                            out.push(char::from_u32(code)?);
+                                let low = parse_hex_u16(&mut chars)?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return None;
+                                }
+                                let combined = 0x10000
+                                    + (((u32::from(code) - 0xD800) << 10)
+                                        | (u32::from(low) - 0xDC00));
+                                char::from_u32(combined)?
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                                return None;
+                            } else {
+                                char::from_u32(u32::from(code))?
+                            };
+                            out.push(decoded);
                         }
                         _ => return None,
                     }
@@ -554,6 +791,16 @@ impl<'a> FlatJsonParser<'a> {
     }
 }
 
+fn parse_hex_u16(chars: &mut std::str::CharIndices<'_>) -> Option<u16> {
+    let mut code: u16 = 0;
+    for _ in 0..4 {
+        let (_, h) = chars.next()?;
+        let digit = h.to_digit(16)? as u16;
+        code = (code << 4) | digit;
+    }
+    Some(code)
+}
+
 fn parse_flat_json_map(content: &str) -> TimingCache {
     let mut map = BTreeMap::new();
     let mut parser = FlatJsonParser::new(content);
@@ -605,8 +852,8 @@ fn parse_flat_json_map(content: &str) -> TimingCache {
 pub fn parse_junit_durations(xml: &str, shard_targets: &[String]) -> ParsedJunitDurations {
     let mut parsed = ParsedJunitDurations::default();
 
-    // Index normalized file keys for O(depth) exact/suffix-at-'/' lookup.
-    let mut file_index: HashMap<&str, &str> = HashMap::with_capacity(shard_targets.len());
+    // Index normalized file keys -> (file_key, dotted module path) for O(depth) lookup.
+    let mut file_index: HashMap<&str, (&str, String)> = HashMap::with_capacity(shard_targets.len());
     // Index exact dotted module paths (e.g. "tests.unit.test_math") -> file key.
     let mut module_index: HashMap<String, &str> = HashMap::with_capacity(shard_targets.len());
     // Index dot-separated module suffixes (e.g. "unit.test_math", "test_math") -> file key.
@@ -614,7 +861,7 @@ pub fn parse_junit_durations(xml: &str, shard_targets: &[String]) -> ParsedJunit
 
     for target in shard_targets {
         let key = target_file_key(target);
-        if !file_index.insert(key, key).is_none() {
+        if file_index.contains_key(key) {
             continue;
         }
         let dotted = key.strip_suffix(".py").unwrap_or(key).replace('/', ".");
@@ -625,19 +872,52 @@ pub fn parse_junit_durations(xml: &str, shard_targets: &[String]) -> ParsedJunit
                 suffix_index.entry(rest.to_string()).or_insert(key);
             }
         }
-        module_index.insert(dotted, key);
+        module_index.insert(dotted.clone(), key);
+        file_index.insert(key, (key, dotted));
     }
 
     let mut cursor = xml;
-    while let Some(start) = cursor.find("<testcase ") {
-        let rest = &cursor[start..];
+    while let Some(lt_rel) = cursor.find('<') {
+        let rest = &cursor[lt_rel..];
+        if let Some(after_cdata) = rest.strip_prefix("<![CDATA[") {
+            cursor = after_cdata
+                .find("]]>")
+                .map_or("", |i| &after_cdata[i + 3..]);
+            continue;
+        }
+        if let Some(after_comment) = rest.strip_prefix("<!--") {
+            cursor = after_comment
+                .find("-->")
+                .map_or("", |i| &after_comment[i + 3..]);
+            continue;
+        }
+        if let Some(skip_tag) = matched_skip_xml_tag(rest) {
+            cursor = skip_xml_element(rest, skip_tag);
+            continue;
+        }
+        if !is_xml_open_tag(rest, "testcase") {
+            cursor = &rest[1..];
+            continue;
+        }
         let Some(end) = rest.find('>') else {
             break;
         };
         let tag = &rest[..end];
         cursor = &rest[end + 1..];
 
-        let Some(time_str) = extract_xml_attr(tag, "time") else {
+        let mut time_attr: Option<&str> = None;
+        let mut classname_attr: Option<&str> = None;
+        let mut file_attr: Option<&str> = None;
+        let mut name_attr: Option<&str> = None;
+        for_each_xml_attr(tag, |attr, val| match attr {
+            "time" => time_attr = Some(val),
+            "classname" => classname_attr = Some(val),
+            "file" => file_attr = Some(val),
+            "name" => name_attr = Some(val),
+            _ => {}
+        });
+
+        let Some(time_str) = time_attr else {
             continue;
         };
         let Ok(secs) = time_str.parse::<f64>() else {
@@ -647,12 +927,11 @@ pub fn parse_junit_durations(xml: &str, shard_targets: &[String]) -> ParsedJunit
             continue;
         }
 
-        let classname_attr = extract_xml_attr(tag, "classname");
-        let matched = extract_xml_attr(tag, "file")
+        let matched = file_attr
             .and_then(|raw| match_file_attr(raw, &file_index))
-            .map(|key| {
+            .map(|(key, dotted)| {
                 let class_suffix = classname_attr
-                    .and_then(|cn| extract_class_suffix(cn, key))
+                    .and_then(|cn| extract_class_suffix(cn, dotted))
                     .unwrap_or("");
                 (key, class_suffix)
             })
@@ -664,7 +943,7 @@ pub fn parse_junit_durations(xml: &str, shard_targets: &[String]) -> ParsedJunit
         if let Some((key, class_suffix)) = matched {
             *parsed.file_durations.entry(key.to_string()).or_insert(0.0) += secs;
 
-            if let Some(raw_name) = extract_xml_attr(tag, "name") {
+            if let Some(raw_name) = name_attr {
                 if let Some(node_id) = build_base_node_id(key, class_suffix, raw_name) {
                     *parsed.test_durations.entry(node_id).or_insert(0.0) += secs;
                 }
@@ -673,6 +952,57 @@ pub fn parse_junit_durations(xml: &str, shard_targets: &[String]) -> ParsedJunit
     }
 
     parsed
+}
+
+const SKIP_XML_ELEMENTS: &[&str] = &["system-out", "system-err", "failure", "error", "skipped"];
+
+fn is_xml_open_tag(rest: &str, tag_name: &str) -> bool {
+    let Some(after_lt) = rest.strip_prefix('<') else {
+        return false;
+    };
+    let Some(after_name) = after_lt.strip_prefix(tag_name) else {
+        return false;
+    };
+    matches!(
+        after_name.as_bytes().first().copied(),
+        Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')
+    )
+}
+
+fn matched_skip_xml_tag(rest: &str) -> Option<&'static str> {
+    SKIP_XML_ELEMENTS
+        .iter()
+        .copied()
+        .find(|tag| is_xml_open_tag(rest, tag))
+}
+
+fn skip_xml_element<'a>(rest: &'a str, tag_name: &str) -> &'a str {
+    let Some(open_end) = rest.find('>') else {
+        return "";
+    };
+    if rest[..open_end].trim_end().ends_with('/') {
+        return &rest[open_end + 1..];
+    }
+    let close_prefix = format!("</{tag_name}");
+    let mut cursor = &rest[open_end + 1..];
+    while let Some(lt_rel) = cursor.find('<') {
+        let cur = &cursor[lt_rel..];
+        if let Some(after_cdata) = cur.strip_prefix("<![CDATA[") {
+            cursor = after_cdata
+                .find("]]>")
+                .map_or("", |i| &after_cdata[i + 3..]);
+            continue;
+        }
+        if let Some(after_close) = cur.strip_prefix(&close_prefix) {
+            if let Some(gt_rel) = after_close.find('>') {
+                if after_close[..gt_rel].trim().is_empty() {
+                    return &after_close[gt_rel + 1..];
+                }
+            }
+        }
+        cursor = &cur[1..];
+    }
+    ""
 }
 
 fn build_base_node_id(file_key: &str, class_suffix: &str, raw_name: &str) -> Option<String> {
@@ -704,15 +1034,11 @@ fn build_base_node_id(file_key: &str, class_suffix: &str, raw_name: &str) -> Opt
     }
 }
 
-fn extract_class_suffix<'a>(classname: &'a str, file_key: &str) -> Option<&'a str> {
-    let dotted = file_key
-        .strip_suffix(".py")
-        .unwrap_or(file_key)
-        .replace('/', ".");
-    if let Some(rest) = strip_module_prefix(classname, &dotted) {
+fn extract_class_suffix<'a>(classname: &'a str, dotted: &str) -> Option<&'a str> {
+    if let Some(rest) = strip_module_prefix(classname, dotted) {
         return Some(rest);
     }
-    let mut suffix = dotted.as_str();
+    let mut suffix = dotted;
     while let Some(dot) = suffix.find('.') {
         suffix = &suffix[dot + 1..];
         if let Some(rest) = strip_module_prefix(classname, suffix) {
@@ -732,20 +1058,23 @@ fn strip_module_prefix<'a>(classname: &'a str, module: &str) -> Option<&'a str> 
     }
 }
 
-fn match_file_attr<'a>(raw: &str, file_index: &HashMap<&str, &'a str>) -> Option<&'a str> {
+fn match_file_attr<'a, 'b>(
+    raw: &str,
+    file_index: &'b HashMap<&str, (&'a str, String)>,
+) -> Option<(&'a str, &'b str)> {
     let norm: Cow<'_, str> = if raw.contains('\\') {
         Cow::Owned(raw.replace('\\', "/"))
     } else {
         Cow::Borrowed(raw)
     };
-    if let Some(&key) = file_index.get(norm.as_ref()) {
-        return Some(key);
+    if let Some(&(key, ref dotted)) = file_index.get(norm.as_ref()) {
+        return Some((key, dotted.as_str()));
     }
     let mut rest = norm.as_ref();
     while let Some(slash) = rest.find('/') {
         rest = &rest[slash + 1..];
-        if let Some(&key) = file_index.get(rest) {
-            return Some(key);
+        if let Some(&(key, ref dotted)) = file_index.get(rest) {
+            return Some((key, dotted.as_str()));
         }
     }
     None
@@ -831,6 +1160,28 @@ mod tests {
         assert!((parsed[r#"a":b"#] - 1.25).abs() < 1e-6);
         assert!((parsed[r"dir\path\"] - 3.5).abs() < 1e-6);
         assert!((parsed["tests/test_café.py"] - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parse_flat_json_map_should_decode_utf16_surrogate_pairs_and_literal_unicode() {
+        let json = r#"{"tests/test_\uD83D\uDE00.py": 1.25, "tests/test_🚀.py": 0.5, "tests/test_\uD800\uDC00_\uDBFF\uDFFF.py": 2.0}"#;
+        let parsed = parse_flat_json_map(json);
+        assert_eq!(parsed.len(), 3);
+        assert!((parsed["tests/test_😀.py"] - 1.25).abs() < 1e-6);
+        assert!((parsed["tests/test_🚀.py"] - 0.5).abs() < 1e-6);
+        assert!((parsed["tests/test_\u{10000}_\u{10FFFF}.py"] - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parse_flat_json_map_should_reject_lone_surrogates() {
+        let lone_high = r#"{"bad_\uD83D.py": 1.0, "after.py": 2.0}"#;
+        assert!(parse_flat_json_map(lone_high).is_empty());
+
+        let high_then_non_low = r#"{"bad_\uD83D\u0041.py": 1.0}"#;
+        assert!(parse_flat_json_map(high_then_non_low).is_empty());
+
+        let lone_low = r#"{"bad_\uDE00.py": 1.0}"#;
+        assert!(parse_flat_json_map(lone_low).is_empty());
     }
 
     #[test]
@@ -949,6 +1300,14 @@ mod tests {
         assert!(has_partial_run_flags(&to_vec(&["-m", "smoke"])));
         assert!(has_partial_run_flags(&to_vec(&["-msmoke"])));
         assert!(has_partial_run_flags(&to_vec(&["-x"])));
+        assert!(has_partial_run_flags(&to_vec(&["-qx"])));
+        assert!(has_partial_run_flags(&to_vec(&["-qxs"])));
+        assert!(has_partial_run_flags(&to_vec(&["-qk", "test_one"])));
+        assert!(has_partial_run_flags(&to_vec(&["-qktest_one"])));
+        assert!(has_partial_run_flags(&to_vec(&["-qmsmoke"])));
+        assert!(has_partial_run_flags(&to_vec(&[
+            "-q", "-p", "no:xdist", "-qx"
+        ])));
         assert!(has_partial_run_flags(&to_vec(&["--exitfirst"])));
         assert!(has_partial_run_flags(&to_vec(&["--maxfail", "2"])));
         assert!(has_partial_run_flags(&to_vec(&["--maxfail=1"])));
@@ -989,33 +1348,60 @@ mod tests {
             "--tb=short",
             "-rx"
         ])));
+        assert!(!has_partial_run_flags(&to_vec(&["-qrx"])));
+        assert!(!has_partial_run_flags(&to_vec(&["-qr", "x"])));
+        assert!(!has_partial_run_flags(&to_vec(&["-o", "-x"])));
+        assert!(!has_partial_run_flags(&to_vec(&["-pno:xdist"])));
+        assert!(!has_partial_run_flags(&to_vec(&["-ctox.ini"])));
+        assert!(!has_partial_run_flags(&to_vec(&["-Wignore"])));
+        assert!(!has_partial_run_flags(&to_vec(&["-n", "auto"])));
+        assert!(!has_partial_run_flags(&to_vec(&["--", "-x"])));
         assert!(!has_partial_run_flags(&[]));
     }
 
     #[test]
+    fn parse_junit_durations_should_skip_cdata_and_output_elements() {
+        let xml = r#"
+<testsuites>
+  <testsuite name="pytest" tests="1">
+    <testcase classname="tests.test_real" name="test_ok" time="0.500">
+      <system-out><![CDATA[printed <testcase file="tests/test_fake.py" name="test_bogus" time="999.0" />]]></system-out>
+      <failure message="err">&lt;testcase file="tests/test_fake.py" time="500.0" /&gt;<testcase file="tests/test_fake.py" name="test_nested" time="100.0" /></failure>
+    </testcase>
+    <testcase classname="tests.test_real" name="test_skipped" time="0.250">
+      <skipped message="x">&lt;skipped&gt;<testcase file="tests/test_fake.py" time="42.0" /></skipped>
+    </testcase>
+  </testsuite>
+</testsuites>
+"#;
+        let files = vec![
+            "tests/test_real.py".to_string(),
+            "tests/test_fake.py".to_string(),
+        ];
+        let durations = parse_junit_durations(xml, &files);
+        assert!((durations.file_durations["tests/test_real.py"] - 0.75).abs() < 1e-6);
+        assert!(!durations.file_durations.contains_key("tests/test_fake.py"));
+    }
+
+    #[test]
     fn save_cache_should_create_parent_dirs_and_roundtrip_atomically() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let root = std::env::temp_dir().join(format!(
-            "fast-pytest-cache-atomic-{}-{nanos}",
-            std::process::id()
-        ));
-        let cache_path = root.join("nested").join("dir").join("timings.json");
+        let root = crate::process::TempDir::create().expect("create temp dir");
+        let cache_path = root.path().join("nested").join("dir").join("timings.json");
 
         let mut cache = BTreeMap::new();
         cache.insert("tests/test_a.py".to_string(), 1.25);
         save_cache(&cache_path, &cache).expect("initial save_cache");
 
-        // Overwrite existing file atomically with updated values.
+        // Overwrite existing file atomically with updated values, including control characters.
         cache.insert("tests/test_b.py".to_string(), 2.5);
+        cache.insert("tests/line\n\t\r\x07.py".to_string(), 0.75);
         save_cache(&cache_path, &cache).expect("overwrite save_cache");
 
         let loaded = load_cache(&cache_path);
-        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded.len(), 3);
         assert!((loaded["tests/test_a.py"] - 1.25).abs() < 1e-6);
         assert!((loaded["tests/test_b.py"] - 2.5).abs() < 1e-6);
+        assert!((loaded["tests/line\n\t\r\x07.py"] - 0.75).abs() < 1e-6);
 
         // No leftover temp files in parent directory.
         let leftover: Vec<_> = fs::read_dir(cache_path.parent().unwrap())
@@ -1023,8 +1409,6 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(leftover, vec!["timings.json".to_string()]);
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1120,5 +1504,100 @@ mod tests {
         let updated = cached_import_costs(&cache);
         assert!((updated["pandas"] - prev_pandas).abs() < 1e-6);
         assert!(updated["polars"] > prev_polars + 0.2);
+    }
+
+    #[test]
+    fn update_import_costs_should_not_misattribute_collinear_ubiquitous_import() {
+        let mut cache = TimingCache::new();
+        // Every sample contains ubiquitous `bizapp` (e.g. empty __init__.py) with no
+        // import-free sample; `bizapp` must not absorb the shared minimum collection cost
+        // or clamp `polars` to 0.0.
+        let samples = vec![
+            CollectionSample {
+                imports: vec!["bizapp".to_string(), "pandas".to_string()],
+                secs: 4.20,
+            },
+            CollectionSample {
+                imports: vec!["bizapp".to_string(), "polars".to_string()],
+                secs: 1.00,
+            },
+            CollectionSample {
+                imports: vec!["bizapp".to_string(), "openpyxl".to_string()],
+                secs: 1.56,
+            },
+            CollectionSample {
+                imports: vec!["bizapp".to_string()],
+                secs: 0.08,
+            },
+        ];
+
+        update_import_costs(&mut cache, &samples);
+        let costs = cached_import_costs(&cache);
+        let base = cached_base_collection(&cache).expect("base collection secs");
+        assert!(
+            !costs.contains_key("bizapp"),
+            "ubiquitous unidentifiable bizapp must not be written: {costs:?}"
+        );
+        assert!((base - 0.08).abs() < 0.02, "base={base}");
+        assert!((costs["polars"] - 0.92).abs() < 0.03, "costs={costs:?}");
+        assert!((costs["openpyxl"] - 1.48).abs() < 0.03, "costs={costs:?}");
+        assert!((costs["pandas"] - 4.12).abs() < 0.03, "costs={costs:?}");
+
+        // Even without a `[bizapp]`-only sample, `polars` must never be clamped to 0.0.
+        let mut cache_no_unit = TimingCache::new();
+        update_import_costs(&mut cache_no_unit, &samples[..3]);
+        let costs_no_unit = cached_import_costs(&cache_no_unit);
+        assert!(!costs_no_unit.contains_key("bizapp"));
+        assert!(
+            costs_no_unit["polars"] > 0.85,
+            "polars should not be clamped near 0: {costs_no_unit:?}"
+        );
+        assert!(
+            costs_no_unit["pandas"] > costs_no_unit["openpyxl"]
+                && costs_no_unit["openpyxl"] > costs_no_unit["polars"],
+            "expected pandas > openpyxl > polars: {costs_no_unit:?}"
+        );
+    }
+
+    #[test]
+    fn update_import_costs_should_recover_from_contradictory_lower_bound_samples() {
+        let mut cache = TimingCache::new();
+        // Seed the poisoned Run #1 cache reported in issue #68.
+        cache.insert(format!("{IMPORT_COST_PREFIX}bizapp"), 2.0048);
+        cache.insert(format!("{IMPORT_COST_PREFIX}polars"), 0.0);
+        cache.insert(format!("{IMPORT_COST_PREFIX}pandas"), 4.1958);
+        cache.insert(format!("{IMPORT_COST_PREFIX}openpyxl"), 1.5657);
+        cache.insert(BASE_COLLECTION_KEY.to_string(), 0.0048);
+
+        let fresh_samples = vec![
+            CollectionSample {
+                imports: vec!["bizapp".to_string(), "pandas".to_string()],
+                secs: 2.00,
+            },
+            CollectionSample {
+                imports: vec!["bizapp".to_string(), "polars".to_string()],
+                secs: 1.00,
+            },
+            CollectionSample {
+                imports: vec!["bizapp".to_string(), "openpyxl".to_string()],
+                secs: 0.55,
+            },
+            CollectionSample {
+                imports: vec!["bizapp".to_string()],
+                secs: 0.08,
+            },
+        ];
+
+        update_import_costs(&mut cache, &fresh_samples);
+        let costs = cached_import_costs(&cache);
+        let base = cached_base_collection(&cache).expect("base collection secs");
+        assert!(
+            !costs.contains_key("bizapp"),
+            "contradicted ubiquitous bizapp prior should be evicted: {costs:?}"
+        );
+        assert!((base - 0.08).abs() < 0.03, "base={base}");
+        assert!((costs["polars"] - 0.92).abs() < 0.05, "costs={costs:?}");
+        assert!((costs["openpyxl"] - 0.47).abs() < 0.05, "costs={costs:?}");
+        assert!((costs["pandas"] - 1.92).abs() < 0.05, "costs={costs:?}");
     }
 }

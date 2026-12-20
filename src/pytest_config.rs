@@ -24,19 +24,23 @@ pub struct FastPytestConfig {
     pub scheduler: Option<SchedulerMode>,
 }
 
-/// Load `[tool.fast-pytest]` settings from `<root>/pyproject.toml`, if present.
+/// Load `[tool.fast-pytest]` settings from `<root>/pyproject.toml`, if present,
+/// returning the raw file contents alongside the parsed config so callers can reuse
+/// it when loading `[tool.pytest.ini_options]` without a second disk read.
 ///
 /// Emits a non-fatal warning to stderr for unrecognized keys to catch typos while
 /// keeping configs forward-compatible across `fast-pytest` versions.
-pub fn load_fast_pytest_config(root: &Path) -> Result<FastPytestConfig, String> {
+pub fn load_fast_pytest_config_with_source(
+    root: &Path,
+) -> Result<(FastPytestConfig, Option<String>), String> {
     let Ok(text) = fs::read_to_string(root.join("pyproject.toml")) else {
-        return Ok(FastPytestConfig::default());
+        return Ok((FastPytestConfig::default(), None));
     };
     let (cfg, warnings) = parse_fast_pytest_config_with_warnings(&text)?;
     for warning in warnings {
         eprintln!("fast-pytest: warning: {warning}");
     }
-    Ok(cfg)
+    Ok((cfg, Some(text)))
 }
 
 /// Parse `[tool.fast-pytest]` settings from `pyproject.toml` text.
@@ -58,6 +62,9 @@ pub fn parse_fast_pytest_config_with_warnings(
     let mut array_buf = String::new();
 
     for raw_line in content.lines() {
+        if !in_section && !reading_serial_array && !raw_line.trim_start().starts_with('[') {
+            continue;
+        }
         let line = strip_toml_comment(raw_line).trim();
         if line.is_empty() {
             continue;
@@ -191,6 +198,12 @@ pub fn parse_fast_pytest_config_with_warnings(
         }
     }
 
+    if reading_serial_array {
+        return Err(
+            "unclosed [tool.fast-pytest] serial_patterns array in pyproject.toml".to_string(),
+        );
+    }
+
     Ok((cfg, warnings))
 }
 
@@ -219,15 +232,16 @@ fn parse_toml_string_value(raw: &str) -> Option<String> {
     }
     let inner = &trimmed[1..trimmed.len() - 1];
     if quote == '\'' {
-        return Some(inner.to_string());
+        return (!inner.contains('\'')).then(|| inner.to_string());
     }
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars();
     while let Some(c) = chars.next() {
         if c == '\\' {
-            if let Some(next_c) = chars.next() {
-                out.push(unescape_toml_basic_char(next_c));
-            }
+            let next_c = chars.next()?;
+            out.push(unescape_toml_basic_char(next_c));
+        } else if c == '"' {
+            return None;
         } else {
             out.push(c);
         }
@@ -276,15 +290,36 @@ const CONFIG_SOURCES: &[(&str, ConfigFormat)] = &[
     ("setup.cfg", ConfigFormat::Ini("tool:pytest")),
 ];
 
-/// Read `testpaths` and `norecursedirs` from standard pytest config files in precedence order.
-pub fn load_pytest_config(root: &Path) -> PytestConfig {
+/// Read `testpaths` and `norecursedirs` from standard pytest config files in precedence order,
+/// reusing `cached_pyproject` when `pyproject.toml` was already read by the caller.
+pub fn load_pytest_config_with_cached_pyproject(
+    root: &Path,
+    cached_pyproject: Option<&str>,
+) -> PytestConfig {
     for (filename, format) in CONFIG_SOURCES {
-        let Ok(text) = fs::read_to_string(root.join(filename)) else {
-            continue;
+        let owned_text;
+        let text = match format {
+            ConfigFormat::Pyproject => match cached_pyproject {
+                Some(cached) => cached,
+                None => match fs::read_to_string(root.join(filename)) {
+                    Ok(t) => {
+                        owned_text = t;
+                        &owned_text
+                    }
+                    Err(_) => continue,
+                },
+            },
+            ConfigFormat::Ini(_) => match fs::read_to_string(root.join(filename)) {
+                Ok(t) => {
+                    owned_text = t;
+                    &owned_text
+                }
+                Err(_) => continue,
+            },
         };
         let cfg = match format {
-            ConfigFormat::Pyproject => parse_pyproject_pytest_config(&text),
-            ConfigFormat::Ini(section) => parse_ini_pytest_config(&text, section),
+            ConfigFormat::Pyproject => parse_pyproject_pytest_config(text),
+            ConfigFormat::Ini(section) => parse_ini_pytest_config(text, section),
         };
         if !cfg.is_empty() {
             return cfg;
@@ -301,6 +336,9 @@ pub fn parse_pyproject_pytest_config(content: &str) -> PytestConfig {
     let mut array_buf = String::new();
 
     for raw_line in content.lines() {
+        if !in_section && active_array_key.is_none() && !raw_line.trim_start().starts_with('[') {
+            continue;
+        }
         let line = strip_toml_comment(raw_line).trim();
         if line.is_empty() {
             continue;
@@ -436,7 +474,7 @@ fn contains_unquoted_close_bracket(line: &str) -> bool {
 
 fn parse_toml_string_list(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut chars = raw.chars().peekable();
+    let mut chars = raw.chars();
     while let Some(ch) = chars.next() {
         if ch == ']' {
             break;
@@ -633,5 +671,17 @@ jobs = 2
     fn parse_toml_string_list_should_decode_standard_escapes_in_basic_strings() {
         let list = parse_toml_string_list(r#"["a\nb", "c\td", "e\rf", "g\"h\\i", 'j\nk']"#);
         assert_eq!(list, vec!["a\nb", "c\td", "e\rf", "g\"h\\i", r"j\nk"]);
+    }
+
+    #[test]
+    fn parse_toml_string_value_should_reject_embedded_unescaped_quotes_and_unclosed_arrays() {
+        assert_eq!(parse_toml_string_value(r#""a" "b""#), None);
+        assert_eq!(parse_toml_string_value("'a' 'b'"), None);
+        assert_eq!(parse_toml_string_value(r#""unclosed\""#), None);
+
+        let unclosed_array = "[tool.fast-pytest]\nserial_patterns = [\n    \"*excel*\"\n";
+        let err = parse_fast_pytest_config(unclosed_array)
+            .expect_err("unclosed multiline serial_patterns should error");
+        assert!(err.contains("unclosed"), "unexpected error: {err}");
     }
 }

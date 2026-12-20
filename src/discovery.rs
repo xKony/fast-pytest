@@ -1,14 +1,26 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
+use std::sync::OnceLock;
 
 #[cfg(test)]
 use crate::imports::for_each_logical_code_line;
 use crate::imports::{
-    expand_affinity_imports, extract_import_targets, for_each_logical_code_line_with_strings,
-    ImportTargetExtractor,
+    expand_affinity_and_gui_imports, extract_import_targets,
+    for_each_logical_code_line_with_strings, ImportTargetExtractor,
 };
-use crate::pytest_config::{load_pytest_config, PytestConfig};
+use crate::pytest_config::{load_pytest_config_with_cached_pyproject, PytestConfig};
+
+/// Return the cached logical CPU count reported by `std::thread::available_parallelism()`.
+pub(crate) fn available_cores() -> usize {
+    static CORES: OnceLock<usize> = OnceLock::new();
+    *CORES.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    })
+}
 
 /// Minimum file count before spawning scoped worker threads for parallel reads and analysis.
 pub(crate) const PARALLEL_READ_THRESHOLD: usize = 16;
@@ -25,9 +37,7 @@ where
     if len < threshold {
         return items.iter().map(&f).collect();
     }
-    let available = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
+    let available = available_cores();
     let num_threads = available.min(8).min(len.div_ceil(8)).max(1);
     if num_threads <= 1 {
         return items.iter().map(&f).collect();
@@ -66,13 +76,13 @@ const IGNORED_DIRS: &[&str] = &[
     ".pytest_cache",
     ".mypy_cache",
     ".ruff_cache",
+    ".hypothesis",
     ".tox",
     ".nox",
     ".eggs",
     "target",
     "dist",
     "build",
-    ".generated-suite",
 ];
 
 /// Metadata collected for a single Python test file without executing Python.
@@ -82,6 +92,10 @@ pub struct TestFile {
     pub key: String,
     /// Top-level non-stdlib imported module names (used for import-affinity clustering).
     pub affinity_imports: BTreeSet<String>,
+    /// Direct and transitive GUI / desktop-focus toolkit module names (including stdlib `tkinter`/`turtle`).
+    pub gui_imports: BTreeSet<String>,
+    /// True if auto-assigned to the dedicated single-process GUI lane due to live-display conflicts.
+    pub is_gui_serial: bool,
     /// Nearest ancestor directory containing a `conftest.py`, relative to root.
     pub conftest_dir: String,
     /// True if marked `@pytest.mark.serial` or matched by `--serial-pattern`.
@@ -193,12 +207,24 @@ pub fn resolve_walk_roots(
 
 /// Discover test files under `root` (restricted to `search_paths` if non-empty,
 /// or pytest's configured `testpaths` when present).
+#[cfg(test)]
 pub fn discover_test_files(
     root: &Path,
     search_paths: &[PathBuf],
     serial_patterns: &[String],
 ) -> Result<Vec<TestFile>, String> {
-    let pytest_cfg = load_pytest_config(root);
+    discover_test_files_with_cached_pyproject(root, search_paths, serial_patterns, None)
+}
+
+/// Discover test files under `root`, reusing `cached_pyproject` when `pyproject.toml`
+/// was already read while loading `[tool.fast-pytest]`.
+pub fn discover_test_files_with_cached_pyproject(
+    root: &Path,
+    search_paths: &[PathBuf],
+    serial_patterns: &[String],
+    cached_pyproject: Option<&str>,
+) -> Result<Vec<TestFile>, String> {
+    let pytest_cfg = load_pytest_config_with_cached_pyproject(root, cached_pyproject);
     discover_test_files_with_config(root, search_paths, serial_patterns, &pytest_cfg)
 }
 
@@ -286,17 +312,17 @@ pub fn discover_test_files_with_config(
         PARALLEL_READ_THRESHOLD,
         |(key, full_path)| {
             let source = read_python_source(full_path)?;
-            let rel_path = Path::new(key);
             let pattern_serial = serial_patterns.iter().any(|pat| wildcard_match(pat, key));
-            let analysis = analyze_python_source(&source, key, false, true, pattern_serial);
-            let conftest_dir = find_nearest_conftest(rel_path, &conftest_dirs);
-            let split_safe =
-                analysis.split_safe && !has_ancestor_in(rel_path, &blocked_conftest_dirs);
+            let analysis = analyze_python_source(&source, key, pattern_serial);
+            let conftest_dir = find_nearest_conftest(key, &conftest_dirs);
+            let split_safe = analysis.split_safe && !has_ancestor_in(key, &blocked_conftest_dirs);
 
             Ok::<(TestFile, BTreeSet<String>), String>((
                 TestFile {
                     key: key.clone(),
                     affinity_imports: BTreeSet::new(),
+                    gui_imports: BTreeSet::new(),
+                    is_gui_serial: false,
                     conftest_dir,
                     is_serial: analysis.is_serial,
                     test_nodes: analysis.test_nodes,
@@ -307,115 +333,275 @@ pub fn discover_test_files_with_config(
         },
     );
 
-    let mut resolver = LocalModuleResolver::new(root);
+    let mut resolver = LocalModuleResolver::new(root, &pytest_cfg.norecursedirs);
     let mut results = Vec::with_capacity(file_results.len());
+    let mut analyzed_entries: Vec<(TestFile, BTreeSet<String>)> =
+        Vec::with_capacity(file_results.len());
+    let mut pending_targets: BTreeMap<String, (PathBuf, String)> = BTreeMap::new();
     for res in file_results {
-        let (mut test, import_targets) = res?;
-        test.affinity_imports =
-            expand_affinity_imports(&import_targets, |target| resolver.lookup(target));
+        let (test, import_targets) = res?;
+        for target in &import_targets {
+            if !pending_targets.contains_key(target) {
+                if let Some((path, key)) = resolver.probe_candidate_path(target) {
+                    pending_targets.insert(target.clone(), (path, key));
+                }
+            }
+        }
+        analyzed_entries.push((test, import_targets));
+    }
+
+    if !pending_targets.is_empty() {
+        let probe_list: Vec<(String, PathBuf, String)> = pending_targets
+            .into_iter()
+            .map(|(target, (path, key))| (target, path, key))
+            .collect();
+        let parsed = map_maybe_parallel(
+            &probe_list,
+            PARALLEL_READ_THRESHOLD,
+            |(target, path, key)| {
+                let imports = read_python_source(path)
+                    .ok()
+                    .map(|source| extract_import_targets(&source, key));
+                (target.as_str(), imports)
+            },
+        );
+        for (target, imports) in parsed {
+            resolver.seed_module_imports(target, imports);
+        }
+    }
+
+    for (mut test, import_targets) in analyzed_entries {
+        let (affinity_imports, gui_imports) =
+            expand_affinity_and_gui_imports(&import_targets, |target| resolver.lookup(target));
+        test.affinity_imports = affinity_imports;
+        test.gui_imports = gui_imports;
         results.push(test);
     }
 
     Ok(results)
 }
 
+const TOP_PKG_ROOT_FILE: u8 = 1 << 0;
+const TOP_PKG_ROOT_DIR: u8 = 1 << 1;
+const TOP_PKG_SRC_FILE: u8 = 1 << 2;
+const TOP_PKG_SRC_DIR: u8 = 1 << 3;
+
 /// Demand-driven, memoized resolver for local Python module imports.
-struct LocalModuleResolver<'a> {
+///
+/// Indexes top-level entries of `root` and `root/src` once up front so third-party
+/// imports require zero `stat()` syscalls, then probes exact candidate module paths
+/// (respecting `IGNORED_DIRS` and pytest's `norecursedirs`) instead of walking entire
+/// package directory trees.
+pub(crate) struct LocalModuleResolver<'a> {
     root: &'a Path,
-    top_pkg_local: HashMap<String, bool>,
-    module_imports: HashMap<String, Option<BTreeSet<String>>>,
+    norecursedirs: &'a [String],
+    top_pkgs: HashMap<String, u8>,
+    module_imports: HashMap<String, Option<Rc<BTreeSet<String>>>>,
 }
 
 impl<'a> LocalModuleResolver<'a> {
-    fn new(root: &'a Path) -> Self {
+    pub(crate) fn new(root: &'a Path, norecursedirs: &'a [String]) -> Self {
+        let mut top_pkgs: HashMap<String, u8> = HashMap::new();
+        Self::scan_top_level(
+            &mut top_pkgs,
+            root,
+            norecursedirs,
+            TOP_PKG_ROOT_FILE,
+            TOP_PKG_ROOT_DIR,
+        );
+        Self::scan_top_level(
+            &mut top_pkgs,
+            &root.join("src"),
+            norecursedirs,
+            TOP_PKG_SRC_FILE,
+            TOP_PKG_SRC_DIR,
+        );
         Self {
             root,
-            top_pkg_local: HashMap::new(),
+            norecursedirs,
+            top_pkgs,
             module_imports: HashMap::new(),
         }
     }
 
-    fn is_top_pkg_local(&mut self, top: &str) -> bool {
-        if let Some(&cached) = self.top_pkg_local.get(top) {
-            return cached;
+    fn scan_top_level(
+        top_pkgs: &mut HashMap<String, u8>,
+        dir: &Path,
+        norecursedirs: &[String],
+        file_bit: u8,
+        dir_bit: u8,
+    ) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let file_name = entry.file_name();
+            let name = file_name.to_string_lossy();
+            if ft.is_dir() {
+                if !IGNORED_DIRS.contains(&name.as_ref())
+                    && !norecursedirs.iter().any(|pat| wildcard_match(pat, &name))
+                {
+                    *top_pkgs.entry(name.into_owned()).or_insert(0) |= dir_bit;
+                }
+            } else if ft.is_file() || (ft.is_symlink() && entry.path().is_file()) {
+                if let Some(stem) = name.strip_suffix(".py") {
+                    if !stem.is_empty() {
+                        *top_pkgs.entry(stem.to_string()).or_insert(0) |= file_bit;
+                    }
+                }
+            }
         }
-        let py_name = format!("{top}.py");
-        let src_dir = self.root.join("src");
-        let exists = self.root.join(top).is_dir()
-            || self.root.join(&py_name).is_file()
-            || src_dir.join(top).is_dir()
-            || src_dir.join(&py_name).is_file();
-        self.top_pkg_local.insert(top.to_string(), exists);
-        exists
     }
 
-    fn resolve_module_path(&self, target: &str) -> Option<PathBuf> {
-        let rel_base = target.replace('.', "/");
-        for prefix in ["", "src/"] {
-            let file_rel = format!("{prefix}{rel_base}.py");
-            let file_path = self.root.join(&file_rel);
-            if file_path.is_file() {
-                return Some(file_path);
+    fn is_ignored_dir(&self, seg: &str) -> bool {
+        IGNORED_DIRS.contains(&seg)
+            || self
+                .norecursedirs
+                .iter()
+                .any(|pat| wildcard_match(pat, seg))
+    }
+
+    /// Directly probe candidate `.py` / `__init__.py` paths for `target` under `root` and
+    /// `root/src` without walking the full package directory.
+    pub(crate) fn probe_candidate_path(&self, target: &str) -> Option<(PathBuf, String)> {
+        let mut parts = target.split('.');
+        let top = parts.next()?;
+        let &mask = self.top_pkgs.get(top)?;
+        let rest: Vec<&str> = parts.collect();
+        if std::iter::once(top)
+            .chain(rest.iter().copied())
+            .any(|p| p.is_empty() || p == "." || p == ".." || p.contains(['/', '\\']))
+        {
+            return None;
+        }
+
+        if rest.is_empty() {
+            if mask & TOP_PKG_ROOT_FILE != 0 {
+                let path = self.root.join(format!("{top}.py"));
+                if path.is_file() {
+                    return Some((path, format!("{top}.py")));
+                }
             }
-            let init_rel = format!("{prefix}{rel_base}/__init__.py");
-            let init_path = self.root.join(&init_rel);
-            if init_path.is_file() {
-                return Some(init_path);
+            if mask & TOP_PKG_ROOT_DIR != 0 {
+                let path = self.root.join(top).join("__init__.py");
+                if path.is_file() {
+                    return Some((path, format!("{top}/__init__.py")));
+                }
+            }
+            if mask & TOP_PKG_SRC_FILE != 0 {
+                let path = self.root.join("src").join(format!("{top}.py"));
+                if path.is_file() {
+                    return Some((path, format!("src/{top}.py")));
+                }
+            }
+            if mask & TOP_PKG_SRC_DIR != 0 {
+                let path = self.root.join("src").join(top).join("__init__.py");
+                if path.is_file() {
+                    return Some((path, format!("src/{top}/__init__.py")));
+                }
+            }
+            return None;
+        }
+
+        let (last, parents) = rest.split_last()?;
+        if parents.iter().any(|seg| self.is_ignored_dir(seg)) {
+            return None;
+        }
+        let last_ignored = self.is_ignored_dir(last);
+        let mut parent_rel = PathBuf::from(top);
+        for seg in parents {
+            parent_rel.push(seg);
+        }
+        let rel_key = std::iter::once(top)
+            .chain(rest.iter().copied())
+            .collect::<Vec<_>>()
+            .join("/");
+        let mod_filename = format!("{last}.py");
+
+        if mask & TOP_PKG_ROOT_DIR != 0 {
+            let file_path = self.root.join(&parent_rel).join(&mod_filename);
+            if file_path.is_file() {
+                return Some((file_path, format!("{rel_key}.py")));
+            }
+            if !last_ignored {
+                let init_path = self.root.join(&parent_rel).join(last).join("__init__.py");
+                if init_path.is_file() {
+                    return Some((init_path, format!("{rel_key}/__init__.py")));
+                }
+            }
+        }
+        if mask & TOP_PKG_SRC_DIR != 0 {
+            let src_root = self.root.join("src");
+            let file_path = src_root.join(&parent_rel).join(&mod_filename);
+            if file_path.is_file() {
+                return Some((file_path, format!("src/{rel_key}.py")));
+            }
+            if !last_ignored {
+                let init_path = src_root.join(&parent_rel).join(last).join("__init__.py");
+                if init_path.is_file() {
+                    return Some((init_path, format!("src/{rel_key}/__init__.py")));
+                }
             }
         }
         None
     }
 
-    fn lookup(&mut self, target: &str) -> Option<BTreeSet<String>> {
+    pub(crate) fn seed_module_imports(&mut self, target: &str, imports: Option<BTreeSet<String>>) {
+        self.module_imports
+            .insert(target.to_string(), imports.map(Rc::new));
+    }
+
+    pub(crate) fn lookup(&mut self, target: &str) -> Option<Rc<BTreeSet<String>>> {
         let top = target.split('.').next()?;
-        if !self.is_top_pkg_local(top) {
+        if !self.top_pkgs.contains_key(top) {
             return None;
         }
         if let Some(cached) = self.module_imports.get(target) {
-            return cached.clone();
+            return cached.as_ref().map(Rc::clone);
         }
-        let parsed = self.resolve_module_path(target).and_then(|path| {
+        let parsed = self.probe_candidate_path(target).and_then(|(path, key)| {
             let source = read_python_source(&path).ok()?;
-            let rel = path.strip_prefix(self.root).ok()?;
-            let key = normalize_rel_path(rel);
-            Some(extract_import_targets(&source, &key))
+            Some(Rc::new(extract_import_targets(&source, &key)))
         });
-        self.module_imports
-            .insert(target.to_string(), parsed.clone());
-        parsed
+        let result = parsed.as_ref().map(Rc::clone);
+        self.module_imports.insert(target.to_string(), parsed);
+        result
     }
 }
 
-pub(crate) fn find_nearest_conftest(rel_path: &Path, conftest_dirs: &BTreeSet<String>) -> String {
-    let mut cursor = rel_path.parent();
-    while let Some(dir) = cursor {
-        let norm = normalize_rel_path(dir);
-        if conftest_dirs.contains(&norm) {
-            return norm;
+pub(crate) fn find_nearest_conftest(key: &str, conftest_dirs: &BTreeSet<String>) -> String {
+    let mut cursor = key;
+    while let Some(slash) = cursor.rfind('/') {
+        let dir = &cursor[..slash];
+        if conftest_dirs.contains(dir) {
+            return dir.to_string();
         }
-        cursor = dir.parent();
+        cursor = dir;
     }
     String::new()
 }
 
-pub(crate) fn has_ancestor_in(rel_path: &Path, dirs: &BTreeSet<String>) -> bool {
+pub(crate) fn has_ancestor_in(key: &str, dirs: &BTreeSet<String>) -> bool {
     if dirs.is_empty() {
         return false;
     }
-    let mut cursor = rel_path.parent();
-    while let Some(dir) = cursor {
-        if dirs.contains(&normalize_rel_path(dir)) {
+    let mut cursor = key;
+    while let Some(slash) = cursor.rfind('/') {
+        let dir = &cursor[..slash];
+        if dirs.contains(dir) {
             return true;
         }
-        cursor = dir.parent();
+        cursor = dir;
     }
-    false
+    dirs.contains("")
 }
 
-/// Combined output from a single-pass lexical analysis of a Python source file.
+/// Combined output from a single-pass lexical analysis of a Python test file.
 pub(crate) struct AnalyzedPythonFile {
     pub(crate) import_targets: BTreeSet<String>,
-    pub(crate) blocks_conftest_split: bool,
     pub(crate) is_serial: bool,
     pub(crate) test_nodes: BTreeSet<String>,
     pub(crate) split_safe: bool,
@@ -425,26 +611,41 @@ pub(crate) struct AnalyzedPythonFile {
 pub(crate) fn analyze_python_source(
     source: &str,
     file_key: &str,
-    is_conftest: bool,
-    is_test: bool,
     serial_pattern_matched: bool,
 ) -> AnalyzedPythonFile {
-    let mut import_extractor = ImportTargetExtractor::new(file_key);
-    let check_conftest_scope = is_conftest && source.contains("scope");
-    let check_test_serial =
-        is_test && !serial_pattern_matched && source.contains("pytest.mark.serial");
-    let check_test_scope = is_test && !serial_pattern_matched && source.contains("scope");
-    let mut split_analyzer =
-        (is_test && !serial_pattern_matched).then(|| SplitAnalyzer::new(file_key));
+    analyze_python_source_inner(source, file_key, serial_pattern_matched, true)
+}
 
-    let mut blocks_conftest_split = false;
+/// Analyze serial marker, fixture scopes, and split-safe test nodes without re-extracting
+/// import targets (used by `--changed` Phase 2 when imports were already extracted in Phase 1).
+pub(crate) fn analyze_python_test_metadata(
+    source: &str,
+    file_key: &str,
+    serial_pattern_matched: bool,
+) -> AnalyzedPythonFile {
+    analyze_python_source_inner(source, file_key, serial_pattern_matched, false)
+}
+
+fn analyze_python_source_inner(
+    source: &str,
+    file_key: &str,
+    serial_pattern_matched: bool,
+    extract_imports: bool,
+) -> AnalyzedPythonFile {
+    let mut import_extractor = extract_imports.then(|| ImportTargetExtractor::new(file_key));
+    let check_test_serial = !serial_pattern_matched && source.contains("pytest.mark.serial");
+    let check_test_scope = !serial_pattern_matched && source.contains("scope");
+    let mut split_analyzer = (!serial_pattern_matched).then(|| SplitAnalyzer::new(file_key));
+
     let mut found_serial = serial_pattern_matched;
     let mut found_non_function_scope = false;
 
     for_each_logical_code_line_with_strings(
         source,
         |line| {
-            import_extractor.process_line(line);
+            if let Some(extractor) = import_extractor.as_mut() {
+                extractor.process_line(line);
+            }
             if check_test_serial && !found_serial && line_has_serial_marker(line) {
                 found_serial = true;
             }
@@ -455,16 +656,6 @@ pub(crate) fn analyze_python_source(
             }
         },
         |code_before, content| {
-            if check_conftest_scope
-                && !blocks_conftest_split
-                && is_fixture_scope_assignment(
-                    code_before,
-                    content,
-                    FixtureScopeCheck::ConftestNonSession,
-                )
-            {
-                blocks_conftest_split = true;
-            }
             if check_test_scope
                 && !found_non_function_scope
                 && is_fixture_scope_assignment(
@@ -488,8 +679,9 @@ pub(crate) fn analyze_python_source(
     };
 
     AnalyzedPythonFile {
-        import_targets: import_extractor.finish(),
-        blocks_conftest_split,
+        import_targets: import_extractor
+            .map(ImportTargetExtractor::finish)
+            .unwrap_or_default(),
         is_serial: found_serial,
         test_nodes,
         split_safe,
@@ -740,13 +932,25 @@ fn is_scoped_lifecycle_hook(fn_name: &str) -> bool {
     )
 }
 
+fn contains_call_token(line: &str, needle: &str) -> bool {
+    let bytes = line.as_bytes();
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut offset = 0;
+    while let Some(rel) = line[offset..].find(needle) {
+        let idx = offset + rel;
+        if idx == 0 || !is_ident(bytes[idx - 1]) {
+            return true;
+        }
+        offset = idx + 1;
+    }
+    false
+}
+
 fn contains_dynamic_test_hook(line: &str) -> bool {
     line.contains("pytest_generate_tests")
         || line.contains("globals()[")
-        || line.starts_with("exec(")
-        || line.contains(" exec(")
-        || line.starts_with("setattr(")
-        || line.contains(" setattr(")
+        || contains_call_token(line, "exec(")
+        || contains_call_token(line, "setattr(")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -854,36 +1058,16 @@ pub fn wildcard_match(pattern: &str, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
 
-    struct TempDirGuard(PathBuf);
-
-    impl TempDirGuard {
-        fn new(label: &str) -> Self {
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "fast-pytest-discovery-{label}-{}-{nanos}-{seq}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&path).expect("create temp test dir");
-            Self(path)
-        }
-
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    #[test]
+    fn contains_dynamic_test_hook_should_match_non_ident_boundaries() {
+        assert!(contains_dynamic_test_hook("exec('def test_a(): pass')"));
+        assert!(contains_dynamic_test_hook("(exec('x'))"));
+        assert!(contains_dynamic_test_hook("x=setattr(cls, 'test_a', fn)"));
+        assert!(contains_dynamic_test_hook("globals()['test_a'] = fn"));
+        assert!(!contains_dynamic_test_hook("cursor.execute('SELECT 1')"));
+        assert!(!contains_dynamic_test_hook("my_exec('foo')"));
+        assert!(!contains_dynamic_test_hook("custom_setattr(a, b, c)"));
     }
 
     #[test]
@@ -933,7 +1117,7 @@ mod tests {
 
     #[test]
     fn discover_test_files_should_skip_symlink_directory_cycles() {
-        let dir = TempDirGuard::new("symlink-cycle");
+        let dir = crate::process::TempDir::create().expect("create temp dir");
         let tests_dir = dir.path().join("tests");
         fs::create_dir_all(&tests_dir).unwrap();
         fs::write(tests_dir.join("test_ok.py"), "def test_ok(): pass\n").unwrap();
@@ -974,7 +1158,7 @@ mod tests {
 
     #[test]
     fn discover_test_files_should_respect_ignored_dirs_and_norecursedirs_with_search_paths() {
-        let dir = TempDirGuard::new("search-paths-ignore");
+        let dir = crate::process::TempDir::create().expect("create temp dir");
         fs::write(
             dir.path().join("pytest.ini"),
             "[pytest]\nnorecursedirs = custom_skip\n",
@@ -1020,7 +1204,7 @@ mod tests {
 
     #[test]
     fn discover_test_files_should_handle_non_utf8_python_files() {
-        let dir = TempDirGuard::new("non-utf8");
+        let dir = crate::process::TempDir::create().expect("create temp dir");
         fs::create_dir_all(dir.path().join("tests")).unwrap();
         fs::write(
             dir.path().join("tests/test_latin1.py"),
@@ -1036,7 +1220,7 @@ mod tests {
 
     #[test]
     fn discover_test_files_should_deduplicate_normalized_search_paths() {
-        let dir = TempDirGuard::new("dedup-paths");
+        let dir = crate::process::TempDir::create().expect("create temp dir");
         fs::create_dir_all(dir.path().join("tests/sub")).unwrap();
         fs::write(dir.path().join("tests/test_a.py"), "def test_a(): pass\n").unwrap();
 
@@ -1058,7 +1242,7 @@ mod tests {
 
     #[test]
     fn discover_test_files_should_error_on_missing_search_path() {
-        let dir = TempDirGuard::new("missing-search-path");
+        let dir = crate::process::TempDir::create().expect("create temp dir");
         let err = discover_test_files(dir.path(), &[PathBuf::from("tests/nonexistent.py")], &[])
             .expect_err("missing search path should fail");
         assert!(
@@ -1200,7 +1384,7 @@ def test_café(shared_café):
 
     #[test]
     fn discover_test_files_should_disable_split_for_scoped_ancestor_conftest() {
-        let dir = TempDirGuard::new("ancestor-conftest-scope");
+        let dir = crate::process::TempDir::create().expect("create temp dir");
         let root = dir.path();
 
         fs::create_dir_all(root.join("tests/scoped/nested")).unwrap();
@@ -1314,14 +1498,10 @@ class TestGroup:
     def test_two(self):
         assert helper()
 "#;
-        let analyzed = analyze_python_source(src, "tests/test_single.py", true, true, false);
+        let analyzed = analyze_python_source(src, "tests/test_single.py", false);
         assert_eq!(
             analyzed.import_targets,
             crate::imports::extract_import_targets(src, "tests/test_single.py")
-        );
-        assert_eq!(
-            analyzed.blocks_conftest_split,
-            has_conftest_split_blocking_scope(src)
         );
         assert_eq!(analyzed.is_serial, has_serial_marker(src));
         let (nodes, safe) =
@@ -1329,12 +1509,10 @@ class TestGroup:
         assert_eq!(analyzed.test_nodes, nodes);
         assert_eq!(analyzed.split_safe, safe);
         assert!(!analyzed.split_safe);
-        assert!(analyzed.blocks_conftest_split);
         assert_eq!(analyzed.test_nodes.len(), 2);
 
         let serial_src = "import pandas\n@pytest.mark.serial\ndef test_s(): pass\n";
-        let serial_analyzed =
-            analyze_python_source(serial_src, "tests/test_s.py", false, true, false);
+        let serial_analyzed = analyze_python_source(serial_src, "tests/test_s.py", false);
         assert!(serial_analyzed.is_serial);
         assert!(!serial_analyzed.split_safe);
         assert!(serial_analyzed.test_nodes.is_empty());
@@ -1359,7 +1537,7 @@ class TestGroup:
 
     #[test]
     fn discover_test_files_should_propagate_transitive_third_party_imports() {
-        let guard = TempDirGuard::new("transitive-affinity");
+        let guard = crate::process::TempDir::create().expect("create temp dir");
         let root = guard.path();
         fs::create_dir_all(root.join("bizapp")).unwrap();
         fs::create_dir_all(root.join("tests")).unwrap();
@@ -1409,5 +1587,56 @@ class TestGroup:
 
         let src_aff = by_key["tests/test_src.py"];
         assert!(src_aff.contains("sqlalchemy"));
+    }
+
+    #[test]
+    fn local_module_resolver_should_respect_norecursedirs_and_probe_directly() {
+        let guard = crate::process::TempDir::create().expect("create temp dir");
+        let root = guard.path();
+        fs::create_dir_all(root.join("ignored_pkg")).unwrap();
+        fs::create_dir_all(root.join("pkg/sub_ignored")).unwrap();
+        fs::create_dir_all(root.join("pkg/valid")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+
+        fs::write(root.join("ignored_pkg/__init__.py"), "import polars\n").unwrap();
+        fs::write(root.join("pkg/sub_ignored/mod.py"), "import duckdb\n").unwrap();
+        fs::write(root.join("pkg/valid/mod.py"), "import openpyxl\n").unwrap();
+        fs::write(root.join("shadow.py"), "import pandas\n").unwrap();
+        fs::write(root.join("src/shadow.py"), "import numpy\n").unwrap();
+
+        let norecursedirs = vec!["ignored_pkg".to_string(), "sub_ignored".to_string()];
+        let mut resolver = LocalModuleResolver::new(root, &norecursedirs);
+
+        assert!(resolver.lookup("ignored_pkg").is_none());
+        assert!(resolver.lookup("pkg.sub_ignored.mod").is_none());
+        let valid = resolver.lookup("pkg.valid.mod").expect("valid module");
+        assert!(valid.contains("openpyxl"));
+
+        // Non-module symbol returns None and caches miss.
+        assert!(resolver.lookup("pkg.valid.mod.some_func").is_none());
+
+        // Root module takes precedence over src/ module of the same name.
+        let shadow = resolver.lookup("shadow").expect("shadow module");
+        assert!(shadow.contains("pandas"));
+        assert!(!shadow.contains("numpy"));
+    }
+
+    #[test]
+    fn analyze_python_test_metadata_should_skip_import_extraction_and_keep_metadata() {
+        let src = "\
+import pandas
+import openpyxl
+
+def test_one():
+    pass
+
+def test_two():
+    pass
+";
+        let meta = analyze_python_test_metadata(src, "tests/test_meta.py", false);
+        assert!(meta.import_targets.is_empty());
+        assert!(!meta.is_serial);
+        assert!(meta.split_safe);
+        assert_eq!(meta.test_nodes.len(), 2);
     }
 }

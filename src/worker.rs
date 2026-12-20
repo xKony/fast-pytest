@@ -1,9 +1,10 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::thread;
@@ -250,6 +251,10 @@ def _main() -> None:
 
             if cov_file is not None:
                 os.environ["COVERAGE_FILE"] = cov_file
+            env_overrides = req.get("env")
+            if isinstance(env_overrides, dict):
+                for env_key, env_val in env_overrides.items():
+                    os.environ[str(env_key)] = str(env_val)
 
             os.chdir(initial_cwd)
 
@@ -293,11 +298,27 @@ def _main() -> None:
                 _rebind_closed_log_handlers(persistent_err)
 
             elapsed = time.monotonic() - t0
+            try:
+                out_bytes = os.lseek(cached_out_fd, 0, os.SEEK_END)
+            except OSError:
+                out_bytes = -1
+            try:
+                err_bytes = os.lseek(cached_err_fd, 0, os.SEEK_END)
+            except OSError:
+                err_bytes = -1
             if active_plugin is not None:
-                payload = json.dumps(active_plugin.to_payload(), separators=(",", ":"))
-                proto_out.write(f"DONE {exit_code} {elapsed:.6f} {payload}\n")
+                payload = json.dumps(
+                    active_plugin.to_payload(),
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                )
+                proto_out.write(
+                    f"DONE {exit_code} {elapsed:.6f} {out_bytes} {err_bytes} {payload}\n"
+                )
             else:
-                proto_out.write(f"DONE {exit_code} {elapsed:.6f}\n")
+                proto_out.write(
+                    f"DONE {exit_code} {elapsed:.6f} {out_bytes} {err_bytes}\n"
+                )
             proto_out.flush()
     finally:
         if cached_out_fd >= 0:
@@ -325,7 +346,11 @@ def _run_oneshot(argv) -> int:
 
     exit_code, active_plugin = _invoke_pytest(pytest, args, record_timings)
     if active_plugin is not None:
-        payload = json.dumps(active_plugin.to_payload(), separators=(",", ":"))
+        payload = json.dumps(
+            active_plugin.to_payload(),
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
         try:
             with open(summary_path, "w", encoding="utf-8") as fh:
                 fh.write(payload)
@@ -451,10 +476,558 @@ fn find_python_for_path_pytest(pytest_name: &str) -> Option<PathBuf> {
     None
 }
 
+/// Handle to a live warm Python worker retained after parallel work drains so the serial
+/// lane can run without spawning a cold Python + pytest process.
+pub(crate) struct WarmWorker {
+    worker_id: usize,
+    child: ManagedChild,
+    stdin: ChildStdin,
+    line_rx: mpsc::Receiver<std::io::Result<String>>,
+    stderr_handle: Option<thread::JoinHandle<Vec<u8>>>,
+    out_path: PathBuf,
+    err_path: PathBuf,
+    extra_pytest_args: Vec<String>,
+    warmed_imports: HashSet<String>,
+}
+
+impl WarmWorker {
+    /// Gracefully shut down the warm worker process and clean up its scratch files.
+    pub(crate) fn shutdown(mut self) {
+        let _ = writeln!(self.stdin, r#"{{"cmd":"shutdown"}}"#);
+        let _ = self.stdin.flush();
+        drop(self.stdin);
+        let _ = self.child.wait();
+        if let Some(handle) = self.stderr_handle.take() {
+            let _ = handle.join();
+        }
+        let _ = fs::remove_file(&self.out_path);
+        let _ = fs::remove_file(&self.err_path);
+    }
+
+    /// Execute the serial lane on this already-warm worker process, updating shard env vars
+    /// to `PYTEST_SHARD_ID=serial` / `PYTEST_SHARD_COUNT=1`, then shut the worker down.
+    pub(crate) fn run_serial(
+        mut self,
+        files: &[String],
+        serial_affinity_imports: &[String],
+        junit_path: &Path,
+        ctx: &RunContext<'_>,
+    ) -> Result<ShardResult, String> {
+        let config = ctx.config;
+        let worker_label = format!("serial (warm worker-{})", self.worker_id);
+
+        if ctx.cancel.load(Ordering::SeqCst) {
+            self.kill_and_cleanup();
+            return Err("interrupted by signal".to_string());
+        }
+        if ctx.abort.load(Ordering::SeqCst) {
+            self.shutdown();
+            return Ok(empty_aborted_shard_result("serial".to_string()));
+        }
+
+        let start = Instant::now();
+        let cov_file = config
+            .coverage
+            .as_ref()
+            .map(|_| ctx.temp_dir.join("coverage-serial-0"));
+        let env_overrides = [("PYTEST_SHARD_ID", "serial"), ("PYTEST_SHARD_COUNT", "1")];
+        let exec = match self.run_single_request(
+            &worker_label,
+            files,
+            junit_path,
+            cov_file.as_deref(),
+            &env_overrides,
+            ctx,
+        )? {
+            Some(exec) => exec,
+            None => {
+                self.cleanup_after_exit();
+                return Ok(empty_aborted_shard_result("serial".to_string()));
+            }
+        };
+
+        let mut collection_samples = Vec::new();
+        if exec.outcome == RunOutcome::Passed && config.record_timings && exec.had_plugin_payload {
+            let mut new_imports: Vec<String> = serial_affinity_imports
+                .iter()
+                .filter(|imp| !self.warmed_imports.contains(imp.as_str()))
+                .cloned()
+                .collect();
+            new_imports.sort_unstable();
+            new_imports.dedup();
+            collection_samples.push(CollectionSample {
+                imports: new_imports,
+                secs: exec.collection_secs,
+            });
+        }
+
+        let elapsed = start.elapsed();
+        self.shutdown();
+
+        Ok(ShardResult {
+            label: "serial".to_string(),
+            outcome: exec.outcome,
+            elapsed,
+            stdout: exec.stdout,
+            stderr: exec.stderr,
+            counts: exec.counts,
+            aborted: false,
+            file_durations: exec.file_durations,
+            test_durations: exec.test_durations,
+            worker_startups: Vec::new(),
+            startup_overheads: Vec::new(),
+            collection_samples,
+            junit_xmls: exec.junit_xmls,
+            coverage_files: cov_file.into_iter().collect(),
+        })
+    }
+
+    fn run_single_request(
+        &mut self,
+        worker_label: &str,
+        targets: &[String],
+        junit_path: &Path,
+        cov_file: Option<&Path>,
+        env_overrides: &[(&str, &str)],
+        ctx: &RunContext<'_>,
+    ) -> Result<Option<BatchExecResult>, String> {
+        let config = ctx.config;
+        let inject_junit = config.junit_output.is_some() && !has_junitxml_arg(&config.extra_args);
+
+        let mut pytest_args = Vec::with_capacity(
+            self.extra_pytest_args.len() + config.extra_args.len() + targets.len() + 1,
+        );
+        pytest_args.extend(self.extra_pytest_args.iter().cloned());
+        if inject_junit {
+            pytest_args.push(format!("--junitxml={}", junit_path.display()));
+        }
+        pytest_args.extend(config.extra_args.iter().cloned());
+        pytest_args.extend(targets.iter().cloned());
+
+        let req_line = encode_run_request(
+            &pytest_args,
+            &self.out_path,
+            &self.err_path,
+            cov_file,
+            config.record_timings,
+            env_overrides,
+        );
+        if let Err(e) = writeln!(self.stdin, "{req_line}").and_then(|()| self.stdin.flush()) {
+            self.child.kill_and_wait();
+            let err_bytes = self
+                .stderr_handle
+                .take()
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            let _ = fs::remove_file(&self.out_path);
+            let _ = fs::remove_file(&self.err_path);
+            let err_text = String::from_utf8_lossy(&err_bytes);
+            return Err(format!(
+                "failed sending work to {worker_label}: {e}{}",
+                format_stderr_suffix(&err_text)
+            ));
+        }
+
+        let done_line = match recv_protocol_line(
+            &self.line_rx,
+            &mut self.child,
+            worker_label,
+            ctx.cancel,
+            ctx.abort,
+        ) {
+            Ok(ProtocolRead::Line(line)) => line,
+            Ok(ProtocolRead::Aborted) => return Ok(None),
+            Ok(ProtocolRead::Eof) => {
+                let _ = self.child.wait();
+                let err_bytes = self
+                    .stderr_handle
+                    .take()
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                let _ = fs::remove_file(&self.out_path);
+                let _ = fs::remove_file(&self.err_path);
+                let err_text = String::from_utf8_lossy(&err_bytes);
+                return Err(format!(
+                    "{worker_label} crashed while running `{}`{}",
+                    format_batch_label(targets),
+                    format_stderr_suffix(&err_text)
+                ));
+            }
+            Err(e) => {
+                self.cleanup_after_exit();
+                return Err(e);
+            }
+        };
+
+        let Some(done) = parse_done_line(&done_line) else {
+            self.kill_and_cleanup();
+            return Err(format!(
+                "malformed protocol response from {worker_label}: {:?}",
+                done_line.trim()
+            ));
+        };
+
+        let outcome = RunOutcome::from_pytest_exit(done.exit_code);
+        let mut combined_stdout = String::new();
+        let mut combined_stderr = String::new();
+        let batch_stdout = read_worker_output(&self.out_path, done.out_bytes);
+        if let Some(ref out_str) = batch_stdout {
+            append_output(&mut combined_stdout, out_str);
+        }
+        if let Some(err_str) = read_worker_output(&self.err_path, done.err_bytes) {
+            append_output(&mut combined_stderr, &err_str);
+        }
+
+        let mut total_counts = TestCounts::default();
+        let had_plugin_payload = done.counts.is_some();
+        if let Some(counts) = done.counts {
+            total_counts.merge(&counts);
+        } else if let Some(ref out_str) = batch_stdout {
+            total_counts.merge(&parse_pytest_summary_counts(out_str));
+        }
+
+        let mut file_durations = BTreeMap::new();
+        let mut test_durations = BTreeMap::new();
+        if outcome == RunOutcome::Passed && config.record_timings {
+            record_filtered_durations(
+                targets,
+                done.file_durations,
+                done.test_durations,
+                &mut file_durations,
+                &mut test_durations,
+            );
+        }
+
+        let mut junit_xmls = Vec::new();
+        if inject_junit {
+            if let Ok(xml) = fs::read_to_string(junit_path) {
+                junit_xmls.push(xml);
+                let _ = fs::remove_file(junit_path);
+            }
+        }
+
+        Ok(Some(BatchExecResult {
+            outcome,
+            stdout: combined_stdout,
+            stderr: combined_stderr,
+            counts: total_counts,
+            had_plugin_payload,
+            collection_secs: done.collection_secs,
+            file_durations,
+            test_durations,
+            junit_xmls,
+        }))
+    }
+
+    fn kill_and_cleanup(&mut self) {
+        self.child.kill_and_wait();
+        self.cleanup_after_exit();
+    }
+
+    fn cleanup_after_exit(&mut self) {
+        if let Some(handle) = self.stderr_handle.take() {
+            let _ = handle.join();
+        }
+        let _ = fs::remove_file(&self.out_path);
+        let _ = fs::remove_file(&self.err_path);
+    }
+}
+
+struct BatchExecResult {
+    outcome: RunOutcome,
+    stdout: String,
+    stderr: String,
+    counts: TestCounts,
+    had_plugin_payload: bool,
+    collection_secs: f64,
+    file_durations: BTreeMap<String, f64>,
+    test_durations: BTreeMap<String, f64>,
+    junit_xmls: Vec<String>,
+}
+
+fn empty_aborted_shard_result(label: String) -> ShardResult {
+    ShardResult {
+        label,
+        outcome: RunOutcome::Passed,
+        elapsed: Duration::ZERO,
+        stdout: String::new(),
+        stderr: String::new(),
+        counts: TestCounts::default(),
+        aborted: true,
+        file_durations: BTreeMap::new(),
+        test_durations: BTreeMap::new(),
+        worker_startups: Vec::new(),
+        startup_overheads: Vec::new(),
+        collection_samples: Vec::new(),
+        junit_xmls: Vec::new(),
+        coverage_files: Vec::new(),
+    }
+}
+
+fn spawn_warm_worker(
+    worker_id: usize,
+    worker_count: usize,
+    worker_label: &str,
+    file_prefix: &str,
+    python_cmd: &PythonWorkerCmd,
+    script_path: &Path,
+    ctx: &RunContext<'_>,
+) -> Result<Option<(Box<WarmWorker>, f64)>, String> {
+    let config = ctx.config;
+    let cancel = ctx.cancel;
+    let abort = ctx.abort;
+    let out_path = ctx.temp_dir.join(format!("out-{file_prefix}.txt"));
+    let err_path = ctx.temp_dir.join(format!("err-{file_prefix}.txt"));
+
+    let spawn_start = Instant::now();
+    let mut cmd = Command::new(&python_cmd.program);
+    cmd.args(&python_cmd.prefix_args);
+    cmd.arg("-u");
+    cmd.arg(script_path);
+    cmd.current_dir(&config.root);
+    cmd.env("PYTEST_SHARD_ID", worker_id.to_string());
+    cmd.env("PYTEST_SHARD_COUNT", worker_count.to_string());
+    cmd.env("PYTHONUTF8", "1");
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = ManagedChild::spawn(&mut cmd, worker_label, &python_cmd.program)?;
+
+    let stdin = child
+        .take_stdin()
+        .ok_or_else(|| format!("failed to open stdin pipe for {worker_label}"))?;
+    let stdout = child
+        .take_stdout()
+        .ok_or_else(|| format!("failed to open stdout pipe for {worker_label}"))?;
+    let mut stderr = child.take_stderr();
+
+    let (line_tx, line_rx) = mpsc::channel::<std::io::Result<String>>();
+    let _stdout_reader = thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if line_tx.send(Ok(line)).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = line_tx.send(Err(e));
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut stderr_handle = Some(thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    }));
+
+    // Wait for READY signal from the warm worker.
+    match recv_protocol_line(&line_rx, &mut child, worker_label, cancel, abort)? {
+        ProtocolRead::Line(line) if line.trim() == "READY" => {}
+        ProtocolRead::Aborted => {
+            if let Some(handle) = stderr_handle.take() {
+                let _ = handle.join();
+            }
+            return Ok(None);
+        }
+        ProtocolRead::Line(other) => {
+            child.kill_and_wait();
+            let err_bytes = stderr_handle
+                .take()
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            let err_text = String::from_utf8_lossy(&err_bytes);
+            return Err(format!(
+                "unexpected handshake from {worker_label}: {:?}{}",
+                other.trim(),
+                format_stderr_suffix(&err_text)
+            ));
+        }
+        ProtocolRead::Eof => {
+            let _ = child.wait();
+            let err_bytes = stderr_handle
+                .take()
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            let err_text = String::from_utf8_lossy(&err_bytes);
+            return Err(format!(
+                "{worker_label} exited before becoming ready{}",
+                format_stderr_suffix(&err_text)
+            ));
+        }
+    }
+
+    let startup_secs = spawn_start.elapsed().as_secs_f64();
+    Ok(Some((
+        Box::new(WarmWorker {
+            worker_id,
+            child,
+            stdin,
+            line_rx,
+            stderr_handle,
+            out_path,
+            err_path,
+            extra_pytest_args: python_cmd.extra_pytest_args.clone(),
+            warmed_imports: HashSet::new(),
+        }),
+        startup_secs,
+    )))
+}
+
+fn collect_batch_affinity_imports(
+    targets: &[String],
+    affinity_by_file: Option<&HashMap<&str, &[String]>>,
+) -> (Vec<String>, bool) {
+    let Some(affinity_map) = affinity_by_file else {
+        return (Vec::new(), false);
+    };
+    let mut imports = Vec::new();
+    let mut all_known = !targets.is_empty();
+    for target in targets {
+        if let Some(&imps) = affinity_map.get(target_file_key(target)) {
+            imports.extend(imps.iter().cloned());
+        } else {
+            all_known = false;
+        }
+    }
+    imports.sort_unstable();
+    imports.dedup();
+    (imports, all_known)
+}
+
+/// Run a single static shard inside a persistent warm Python worker process so the
+/// process can be retained and reused for the serial lane after sibling shards finish.
+pub(crate) fn run_static_bucket_warm(
+    bucket_id: usize,
+    total_shards: usize,
+    files: &[String],
+    junit_path: &Path,
+    python_cmd: &PythonWorkerCmd,
+    script_path: &Path,
+    ctx: &RunContext<'_>,
+) -> Result<(ShardResult, Option<WarmWorker>), String> {
+    let label = format!("shard-{bucket_id}");
+    if ctx.cancel.load(Ordering::SeqCst) {
+        return Err("interrupted by signal".to_string());
+    }
+    if ctx.abort.load(Ordering::SeqCst) {
+        return Ok((empty_aborted_shard_result(label), None));
+    }
+
+    let spawn_start = Instant::now();
+    let Some((mut worker, startup_secs)) = spawn_warm_worker(
+        bucket_id,
+        total_shards,
+        &label,
+        &format!("static-{bucket_id}"),
+        python_cmd,
+        script_path,
+        ctx,
+    )?
+    else {
+        return Ok((empty_aborted_shard_result(label), None));
+    };
+
+    if ctx.cancel.load(Ordering::SeqCst) {
+        worker.kill_and_cleanup();
+        return Err("interrupted by signal".to_string());
+    }
+    if ctx.abort.load(Ordering::SeqCst) {
+        worker.shutdown();
+        return Ok((empty_aborted_shard_result(label), None));
+    }
+
+    let cov_file = ctx
+        .config
+        .coverage
+        .as_ref()
+        .map(|_| ctx.temp_dir.join(format!("coverage-{bucket_id}-0")));
+    let exec = match worker.run_single_request(
+        &label,
+        files,
+        junit_path,
+        cov_file.as_deref(),
+        &[],
+        ctx,
+    )? {
+        Some(exec) => exec,
+        None => {
+            worker.cleanup_after_exit();
+            return Ok((empty_aborted_shard_result(label), None));
+        }
+    };
+
+    let (bucket_imports, all_known) = collect_batch_affinity_imports(files, ctx.affinity_by_file);
+    let mut collection_samples = Vec::new();
+    if exec.outcome == RunOutcome::Passed
+        && ctx.config.record_timings
+        && exec.had_plugin_payload
+        && all_known
+    {
+        collection_samples.push(CollectionSample {
+            imports: bucket_imports.clone(),
+            secs: exec.collection_secs,
+        });
+    }
+    // Keep sys.modules warmth across the subsequent serial run even if a test failed.
+    for imp in bucket_imports {
+        worker.warmed_imports.insert(imp);
+    }
+
+    let worker_startups = if exec.outcome == RunOutcome::Passed {
+        vec![startup_secs]
+    } else {
+        Vec::new()
+    };
+
+    let retain_worker = if ctx.config.fail_fast && exec.outcome == RunOutcome::Failed {
+        ctx.abort.store(true, Ordering::SeqCst);
+        false
+    } else {
+        !ctx.abort.load(Ordering::SeqCst)
+    };
+    let retained = if retain_worker {
+        Some(*worker)
+    } else {
+        worker.shutdown();
+        None
+    };
+
+    Ok((
+        ShardResult {
+            label,
+            outcome: exec.outcome,
+            elapsed: spawn_start.elapsed(),
+            stdout: exec.stdout,
+            stderr: exec.stderr,
+            counts: exec.counts,
+            aborted: false,
+            file_durations: exec.file_durations,
+            test_durations: exec.test_durations,
+            worker_startups,
+            startup_overheads: Vec::new(),
+            collection_samples,
+            junit_xmls: exec.junit_xmls,
+            coverage_files: cov_file.into_iter().collect(),
+        },
+        retained,
+    ))
+}
+
 /// Result returned by a single persistent worker thread upon completion.
 pub struct WorkerRunOutcome {
     pub shard: Option<ShardResult>,
     pub failed_files: HashSet<String>,
+    pub(crate) serial_worker: Option<WarmWorker>,
 }
 
 /// Write the embedded Python worker/timing-plugin script into `temp_dir` and return its path.
@@ -490,22 +1063,65 @@ pub(crate) fn record_filtered_durations(
     }
 }
 
-/// Run `work_units` across `worker_count` persistent warm Python workers pulling from a
-/// shared LPT + import-affinity work-stealing queue.
+fn sum_matching_file_durations(
+    targets: &[String],
+    raw_file_durations: &BTreeMap<String, f64>,
+) -> (f64, bool) {
+    let target_file_keys: HashSet<&str> = targets.iter().map(|t| target_file_key(t)).collect();
+    let mut sum = 0.0_f64;
+    let mut matched = false;
+    for (k, &v) in raw_file_durations {
+        if target_file_keys.contains(k.as_str()) {
+            sum += v;
+            matched = true;
+        }
+    }
+    (sum, matched)
+}
+
+/// Outcome returned by [`run_dynamic_pool`] after all parallel worker processes exit.
+pub(crate) struct DynamicPoolOutcome {
+    pub results: Vec<ShardResult>,
+    pub failed_files: HashSet<String>,
+    pub serial_worker: Option<WarmWorker>,
+}
+
+/// Configuration options for [`run_dynamic_pool`].
+pub(crate) struct DynamicPoolOptions<'a> {
+    pub(crate) serial_imports: Option<&'a HashSet<&'a str>>,
+    pub(crate) enable_cold_calibration: bool,
+}
+
+/// Run `work_units` across up to `worker_count` persistent Python worker processes pulling
+/// affinity-matched batches from a shared LPT + import-affinity work-stealing queue.
+///
+/// When `options.serial_imports` is `Some`, one started worker whose warmed imports best
+/// overlap the serial lane is kept alive and returned after all sibling workers have exited.
 pub(crate) fn run_dynamic_pool<F>(
     work_units: &[WorkUnit],
     worker_count: usize,
     python_cmd: &PythonWorkerCmd,
     script_path: &Path,
+    options: DynamicPoolOptions<'_>,
     ctx: &RunContext<'_>,
     mut on_worker_finish: F,
-) -> Result<(Vec<ShardResult>, HashSet<String>), String>
+) -> Result<DynamicPoolOutcome, String>
 where
     F: FnMut(&ShardResult),
 {
-    let queue = Mutex::new(WorkQueue::new(work_units.to_vec(), worker_count));
+    let enable_cold_calibration = options.enable_cold_calibration;
+    let mut work_queue = WorkQueue::new_with_serial_imports(
+        work_units.to_vec(),
+        worker_count,
+        options.serial_imports,
+    );
+    if enable_cold_calibration {
+        work_queue.enable_cold_calibration();
+    }
+    let queue = Mutex::new(work_queue);
     let mut results = Vec::with_capacity(worker_count);
     let mut failed_files = HashSet::new();
+    let mut serial_worker: Option<WarmWorker> = None;
     let mut first_err: Option<String> = None;
 
     thread::scope(|s| {
@@ -519,6 +1135,7 @@ where
                     worker_id,
                     worker_count,
                     queue_ref,
+                    enable_cold_calibration,
                     python_cmd,
                     script_path,
                     ctx,
@@ -532,6 +1149,11 @@ where
             match res {
                 Ok(outcome) => {
                     failed_files.extend(outcome.failed_files);
+                    if let Some(worker) = outcome.serial_worker {
+                        if let Some(prev) = serial_worker.replace(worker) {
+                            prev.shutdown();
+                        }
+                    }
                     if let Some(sr) = outcome.shard {
                         if ctx.config.fail_fast && sr.outcome == RunOutcome::Failed {
                             ctx.abort.store(true, Ordering::SeqCst);
@@ -551,10 +1173,23 @@ where
     });
 
     if let Some(err) = first_err {
+        if let Some(worker) = serial_worker {
+            worker.shutdown();
+        }
         return Err(err);
     }
 
-    Ok((results, failed_files))
+    if ctx.cancel.load(Ordering::SeqCst) || ctx.abort.load(Ordering::SeqCst) {
+        if let Some(worker) = serial_worker.take() {
+            worker.shutdown();
+        }
+    }
+
+    Ok(DynamicPoolOutcome {
+        results,
+        failed_files,
+        serial_worker,
+    })
 }
 
 enum ProtocolRead {
@@ -567,6 +1202,7 @@ fn run_persistent_worker(
     worker_id: usize,
     worker_count: usize,
     queue: &Mutex<WorkQueue>,
+    enable_cold_calibration: bool,
     python_cmd: &PythonWorkerCmd,
     script_path: &Path,
     ctx: &RunContext<'_>,
@@ -579,87 +1215,34 @@ fn run_persistent_worker(
     let inject_junit = config.junit_output.is_some() && !has_junitxml_arg(&config.extra_args);
 
     let spawn_start = Instant::now();
-    let mut cmd = Command::new(&python_cmd.program);
-    cmd.args(&python_cmd.prefix_args);
-    cmd.arg("-u");
-    cmd.arg(script_path);
-    cmd.current_dir(&config.root);
-    cmd.env("PYTEST_SHARD_ID", worker_id.to_string());
-    cmd.env("PYTEST_SHARD_COUNT", worker_count.to_string());
-    cmd.env("PYTHONUTF8", "1");
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let Some((worker, startup_secs)) = spawn_warm_worker(
+        worker_id,
+        worker_count,
+        &worker_label,
+        &format!("w{worker_id}"),
+        python_cmd,
+        script_path,
+        ctx,
+    )?
+    else {
+        return Ok(WorkerRunOutcome {
+            shard: None,
+            failed_files: HashSet::new(),
+            serial_worker: None,
+        });
+    };
+    let WarmWorker {
+        worker_id,
+        mut child,
+        mut stdin,
+        line_rx,
+        mut stderr_handle,
+        out_path,
+        err_path,
+        extra_pytest_args: _,
+        mut warmed_imports,
+    } = *worker;
 
-    let mut child = ManagedChild::spawn(&mut cmd, &worker_label, &python_cmd.program)?;
-
-    let mut stdin = child
-        .take_stdin()
-        .ok_or_else(|| format!("failed to open stdin pipe for {worker_label}"))?;
-    let stdout = child
-        .take_stdout()
-        .ok_or_else(|| format!("failed to open stdout pipe for {worker_label}"))?;
-    let mut stderr = child.take_stderr();
-
-    let (line_tx, line_rx) = mpsc::channel::<std::io::Result<String>>();
-    let _stdout_reader = thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        loop {
-            let mut line = String::new();
-            match reader.read_line(&mut line) {
-                Ok(0) => break,
-                Ok(_) => {
-                    if line_tx.send(Ok(line)).is_err() {
-                        break;
-                    }
-                }
-                Err(e) => {
-                    let _ = line_tx.send(Err(e));
-                    break;
-                }
-            }
-        }
-    });
-
-    let stderr_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut pipe) = stderr {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
-    });
-
-    // Wait for READY signal from the warm worker.
-    match recv_protocol_line(&line_rx, &mut child, &worker_label, cancel, abort)? {
-        ProtocolRead::Line(line) if line.trim() == "READY" => {}
-        ProtocolRead::Aborted => {
-            return Ok(WorkerRunOutcome {
-                shard: None,
-                failed_files: HashSet::new(),
-            });
-        }
-        ProtocolRead::Line(other) => {
-            child.kill_and_wait();
-            let err_bytes = stderr_handle.join().unwrap_or_default();
-            let err_text = String::from_utf8_lossy(&err_bytes);
-            return Err(format!(
-                "unexpected handshake from {worker_label}: {:?}{}",
-                other.trim(),
-                format_stderr_suffix(&err_text)
-            ));
-        }
-        ProtocolRead::Eof => {
-            let _ = child.wait();
-            let err_bytes = stderr_handle.join().unwrap_or_default();
-            let err_text = String::from_utf8_lossy(&err_bytes);
-            return Err(format!(
-                "{worker_label} exited before becoming ready{}",
-                format_stderr_suffix(&err_text)
-            ));
-        }
-    }
-
-    let startup_secs = spawn_start.elapsed().as_secs_f64();
     let mut unit_outcomes = Vec::new();
     let mut combined_stdout = String::new();
     let mut combined_stderr = String::new();
@@ -667,10 +1250,7 @@ fn run_persistent_worker(
     let mut file_durations = BTreeMap::new();
     let mut test_durations = BTreeMap::new();
     let mut collection_samples = Vec::new();
-    let mut warmed_imports: HashSet<String> = HashSet::new();
     let mut junit_xmls = Vec::new();
-    let out_path = temp_dir.join(format!("out-w{worker_id}.txt"));
-    let err_path = temp_dir.join(format!("err-w{worker_id}.txt"));
     let worker_cov_file = config
         .coverage
         .as_ref()
@@ -679,6 +1259,7 @@ fn run_persistent_worker(
     let mut completed_units = 0usize;
     let mut batch_seq = 0usize;
     let mut aborted = false;
+    let mut serial_worker: Option<WarmWorker> = None;
 
     loop {
         if cancel.load(Ordering::SeqCst) {
@@ -691,17 +1272,37 @@ fn run_persistent_worker(
             break;
         }
 
-        let batch = {
+        let (batch, keep_for_serial) = {
             let mut guard = queue
                 .lock()
                 .map_err(|_| format!("{worker_label}: work queue lock poisoned"))?;
-            guard.pop_batch(worker_id)
+            let batch = guard.pop_batch(worker_id);
+            let keep_for_serial =
+                batch.is_empty() && completed_units > 0 && guard.claim_serial_role(worker_id);
+            (batch, keep_for_serial)
         };
         if batch.is_empty() {
-            let _ = writeln!(stdin, r#"{{"cmd":"shutdown"}}"#);
-            let _ = stdin.flush();
-            drop(stdin);
-            let _ = child.wait();
+            if keep_for_serial {
+                serial_worker = Some(WarmWorker {
+                    worker_id,
+                    child,
+                    stdin,
+                    line_rx,
+                    stderr_handle,
+                    out_path: out_path.clone(),
+                    err_path: err_path.clone(),
+                    extra_pytest_args: python_cmd.extra_pytest_args.clone(),
+                    warmed_imports,
+                });
+            } else {
+                let _ = writeln!(stdin, r#"{{"cmd":"shutdown"}}"#);
+                let _ = stdin.flush();
+                drop(stdin);
+                let _ = child.wait();
+                if let Some(handle) = stderr_handle.take() {
+                    let _ = handle.join();
+                }
+            }
             break;
         }
 
@@ -715,6 +1316,8 @@ fn run_persistent_worker(
         }
         batch_new_imports.sort_unstable();
         batch_new_imports.dedup();
+        let batch_estimated_sum: f64 = batch.iter().map(|u| u.estimated_secs).sum();
+        let batch_is_pure = batch.iter().all(|u| u.affinity_imports.is_empty());
         let batch_targets: Vec<String> = batch.into_iter().map(|u| u.target).collect();
         let current_seq = batch_seq;
         batch_seq += 1;
@@ -740,11 +1343,15 @@ fn run_persistent_worker(
             &err_path,
             worker_cov_file.as_deref(),
             config.record_timings,
+            &[],
         );
         if let Err(e) = writeln!(stdin, "{req_line}").and_then(|()| stdin.flush()) {
             child.kill_and_wait();
             mark_failed_batch(&mut failed_files, &batch_targets);
-            let err_bytes = stderr_handle.join().unwrap_or_default();
+            let err_bytes = stderr_handle
+                .take()
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
             let err_text = String::from_utf8_lossy(&err_bytes);
             return Err(format!(
                 "failed sending work to {worker_label}: {e}{}",
@@ -763,7 +1370,10 @@ fn run_persistent_worker(
             Ok(ProtocolRead::Eof) => {
                 let _ = child.wait();
                 mark_failed_batch(&mut failed_files, &batch_targets);
-                let err_bytes = stderr_handle.join().unwrap_or_default();
+                let err_bytes = stderr_handle
+                    .take()
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
                 let err_text = String::from_utf8_lossy(&err_bytes);
                 return Err(format!(
                     "{worker_label} crashed while running `{}`{}",
@@ -790,11 +1400,11 @@ fn run_persistent_worker(
         let unit_outcome = RunOutcome::from_pytest_exit(done.exit_code);
         unit_outcomes.push(unit_outcome);
 
-        let batch_stdout = fs::read_to_string(&out_path).ok();
+        let batch_stdout = read_worker_output(&out_path, done.out_bytes);
         if let Some(ref out_str) = batch_stdout {
             append_output(&mut combined_stdout, out_str);
         }
-        if let Ok(err_str) = fs::read_to_string(&err_path) {
+        if let Some(err_str) = read_worker_output(&err_path, done.err_bytes) {
             append_output(&mut combined_stderr, &err_str);
         }
 
@@ -808,6 +1418,26 @@ fn run_persistent_worker(
         if unit_outcome != RunOutcome::Passed {
             mark_failed_batch(&mut failed_files, &batch_targets);
         } else if config.record_timings {
+            let need_overhead = current_seq > 0 && batch_new_imports.is_empty();
+            if had_plugin_payload && (need_overhead || enable_cold_calibration) {
+                let (testcase_sum, matched) =
+                    sum_matching_file_durations(&batch_targets, &done.file_durations);
+                if matched {
+                    if let Ok(mut guard) = queue.lock() {
+                        if need_overhead {
+                            let warm_overhead = (done.elapsed_secs - testcase_sum).max(0.0);
+                            guard.record_batch_overhead(warm_overhead);
+                        }
+                        if enable_cold_calibration {
+                            guard.record_cold_duration_sample(
+                                batch_is_pure,
+                                batch_estimated_sum,
+                                testcase_sum,
+                            );
+                        }
+                    }
+                }
+            }
             record_filtered_durations(
                 &batch_targets,
                 done.file_durations,
@@ -840,17 +1470,26 @@ fn run_persistent_worker(
             let _ = stdin.flush();
             drop(stdin);
             let _ = child.wait();
+            if let Some(handle) = stderr_handle.take() {
+                let _ = handle.join();
+            }
             break;
         }
     }
 
-    let _ = fs::remove_file(&out_path);
-    let _ = fs::remove_file(&err_path);
+    if serial_worker.is_none() {
+        let _ = fs::remove_file(&out_path);
+        let _ = fs::remove_file(&err_path);
+    }
 
     if completed_units == 0 {
+        if let Some(worker) = serial_worker {
+            worker.shutdown();
+        }
         return Ok(WorkerRunOutcome {
             shard: None,
             failed_files,
+            serial_worker: None,
         });
     }
 
@@ -897,6 +1536,7 @@ fn run_persistent_worker(
             coverage_files,
         }),
         failed_files,
+        serial_worker,
     })
 }
 
@@ -960,35 +1600,64 @@ pub(crate) struct TimingPayload {
     pub test_durations: BTreeMap<String, f64>,
 }
 
+fn read_worker_output(path: &Path, known_bytes: Option<u64>) -> Option<String> {
+    if known_bytes == Some(0) {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+
 /// Parsed response from a persistent worker's `DONE` protocol line.
 #[derive(Debug, Clone, PartialEq)]
 struct DonePayload {
     exit_code: i32,
     elapsed_secs: f64,
+    out_bytes: Option<u64>,
+    err_bytes: Option<u64>,
     collection_secs: f64,
     counts: Option<TestCounts>,
     file_durations: BTreeMap<String, f64>,
     test_durations: BTreeMap<String, f64>,
 }
 
+fn split_next_token(s: &str) -> (&str, &str) {
+    match s.find(char::is_whitespace) {
+        Some(idx) => (&s[..idx], s[idx..].trim_start()),
+        None => (s, ""),
+    }
+}
+
 fn parse_done_line(line: &str) -> Option<DonePayload> {
     let trimmed = line.trim();
     let rest = trimmed.strip_prefix("DONE ")?.trim_start();
-    let (code_str, after_code) = match rest.find(char::is_whitespace) {
-        Some(idx) => (&rest[..idx], rest[idx..].trim_start()),
-        None => (rest, ""),
-    };
+    let (code_str, after_code) = split_next_token(rest);
     let exit_code = code_str.parse::<i32>().ok()?;
 
-    let (elapsed_str, json_str) = match after_code.find(char::is_whitespace) {
-        Some(idx) => (&after_code[..idx], after_code[idx..].trim_start()),
-        None => (after_code, ""),
-    };
+    let (elapsed_str, after_elapsed) = split_next_token(after_code);
     let elapsed_secs = elapsed_str
         .parse::<f64>()
         .ok()
         .filter(|v| v.is_finite() && *v >= 0.0)
         .unwrap_or(0.0);
+
+    // Optional `<out_bytes> <err_bytes>` tokens precede the JSON timing payload.
+    // Negative byte counts represent unknown size (fallback to reading the file).
+    let (out_bytes, err_bytes, json_str) =
+        if after_elapsed.is_empty() || after_elapsed.starts_with('{') {
+            (None, None, after_elapsed)
+        } else {
+            let (out_tok, after_out) = split_next_token(after_elapsed);
+            let (err_tok, after_err) = split_next_token(after_out);
+            let parse_opt_size = |tok: &str| -> Option<Option<u64>> {
+                let signed = tok.parse::<i64>().ok()?;
+                Some((signed >= 0).then_some(signed as u64))
+            };
+            if let (Some(ob), Some(eb)) = (parse_opt_size(out_tok), parse_opt_size(err_tok)) {
+                (ob, eb, after_err)
+            } else {
+                (None, None, after_elapsed)
+            }
+        };
 
     let timing = (!json_str.is_empty())
         .then(|| parse_timing_payload_json(json_str))
@@ -998,6 +1667,8 @@ fn parse_done_line(line: &str) -> Option<DonePayload> {
     Some(DonePayload {
         exit_code,
         elapsed_secs,
+        out_bytes,
+        err_bytes,
         collection_secs: timing.collection_secs,
         counts: timing.counts,
         file_durations: timing.file_durations,
@@ -1108,6 +1779,7 @@ fn encode_run_request(
     err_path: &Path,
     cov_file: Option<&Path>,
     record_timings: bool,
+    env_overrides: &[(&str, &str)],
 ) -> String {
     let mut json = String::from(r#"{"cmd":"run","args":["#);
     for (i, arg) in args.iter().enumerate() {
@@ -1127,6 +1799,18 @@ fn encode_run_request(
     if !record_timings {
         json.push_str(r#","record_timings":false"#);
     }
+    if !env_overrides.is_empty() {
+        json.push_str(r#","env":{"#);
+        for (i, (k, v)) in env_overrides.iter().enumerate() {
+            if i > 0 {
+                json.push(',');
+            }
+            push_json_string(&mut json, k);
+            json.push(':');
+            push_json_string(&mut json, v);
+        }
+        json.push('}');
+    }
     json.push('}');
     json
 }
@@ -1141,7 +1825,7 @@ pub(crate) fn push_json_string(out: &mut String, s: &str) {
             '\r' => out.push_str(r#"\r"#),
             '\t' => out.push_str(r#"\t"#),
             c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
+                let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c => out.push(c),
         }
@@ -1152,30 +1836,6 @@ pub(crate) fn push_json_string(out: &mut String, s: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    struct TestDir(PathBuf);
-
-    impl TestDir {
-        fn new(tag: &str) -> Self {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let dir = std::env::temp_dir().join(format!(
-                "fast-pytest-worker-{tag}-{}-{nanos}",
-                std::process::id()
-            ));
-            fs::create_dir_all(&dir).expect("create test temp dir");
-            Self(dir)
-        }
-    }
-
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
 
     #[test]
     fn resolve_python_worker_cmd_should_handle_python_module_and_uv_invocations() {
@@ -1238,8 +1898,8 @@ mod tests {
 
     #[test]
     fn resolve_python_worker_cmd_should_find_sibling_venv_python_and_reject_custom_wrappers() {
-        let tmp = TestDir::new("venv-sibling");
-        let bin_dir = tmp.0.join("Scripts");
+        let tmp = crate::process::TempDir::create().expect("create temp dir");
+        let bin_dir = tmp.path().join("Scripts");
         fs::create_dir_all(&bin_dir).unwrap();
         let pytest_bin = bin_dir.join(if cfg!(windows) {
             "pytest.exe"
@@ -1270,16 +1930,26 @@ mod tests {
             Path::new(r"C:\tmp\err.txt"),
             Some(Path::new(r"C:\tmp\.cov")),
             true,
+            &[],
         );
         assert!(req.contains(r#""cmd":"run""#));
         assert!(req.contains(r#"foo\"bar"#));
         assert!(req.contains(r#"C:\\tmp\\out.txt"#));
         assert!(req.contains(r#""cov_file":"C:\\tmp\\.cov""#));
         assert!(!req.contains("record_timings"));
+        assert!(!req.contains(r#""env":"#));
 
-        let req_no_timings =
-            encode_run_request(&[], Path::new("out.txt"), Path::new("err.txt"), None, false);
+        let req_no_timings = encode_run_request(
+            &[],
+            Path::new("out.txt"),
+            Path::new("err.txt"),
+            None,
+            false,
+            &[("PYTEST_SHARD_ID", "serial"), ("PYTEST_SHARD_COUNT", "1")],
+        );
         assert!(req_no_timings.contains(r#""record_timings":false"#));
+        assert!(req_no_timings
+            .contains(r#""env":{"PYTEST_SHARD_ID":"serial","PYTEST_SHARD_COUNT":"1"}"#));
     }
 
     #[test]
@@ -1320,6 +1990,32 @@ mod tests {
         assert_eq!(
             with_json.test_durations.get("tests/a.py::test_one"),
             Some(&0.15)
+        );
+    }
+
+    #[test]
+    fn parse_done_line_should_parse_optional_byte_counts_and_skip_zero_byte_reads() {
+        let with_sizes = parse_done_line(r#"DONE 0 0.250000 0 128 {"collect":0.05}"#)
+            .expect("DONE with byte counts and json");
+        assert_eq!(with_sizes.out_bytes, Some(0));
+        assert_eq!(with_sizes.err_bytes, Some(128));
+        assert!((with_sizes.collection_secs - 0.05).abs() < 1e-6);
+
+        let unknown_size = parse_done_line("DONE 0 0.100000 -1 0\n").expect("DONE with -1 size");
+        assert_eq!(unknown_size.out_bytes, None);
+        assert_eq!(unknown_size.err_bytes, Some(0));
+
+        let tmp = crate::process::TempDir::create().expect("create temp dir");
+        let nonempty = tmp.path().join("out.txt");
+        fs::write(&nonempty, "hello").expect("write out.txt");
+        assert_eq!(read_worker_output(&nonempty, Some(0)), None);
+        assert_eq!(
+            read_worker_output(&nonempty, Some(5)).as_deref(),
+            Some("hello")
+        );
+        assert_eq!(
+            read_worker_output(&nonempty, None).as_deref(),
+            Some("hello")
         );
     }
 }

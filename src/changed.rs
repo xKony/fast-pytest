@@ -1,15 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::discovery::{
-    analyze_python_source, discover_test_files_with_config, find_nearest_conftest, has_ancestor_in,
-    is_test_filename, map_maybe_parallel, normalize_rel_path, read_python_source,
-    resolve_walk_roots, walk_files, wildcard_match, TestFile, PARALLEL_READ_THRESHOLD,
+    analyze_python_test_metadata, discover_test_files_with_config, find_nearest_conftest,
+    has_ancestor_in, has_conftest_split_blocking_scope, is_test_filename, map_maybe_parallel,
+    normalize_rel_path, read_python_source, resolve_walk_roots, walk_files, wildcard_match,
+    TestFile, PARALLEL_READ_THRESHOLD,
 };
-use crate::imports::{expand_affinity_imports, ModulePath};
-use crate::pytest_config::load_pytest_config;
+use crate::imports::{expand_affinity_and_gui_imports, extract_import_targets, ModulePath};
+use crate::pytest_config::load_pytest_config_with_cached_pyproject;
 
 /// Root-level config/fixture files whose modification conservatively triggers all tests.
 const FULL_RUN_TRIGGERS: &[&str] = &[
@@ -48,12 +50,33 @@ impl FileInterner {
 /// Collects Git changes *before* walking the repo so clean trees return immediately
 /// with zero file reads. Otherwise loads `PytestConfig` once and combines test discovery
 /// with reverse-import-graph construction so every `.py` file is read and parsed at most once.
+#[cfg(test)]
 pub fn discover_changed_tests(
     root: &Path,
     search_paths: &[PathBuf],
     serial_patterns: &[String],
     base_ref: Option<&str>,
     cache_file: &Path,
+) -> Result<Vec<TestFile>, String> {
+    discover_changed_tests_with_cached_pyproject(
+        root,
+        search_paths,
+        serial_patterns,
+        base_ref,
+        cache_file,
+        None,
+    )
+}
+
+/// Discover test files affected by changed files in Git, reusing `cached_pyproject`
+/// when `pyproject.toml` was already read while loading `[tool.fast-pytest]`.
+pub fn discover_changed_tests_with_cached_pyproject(
+    root: &Path,
+    search_paths: &[PathBuf],
+    serial_patterns: &[String],
+    base_ref: Option<&str>,
+    cache_file: &Path,
+    cached_pyproject: Option<&str>,
 ) -> Result<Vec<TestFile>, String> {
     let ignored_cache_key = cache_file
         .strip_prefix(root)
@@ -66,7 +89,7 @@ pub fn discover_changed_tests(
         return Ok(Vec::new());
     }
 
-    let pytest_cfg = load_pytest_config(root);
+    let pytest_cfg = load_pytest_config_with_cached_pyproject(root, cached_pyproject);
 
     if changed_files
         .iter()
@@ -94,21 +117,34 @@ pub fn discover_changed_tests(
     struct PyCandidate {
         key: String,
         path: PathBuf,
-        is_conftest: bool,
         is_test_in_scope: bool,
     }
 
     let mut interner = FileInterner::default();
     let mut target_to_importers: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut conftest_dirs: BTreeSet<String> = BTreeSet::new();
-    let mut blocked_conftest_dirs: BTreeSet<String> = BTreeSet::new();
-    let mut discovered_tests: BTreeMap<String, TestFile> = BTreeMap::new();
+    let mut conftest_paths: HashMap<String, PathBuf> = HashMap::new();
     let mut candidates: Vec<PyCandidate> = Vec::new();
 
-    let changed_data_files: Vec<ChangedDataFile> = changed_files
-        .iter()
-        .filter_map(|f| ChangedDataFile::from_changed_path(f))
-        .collect();
+    let mut unique_exts: Vec<String> = Vec::new();
+    let mut ext_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut changed_data_files: Vec<ChangedDataFile> = Vec::new();
+    for f in &changed_files {
+        if let Some(mut df) = ChangedDataFile::from_changed_path(f) {
+            if let Some(ext) = &df.ext {
+                let idx = if let Some(&idx) = ext_to_idx.get(ext) {
+                    idx
+                } else {
+                    let idx = unique_exts.len();
+                    unique_exts.push(ext.clone());
+                    ext_to_idx.insert(ext.clone(), idx);
+                    idx
+                };
+                df.ext_idx = Some(idx);
+            }
+            changed_data_files.push(df);
+        }
+    }
     let mut data_direct_matches: Vec<Vec<usize>> = vec![Vec::new(); changed_data_files.len()];
     let mut data_dir_matches: Vec<Vec<usize>> = vec![Vec::new(); changed_data_files.len()];
     let has_direct_match: Vec<AtomicBool> = (0..changed_data_files.len())
@@ -120,7 +156,11 @@ pub fn discover_changed_tests(
         if is_conftest {
             if let Some(dir) = path.parent() {
                 if let Ok(rel_dir) = dir.strip_prefix(root) {
-                    conftest_dirs.insert(normalize_rel_path(rel_dir));
+                    let norm_dir = normalize_rel_path(rel_dir);
+                    conftest_dirs.insert(norm_dir.clone());
+                    conftest_paths
+                        .entry(norm_dir)
+                        .or_insert_with(|| path.to_path_buf());
                 }
             }
         }
@@ -137,60 +177,80 @@ pub fn discover_changed_tests(
         candidates.push(PyCandidate {
             key,
             path: path.to_path_buf(),
-            is_conftest,
             is_test_in_scope: is_explicit_file || in_dir_scope,
         });
     })?;
 
+    // Phase 1: repo-wide pass extracts only import targets and matches changed data files.
+    // Split/serial/fixture analysis and transitive affinity expansion run in Phase 2 exclusively
+    // for the selected affected tests.
     let analyzed = map_maybe_parallel(&candidates, PARALLEL_READ_THRESHOLD, |cand| {
-        let src = read_python_source(&cand.path).ok()?;
-        let pattern_serial = cand.is_test_in_scope
-            && serial_patterns
-                .iter()
-                .any(|pat| wildcard_match(pat, &cand.key));
-        let analysis = analyze_python_source(
-            &src,
-            &cand.key,
-            cand.is_conftest,
-            cand.is_test_in_scope,
-            pattern_serial,
-        );
+        let src = read_python_source(&cand.path)?;
+        let import_targets = extract_import_targets(&src, &cand.key);
 
         let mut direct_hits = Vec::new();
         let mut dir_hits = Vec::new();
-        for (idx, data_file) in changed_data_files.iter().enumerate() {
-            if data_file.matches_direct(&src) {
-                has_direct_match[idx].store(true, Ordering::Relaxed);
-                direct_hits.push(idx);
-            } else if !has_direct_match[idx].load(Ordering::Relaxed)
-                && data_file.matches_parent_dir(&src)
-            {
-                dir_hits.push(idx);
+        if !changed_data_files.is_empty() {
+            let mut ext_present: Vec<Option<bool>> = vec![None; unique_exts.len()];
+            let mut has_dir_scan: Option<bool> = None;
+
+            for (idx, data_file) in changed_data_files.iter().enumerate() {
+                let has_ext_in_src = match data_file.ext_idx {
+                    Some(i) => *ext_present[i].get_or_insert_with(|| src.contains(&unique_exts[i])),
+                    None => false,
+                };
+                let can_match_direct = data_file.ext_idx.is_none() || has_ext_in_src;
+                if can_match_direct && data_file.matches_direct_with_ext(&src, has_ext_in_src) {
+                    has_direct_match[idx].store(true, Ordering::Relaxed);
+                    direct_hits.push(idx);
+                } else if !has_direct_match[idx].load(Ordering::Relaxed)
+                    && data_file.parent_dir_name.is_some()
+                    && (has_ext_in_src
+                        || *has_dir_scan.get_or_insert_with(|| {
+                            DIR_SCAN_MARKERS.iter().any(|m| src.contains(m))
+                        }))
+                    && data_file.matches_parent_dir_token(&src)
+                {
+                    dir_hits.push(idx);
+                }
             }
         }
 
-        Some((cand, analysis, direct_hits, dir_hits))
+        Ok::<_, String>((import_targets, direct_hits, dir_hits))
     });
 
-    let mut local_module_imports: HashMap<String, BTreeSet<String>> = HashMap::new();
-    let mut pending_test_targets: Vec<(String, BTreeSet<String>)> = Vec::new();
-    for entry in analyzed.into_iter().flatten() {
-        let (cand, analysis, direct_hits, dir_hits) = entry;
-        if cand.is_conftest && analysis.blocks_conftest_split {
-            if let Some(dir) = Path::new(&cand.key).parent() {
-                blocked_conftest_dirs.insert(normalize_rel_path(dir));
+    let mut all_test_ids: Vec<usize> = Vec::new();
+    let mut test_files: HashMap<usize, (PathBuf, Rc<BTreeSet<String>>)> = HashMap::new();
+    let mut module_imports: HashMap<String, (u8, Rc<BTreeSet<String>>)> = HashMap::new();
+    for (cand, entry) in candidates.into_iter().zip(analyzed) {
+        let (import_targets, direct_hits, dir_hits) = entry?;
+        let is_test_in_scope = cand.is_test_in_scope;
+        let path = cand.path;
+        let imports_rc = Rc::new(import_targets);
+        let mod_rank = module_precedence(&cand.key);
+        let canonical_mod = ModulePath::from_file_key(&cand.key).map(|m| m.canonical());
+        let file_id = interner.intern(cand.key);
+
+        for target in imports_rc.iter() {
+            if let Some(importers) = target_to_importers.get_mut(target) {
+                importers.push(file_id);
+            } else {
+                target_to_importers.insert(target.clone(), vec![file_id]);
             }
         }
 
-        let file_id = interner.intern(cand.key.clone());
-        if cand.is_test_in_scope {
-            pending_test_targets.push((cand.key.clone(), analysis.import_targets.clone()));
-        } else if let Some(mod_path) = ModulePath::from_file_key(&cand.key) {
-            local_module_imports.insert(mod_path.canonical(), analysis.import_targets.clone());
-        }
-
-        for target in analysis.import_targets {
-            target_to_importers.entry(target).or_default().push(file_id);
+        if let Some(canonical) = canonical_mod {
+            match module_imports.get_mut(&canonical) {
+                Some((existing_rank, existing_rc)) => {
+                    if mod_rank < *existing_rank {
+                        *existing_rank = mod_rank;
+                        *existing_rc = Rc::clone(&imports_rc);
+                    }
+                }
+                None => {
+                    module_imports.insert(canonical, (mod_rank, Rc::clone(&imports_rc)));
+                }
+            }
         }
 
         for idx in direct_hits {
@@ -202,34 +262,8 @@ pub fn discover_changed_tests(
             }
         }
 
-        if cand.is_test_in_scope {
-            discovered_tests
-                .entry(cand.key.clone())
-                .or_insert(TestFile {
-                    key: cand.key.clone(),
-                    affinity_imports: BTreeSet::new(),
-                    conftest_dir: String::new(),
-                    is_serial: analysis.is_serial,
-                    test_nodes: analysis.test_nodes,
-                    split_safe: analysis.split_safe,
-                });
-        }
-    }
-
-    for (key, direct_targets) in pending_test_targets {
-        if let Some(test) = discovered_tests.get_mut(&key) {
-            test.affinity_imports = expand_affinity_imports(&direct_targets, |target| {
-                local_module_imports.get(target).cloned()
-            });
-        }
-    }
-
-    let mut all_tests: Vec<TestFile> = discovered_tests.into_values().collect();
-    for test in &mut all_tests {
-        let rel_path = Path::new(&test.key);
-        test.conftest_dir = find_nearest_conftest(rel_path, &conftest_dirs);
-        if test.split_safe && has_ancestor_in(rel_path, &blocked_conftest_dirs) {
-            test.split_safe = false;
+        if is_test_in_scope && test_files.insert(file_id, (path, imports_rc)).is_none() {
+            all_test_ids.push(file_id);
         }
     }
 
@@ -242,23 +276,125 @@ pub fn discover_changed_tests(
         }
     }
 
-    Ok(select_affected_tests(
-        all_tests,
+    let affected_ids = select_affected_tests(
+        &all_test_ids,
         &changed_files,
         &extra_affected_ids,
         &mut interner,
         &target_to_importers,
-    ))
+    );
+    if affected_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut selected_ids: Vec<usize> = affected_ids
+        .into_iter()
+        .filter(|id| test_files.contains_key(id))
+        .collect();
+    selected_ids.sort_by(|a, b| interner.key(*a).cmp(interner.key(*b)));
+
+    let mut selected_entries: Vec<(String, PathBuf)> = Vec::with_capacity(selected_ids.len());
+    let mut selected_imports: Vec<Rc<BTreeSet<String>>> = Vec::with_capacity(selected_ids.len());
+    for id in selected_ids {
+        if let Some((path, imports)) = test_files.remove(&id) {
+            selected_entries.push((interner.key(id).to_string(), path));
+            selected_imports.push(imports);
+        }
+    }
+
+    // Phase 2: check only ancestor conftests of selected tests for split-blocking scopes.
+    let mut ancestor_conftests: Vec<(String, PathBuf)> = Vec::new();
+    let mut checked_dirs: HashSet<String> = HashSet::new();
+    for (key, _) in &selected_entries {
+        let mut cursor = Path::new(key).parent();
+        while let Some(dir) = cursor {
+            let norm_dir = normalize_rel_path(dir);
+            if !checked_dirs.insert(norm_dir.clone()) {
+                break;
+            }
+            if let Some(path) = conftest_paths.get(&norm_dir) {
+                ancestor_conftests.push((norm_dir, path.clone()));
+            }
+            cursor = dir.parent();
+        }
+    }
+
+    let conftest_checks = map_maybe_parallel(
+        &ancestor_conftests,
+        PARALLEL_READ_THRESHOLD,
+        |(norm_dir, path)| {
+            let src = read_python_source(path)?;
+            Ok::<_, String>((norm_dir.as_str(), has_conftest_split_blocking_scope(&src)))
+        },
+    );
+    let mut blocked_conftest_dirs: BTreeSet<String> = BTreeSet::new();
+    for entry in conftest_checks {
+        let (norm_dir, blocks) = entry?;
+        if blocks {
+            blocked_conftest_dirs.insert(norm_dir.to_string());
+        }
+    }
+
+    // Reuse Phase 1 import targets and local module graph so Phase 2 skips re-parsing
+    // imports and performs zero directory re-walks or local-module disk reads.
+    let selected_analyzed =
+        map_maybe_parallel(&selected_entries, PARALLEL_READ_THRESHOLD, |(key, path)| {
+            let src = read_python_source(path)?;
+            let pattern_serial = serial_patterns.iter().any(|pat| wildcard_match(pat, key));
+            let analysis = analyze_python_test_metadata(&src, key, pattern_serial);
+            let conftest_dir = find_nearest_conftest(key, &conftest_dirs);
+            let split_safe = analysis.split_safe && !has_ancestor_in(key, &blocked_conftest_dirs);
+            Ok::<_, String>(TestFile {
+                key: key.clone(),
+                affinity_imports: BTreeSet::new(),
+                gui_imports: BTreeSet::new(),
+                is_gui_serial: false,
+                conftest_dir,
+                is_serial: analysis.is_serial,
+                test_nodes: analysis.test_nodes,
+                split_safe,
+            })
+        });
+
+    let mut results = Vec::with_capacity(selected_analyzed.len());
+    for (entry, import_targets) in selected_analyzed.into_iter().zip(selected_imports) {
+        let mut test = entry?;
+        let (affinity_imports, gui_imports) =
+            expand_affinity_and_gui_imports(&import_targets, |target| {
+                module_imports.get(target).map(|(_, rc)| Rc::clone(rc))
+            });
+        test.affinity_imports = affinity_imports;
+        test.gui_imports = gui_imports;
+        results.push(test);
+    }
+
+    Ok(results)
 }
 
-/// Propagate changed files through the interned reverse dotted-import graph and select affected tests.
+/// Precedence rank matching `LocalModuleResolver`:
+/// `root/<mod>.py` (0) < `root/<pkg>/...` (1) < `root/src/<mod>.py` (2) < `root/src/<pkg>/...` (3).
+fn module_precedence(key: &str) -> u8 {
+    if let Some(rest) = key.strip_prefix("src/") {
+        if rest.contains('/') {
+            3
+        } else {
+            2
+        }
+    } else if key.contains('/') {
+        1
+    } else {
+        0
+    }
+}
+
+/// Propagate changed files through the interned reverse dotted-import graph and select affected test IDs.
 fn select_affected_tests(
-    all_tests: Vec<TestFile>,
+    all_test_ids: &[usize],
     changed_files: &BTreeSet<String>,
     extra_affected_ids: &[usize],
     interner: &mut FileInterner,
     target_to_importers: &BTreeMap<String, Vec<usize>>,
-) -> Vec<TestFile> {
+) -> Vec<usize> {
     let mut affected_ids: HashSet<usize> = HashSet::new();
     let mut changed_conftest_prefixes: BTreeSet<String> = BTreeSet::new();
     let mut queue: VecDeque<usize> = VecDeque::new();
@@ -279,7 +415,7 @@ fn select_affected_tests(
         let file_key = interner.key(file_id);
         // Any direct or transitive dependency on root `conftest.py` affects all tests.
         if file_key == "conftest.py" {
-            return all_tests;
+            return all_test_ids.to_vec();
         }
         if let Some(dir) = file_key.strip_suffix("/conftest.py") {
             changed_conftest_prefixes.insert(format!("{dir}/"));
@@ -298,7 +434,10 @@ fn select_affected_tests(
         if module_path.is_init {
             let prefix = format!("{canonical_mod}.");
             for (_, importers) in target_to_importers
-                .range(prefix.clone()..)
+                .range::<str, _>((
+                    std::ops::Bound::Included(prefix.as_str()),
+                    std::ops::Bound::Unbounded,
+                ))
                 .take_while(|(k, _)| k.starts_with(&prefix))
             {
                 enqueue_importers(importers, &mut affected_ids, &mut queue);
@@ -306,16 +445,14 @@ fn select_affected_tests(
         }
     }
 
-    all_tests
-        .into_iter()
-        .filter(|t| {
-            interner
-                .key_to_id
-                .get(&t.key)
-                .is_some_and(|id| affected_ids.contains(id))
+    all_test_ids
+        .iter()
+        .copied()
+        .filter(|id| {
+            affected_ids.contains(id)
                 || changed_conftest_prefixes
                     .iter()
-                    .any(|prefix| t.key.starts_with(prefix))
+                    .any(|prefix| interner.key(*id).starts_with(prefix))
         })
         .collect()
 }
@@ -530,6 +667,7 @@ const DIR_SCAN_MARKERS: &[&str] = &[
 struct ChangedDataFile {
     file_name: String,
     ext: Option<String>,
+    ext_idx: Option<usize>,
     template_prefixes: Vec<String>,
     parent_dir_name: Option<String>,
 }
@@ -572,6 +710,7 @@ impl ChangedDataFile {
         Some(Self {
             file_name,
             ext,
+            ext_idx: None,
             template_prefixes,
             parent_dir_name,
         })
@@ -579,17 +718,24 @@ impl ChangedDataFile {
 
     /// True if `src` directly references this file by exact filename or by a dynamic
     /// filename template (e.g. `f"ref_sales_q{quarter}.xlsx"`, `f"ledger_{entity}.xlsx"`).
+    #[cfg(test)]
     fn matches_direct(&self, src: &str) -> bool {
+        let has_ext = self.ext.as_deref().is_some_and(|ext| src.contains(ext));
+        if self.ext.is_some() && !has_ext {
+            return false;
+        }
+        self.matches_direct_with_ext(src, has_ext)
+    }
+
+    fn matches_direct_with_ext(&self, src: &str, has_ext_in_src: bool) -> bool {
         if contains_filename_token(src, &self.file_name) {
             return true;
         }
         if self.template_prefixes.is_empty() {
             return false;
         }
-        if let Some(ext) = &self.ext {
-            if !src.contains(ext.as_str()) {
-                return false;
-            }
+        if self.ext.is_some() && !has_ext_in_src {
+            return false;
         }
         self.template_prefixes
             .iter()
@@ -599,11 +745,9 @@ impl ChangedDataFile {
     /// Fallback match when no Python file references this file's name directly:
     /// true if `src` references its parent directory name as a path/quoted token AND
     /// mentions either this file's extension or a directory-scanning call (`glob`, `iterdir`, etc.).
+    #[cfg(test)]
     fn matches_parent_dir(&self, src: &str) -> bool {
-        let Some(dir) = &self.parent_dir_name else {
-            return false;
-        };
-        if !contains_dir_token(src, dir) {
+        if !self.matches_parent_dir_token(src) {
             return false;
         }
         if let Some(ext) = &self.ext {
@@ -612,6 +756,12 @@ impl ChangedDataFile {
             }
         }
         DIR_SCAN_MARKERS.iter().any(|m| src.contains(m))
+    }
+
+    fn matches_parent_dir_token(&self, src: &str) -> bool {
+        self.parent_dir_name
+            .as_deref()
+            .is_some_and(|dir| contains_dir_token(src, dir))
     }
 }
 
@@ -699,17 +849,6 @@ mod tests {
     use super::*;
     use std::fs;
 
-    fn test_file(key: &str) -> TestFile {
-        TestFile {
-            key: key.to_string(),
-            affinity_imports: BTreeSet::new(),
-            conftest_dir: String::new(),
-            is_serial: false,
-            test_nodes: BTreeSet::new(),
-            split_safe: true,
-        }
-    }
-
     fn build_interned_graph(
         edges: &[(&str, &[&str])],
     ) -> (FileInterner, BTreeMap<String, Vec<usize>>) {
@@ -727,27 +866,31 @@ mod tests {
 
     #[test]
     fn select_affected_tests_should_propagate_through_init_prefix_and_conftest() {
-        let tests = vec![
-            test_file("tests/test_pkg_sub.py"),
-            test_file("tests/sub/test_fixture.py"),
-            test_file("tests/test_unrelated.py"),
-        ];
-
         let (mut interner, target_to_importers) = build_interned_graph(&[
             ("pkg.helpers", &["tests/test_pkg_sub.py"]),
             ("other.mod", &["tests/test_unrelated.py"]),
         ]);
+        let test_ids = [
+            interner.intern("tests/test_pkg_sub.py".to_string()),
+            interner.intern("tests/sub/test_fixture.py".to_string()),
+            interner.intern("tests/test_unrelated.py".to_string()),
+        ];
 
         let changed = BTreeSet::from([
             "src/pkg/__init__.py".to_string(),
             "tests/sub/conftest.py".to_string(),
         ]);
 
-        let selected: Vec<String> =
-            select_affected_tests(tests, &changed, &[], &mut interner, &target_to_importers)
-                .into_iter()
-                .map(|t| t.key)
-                .collect();
+        let selected: Vec<String> = select_affected_tests(
+            &test_ids,
+            &changed,
+            &[],
+            &mut interner,
+            &target_to_importers,
+        )
+        .into_iter()
+        .map(|id| interner.key(id).to_string())
+        .collect();
 
         assert_eq!(
             selected,
@@ -760,20 +903,24 @@ mod tests {
 
     #[test]
     fn select_affected_tests_should_propagate_transitively_through_nested_conftest() {
-        let tests = vec![
-            test_file("tests/sub/deep/test_uses_fixture.py"),
-            test_file("tests/test_unrelated.py"),
-        ];
-
         let (mut interner, target_to_importers) =
             build_interned_graph(&[("pkg.fixtures", &["tests/sub/conftest.py"])]);
+        let test_ids = [
+            interner.intern("tests/sub/deep/test_uses_fixture.py".to_string()),
+            interner.intern("tests/test_unrelated.py".to_string()),
+        ];
 
         let changed = BTreeSet::from(["src/pkg/fixtures.py".to_string()]);
-        let selected: Vec<String> =
-            select_affected_tests(tests, &changed, &[], &mut interner, &target_to_importers)
-                .into_iter()
-                .map(|t| t.key)
-                .collect();
+        let selected: Vec<String> = select_affected_tests(
+            &test_ids,
+            &changed,
+            &[],
+            &mut interner,
+            &target_to_importers,
+        )
+        .into_iter()
+        .map(|id| interner.key(id).to_string())
+        .collect();
 
         assert_eq!(
             selected,
@@ -783,20 +930,24 @@ mod tests {
 
     #[test]
     fn select_affected_tests_should_trigger_full_run_for_transitive_root_conftest() {
-        let tests = vec![
-            test_file("tests/test_a.py"),
-            test_file("tests/sub/test_b.py"),
-        ];
-
         let (mut interner, target_to_importers) =
             build_interned_graph(&[("pkg.fixtures", &["conftest.py"])]);
+        let test_ids = [
+            interner.intern("tests/test_a.py".to_string()),
+            interner.intern("tests/sub/test_b.py".to_string()),
+        ];
 
         let changed = BTreeSet::from(["src/pkg/fixtures.py".to_string()]);
-        let selected: Vec<String> =
-            select_affected_tests(tests, &changed, &[], &mut interner, &target_to_importers)
-                .into_iter()
-                .map(|t| t.key)
-                .collect();
+        let selected: Vec<String> = select_affected_tests(
+            &test_ids,
+            &changed,
+            &[],
+            &mut interner,
+            &target_to_importers,
+        )
+        .into_iter()
+        .map(|id| interner.key(id).to_string())
+        .collect();
 
         assert_eq!(
             selected,
@@ -832,28 +983,11 @@ mod tests {
 
     #[test]
     fn collect_git_changed_files_should_work_in_monorepo_subdir_with_untracked_dirs_and_renames() {
-        use std::path::PathBuf;
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        struct TempRepo(PathBuf);
-        impl Drop for TempRepo {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let repo_root = std::env::temp_dir().join(format!(
-            "fast-pytest-git-e2e-{}-{nanos}",
-            std::process::id()
-        ));
+        let _guard = crate::process::TempDir::create().expect("create temp repo");
+        let repo_root = _guard.path().to_path_buf();
         let backend = repo_root.join("backend");
         fs::create_dir_all(backend.join("src")).unwrap();
         fs::create_dir_all(repo_root.join("frontend")).unwrap();
-        let _guard = TempRepo(repo_root.clone());
 
         let run_git = |args: &[&str]| {
             let out = Command::new("git")
@@ -903,27 +1037,10 @@ mod tests {
 
     #[test]
     fn filter_changed_tests_should_handle_non_utf8_python_files() {
-        use std::path::PathBuf;
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        struct TempRepo(PathBuf);
-        impl Drop for TempRepo {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let repo_root = std::env::temp_dir().join(format!(
-            "fast-pytest-changed-latin1-{}-{nanos}",
-            std::process::id()
-        ));
+        let _guard = crate::process::TempDir::create().expect("create temp repo");
+        let repo_root = _guard.path().to_path_buf();
         fs::create_dir_all(repo_root.join("src/pkg")).unwrap();
         fs::create_dir_all(repo_root.join("tests")).unwrap();
-        let _guard = TempRepo(repo_root.clone());
 
         let run_git = |args: &[&str]| {
             let out = Command::new("git")
@@ -1017,28 +1134,12 @@ mod tests {
 
     #[test]
     fn discover_changed_tests_should_select_tests_for_excel_and_reference_files() {
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        struct TempRepo(PathBuf);
-        impl Drop for TempRepo {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let repo_root = std::env::temp_dir().join(format!(
-            "fast-pytest-changed-excel-{}-{nanos}",
-            std::process::id()
-        ));
+        let _guard = crate::process::TempDir::create().expect("create temp repo");
+        let repo_root = _guard.path().to_path_buf();
         fs::create_dir_all(repo_root.join("app")).unwrap();
         fs::create_dir_all(repo_root.join("data/inputs")).unwrap();
         fs::create_dir_all(repo_root.join("data/golden_sheets")).unwrap();
         fs::create_dir_all(repo_root.join("tests")).unwrap();
-        let _guard = TempRepo(repo_root.clone());
 
         let run_git = |args: &[&str]| {
             let out = Command::new("git")
@@ -1218,25 +1319,9 @@ mod tests {
 
     #[test]
     fn collect_git_changed_files_should_diff_against_valid_base_ref() {
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        struct TempRepo(PathBuf);
-        impl Drop for TempRepo {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let repo_root = std::env::temp_dir().join(format!(
-            "fast-pytest-git-base-{}-{nanos}",
-            std::process::id()
-        ));
+        let _guard = crate::process::TempDir::create().expect("create temp repo");
+        let repo_root = _guard.path().to_path_buf();
         fs::create_dir_all(repo_root.join("src")).unwrap();
-        let _guard = TempRepo(repo_root.clone());
 
         let run_git = |args: &[&str]| {
             let out = Command::new("git")
@@ -1271,26 +1356,10 @@ mod tests {
 
     #[test]
     fn discover_changed_tests_should_disable_split_for_scoped_ancestor_conftest() {
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        struct TempRepo(PathBuf);
-        impl Drop for TempRepo {
-            fn drop(&mut self) {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let repo_root = std::env::temp_dir().join(format!(
-            "fast-pytest-changed-conftest-scope-{}-{nanos}",
-            std::process::id()
-        ));
+        let _guard = crate::process::TempDir::create().expect("create temp repo");
+        let repo_root = _guard.path().to_path_buf();
         fs::create_dir_all(repo_root.join("tests/scoped/nested")).unwrap();
         fs::create_dir_all(repo_root.join("tests/func_only")).unwrap();
-        let _guard = TempRepo(repo_root.clone());
 
         let run_git = |args: &[&str]| {
             let out = Command::new("git")
@@ -1410,5 +1479,125 @@ mod tests {
         assert_eq!(tests[0].key, "tests/test_ref.py");
         assert!(tests[0].affinity_imports.contains("openpyxl"));
         assert!(!tests[0].affinity_imports.contains("polars"));
+    }
+
+    #[test]
+    fn discover_changed_tests_should_propagate_file_read_errors() {
+        let repo = crate::process::TempDir::create().expect("create temp repo");
+        let repo_root = repo.path().to_path_buf();
+
+        let run_git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(&repo_root)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.name", "Test User"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+
+        fs::create_dir_all(repo_root.join("tests")).unwrap();
+        let conftest_path = repo_root.join("tests/conftest.py");
+        let test_path = repo_root.join("tests/test_sample.py");
+        fs::write(&conftest_path, "import pytest\n").unwrap();
+        fs::write(&test_path, "def test_ok(): pass\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        fs::write(&test_path, "def test_ok(): pass\n# changed\n").unwrap();
+
+        let cache_file = repo_root.join(".fast-pytest-cache.json");
+
+        #[cfg(windows)]
+        let _lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(0)
+                .open(&conftest_path)
+                .expect("open conftest with exclusive lock")
+        };
+
+        #[cfg(unix)]
+        let restore_perms = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&conftest_path, fs::Permissions::from_mode(0o000))
+                .expect("chmod 000 conftest");
+            // Root ignores 0o000 permissions, so skip assertion if still readable.
+            if fs::read(&conftest_path).is_ok() {
+                let _ = fs::set_permissions(&conftest_path, fs::Permissions::from_mode(0o644));
+                return;
+            }
+            true
+        };
+
+        let result = discover_changed_tests(&repo_root, &[], &[], None, &cache_file);
+
+        #[cfg(unix)]
+        if restore_perms {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&conftest_path, fs::Permissions::from_mode(0o644));
+        }
+
+        let err = result.expect_err("read error on conftest.py must be propagated");
+        assert!(
+            err.contains("failed to read") && err.contains("conftest.py"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn discover_changed_tests_should_reuse_phase1_imports_with_root_precedence() {
+        let repo = crate::process::TempDir::create().expect("create temp repo");
+        let repo_root = repo.path().to_path_buf();
+
+        let run_git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .env(
+                    "GIT_CONFIG_GLOBAL",
+                    if cfg!(windows) { "NUL" } else { "/dev/null" },
+                )
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .current_dir(&repo_root)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.name", "Test User"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+
+        fs::create_dir_all(repo_root.join("src")).unwrap();
+        fs::create_dir_all(repo_root.join("tests")).unwrap();
+        fs::write(repo_root.join("shared.py"), "import openpyxl\n").unwrap();
+        fs::write(repo_root.join("src/shared.py"), "import polars\n").unwrap();
+        fs::write(
+            repo_root.join("tests/test_shared.py"),
+            "import shared\nimport tkinter\ndef test_a(): pass\ndef test_b(): pass\n",
+        )
+        .unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        // Modify root shared.py so test_shared.py is selected.
+        fs::write(repo_root.join("shared.py"), "import openpyxl\n# touch\n").unwrap();
+
+        let cache_file = repo_root.join(".fast-pytest-cache.json");
+        let tests = discover_changed_tests(&repo_root, &[], &[], None, &cache_file)
+            .expect("discover changed tests");
+        assert_eq!(tests.len(), 1);
+        let test = &tests[0];
+        assert_eq!(test.key, "tests/test_shared.py");
+        assert!(test.affinity_imports.contains("openpyxl"));
+        assert!(!test.affinity_imports.contains("polars"));
+        assert!(test.gui_imports.contains("tkinter"));
+        assert!(test.split_safe);
+        assert_eq!(test.test_nodes.len(), 2);
     }
 }
