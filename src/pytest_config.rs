@@ -26,7 +26,7 @@ pub struct FastPytestConfig {
 
 /// Load `[tool.fast-pytest]` settings from `<root>/pyproject.toml`, if present,
 /// returning the raw file contents alongside the parsed config so callers can reuse
-/// it when loading `[tool.pytest.ini_options]` without a second disk read.
+/// it when loading `[tool.pytest]` / `[tool.pytest.ini_options]` without a second disk read.
 ///
 /// Emits a non-fatal warning to stderr for unrecognized keys to catch typos while
 /// keeping configs forward-compatible across `fast-pytest` versions.
@@ -328,15 +328,26 @@ pub fn load_pytest_config_with_cached_pyproject(
     PytestConfig::default()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PyprojectSection {
+    None,
+    ToolPytest,
+    IniOptions,
+}
+
 pub fn parse_pyproject_pytest_config(content: &str) -> PytestConfig {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
-    let mut cfg = PytestConfig::default();
-    let mut in_section = false;
-    let mut active_array_key: Option<ConfigKey> = None;
+    let mut toml_cfg = PytestConfig::default();
+    let mut ini_cfg = PytestConfig::default();
+    let mut section = PyprojectSection::None;
+    let mut active_array_key: Option<(PyprojectSection, ConfigKey)> = None;
     let mut array_buf = String::new();
 
     for raw_line in content.lines() {
-        if !in_section && active_array_key.is_none() && !raw_line.trim_start().starts_with('[') {
+        if section == PyprojectSection::None
+            && active_array_key.is_none()
+            && !raw_line.trim_start().starts_with('[')
+        {
             continue;
         }
         let line = strip_toml_comment(raw_line).trim();
@@ -344,11 +355,16 @@ pub fn parse_pyproject_pytest_config(content: &str) -> PytestConfig {
             continue;
         }
 
-        if let Some(key) = active_array_key {
+        if let Some((arr_section, key)) = active_array_key {
             array_buf.push(' ');
             array_buf.push_str(line);
             if contains_unquoted_close_bracket(line) {
-                *cfg.list_mut(key) = parse_toml_string_list(&array_buf);
+                let target = match arr_section {
+                    PyprojectSection::ToolPytest => &mut toml_cfg,
+                    PyprojectSection::IniOptions => &mut ini_cfg,
+                    PyprojectSection::None => unreachable!(),
+                };
+                *target.list_mut(key) = parse_toml_string_list(&array_buf);
                 active_array_key = None;
                 array_buf.clear();
             }
@@ -357,11 +373,15 @@ pub fn parse_pyproject_pytest_config(content: &str) -> PytestConfig {
 
         if line.starts_with('[') && line.ends_with(']') {
             let header = line[1..line.len() - 1].trim();
-            in_section = header == "tool.pytest.ini_options";
+            section = match header {
+                "tool.pytest" => PyprojectSection::ToolPytest,
+                "tool.pytest.ini_options" => PyprojectSection::IniOptions,
+                _ => PyprojectSection::None,
+            };
             continue;
         }
 
-        if !in_section {
+        if section == PyprojectSection::None {
             continue;
         }
 
@@ -372,21 +392,31 @@ pub fn parse_pyproject_pytest_config(content: &str) -> PytestConfig {
             continue;
         };
         let val = v.trim();
+        let target = match section {
+            PyprojectSection::ToolPytest => &mut toml_cfg,
+            PyprojectSection::IniOptions => &mut ini_cfg,
+            PyprojectSection::None => unreachable!(),
+        };
         if val.starts_with('[') {
             if contains_unquoted_close_bracket(val) {
-                *cfg.list_mut(key) = parse_toml_string_list(val);
+                *target.list_mut(key) = parse_toml_string_list(val);
             } else {
-                active_array_key = Some(key);
+                active_array_key = Some((section, key));
                 array_buf.clear();
                 array_buf.push_str(val);
             }
         } else {
             let unquoted = val.trim_matches(|c| c == '"' || c == '\'');
-            *cfg.list_mut(key) = unquoted.split_whitespace().map(String::from).collect();
+            *target.list_mut(key) = unquoted.split_whitespace().map(String::from).collect();
         }
     }
 
-    cfg
+    // Pytest 9's native [tool.pytest] table takes precedence over legacy [tool.pytest.ini_options].
+    if !toml_cfg.is_empty() {
+        toml_cfg
+    } else {
+        ini_cfg
+    }
 }
 
 pub fn parse_ini_pytest_config(content: &str, section_name: &str) -> PytestConfig {
@@ -519,6 +549,49 @@ norecursedirs = ["examples", "build*"]
         let cfg = parse_pyproject_pytest_config(toml);
         assert_eq!(cfg.testpaths, vec!["tests", "integration_tests"]);
         assert_eq!(cfg.norecursedirs, vec!["examples", "build*"]);
+    }
+
+    #[test]
+    fn parse_pyproject_pytest_config_should_support_native_tool_pytest_table() {
+        let toml = r#"
+[tool.pytest]
+strict = true
+testpaths = [
+    "tests",
+    "unit_tests",
+]
+norecursedirs = ["benchmarks", "dist*"]
+addopts = ["-ra", "--import-mode=importlib"]
+"#;
+        let cfg = parse_pyproject_pytest_config(toml);
+        assert_eq!(cfg.testpaths, vec!["tests", "unit_tests"]);
+        assert_eq!(cfg.norecursedirs, vec!["benchmarks", "dist*"]);
+    }
+
+    #[test]
+    fn parse_pyproject_pytest_config_should_prefer_tool_pytest_over_ini_options() {
+        let toml = r#"
+[tool.pytest.ini_options]
+testpaths = ["legacy_tests"]
+norecursedirs = ["legacy_skip"]
+
+[tool.pytest]
+testpaths = ["tests"]
+"#;
+        let cfg = parse_pyproject_pytest_config(toml);
+        assert_eq!(cfg.testpaths, vec!["tests"]);
+        assert!(cfg.norecursedirs.is_empty());
+
+        // When [tool.pytest] has no testpaths/norecursedirs, fall back to [tool.pytest.ini_options].
+        let fallback_toml = r#"
+[tool.pytest]
+strict = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+"#;
+        let fallback_cfg = parse_pyproject_pytest_config(fallback_toml);
+        assert_eq!(fallback_cfg.testpaths, vec!["tests"]);
     }
 
     #[test]

@@ -21,6 +21,7 @@ use crate::scheduler::WorkQueue;
 /// over a line-delimited control protocol on duplicated stdio descriptors.
 const WORKER_SCRIPT: &str = r#"import json
 import os
+from pathlib import Path
 import sys
 import time
 
@@ -64,6 +65,77 @@ def _split_nodeid(nodeid):
     return norm_file, f"{norm_file}::{base}"
 
 
+def _is_subtest_report(report) -> bool:
+    return type(report).__name__ in ("SubtestReport", "SubTestReport")
+
+
+def _filter_ignored_args(session) -> None:
+    config = getattr(session, "config", None)
+    if config is None:
+        return
+    try:
+        if config.getoption("pyargs", False):
+            return
+    except Exception:
+        pass
+    args = getattr(config, "args", None)
+    if not args:
+        return
+    rootpath = getattr(config, "rootpath", None)
+    inv_params = getattr(config, "invocation_params", None)
+    inv_dir = getattr(inv_params, "dir", None) if inv_params is not None else None
+    if rootpath is None or inv_dir is None:
+        return
+
+    root = Path(os.path.abspath(str(rootpath)))
+    base_dir = Path(os.path.abspath(str(inv_dir)))
+    ignore_cache = {}
+    kept = []
+
+    for arg in args:
+        raw_path = arg.split("::", 1)[0]
+        cand = Path(os.path.abspath(os.path.join(str(base_dir), raw_path)))
+        if not cand.exists():
+            kept.append(arg)
+            continue
+
+        try:
+            rel = os.path.relpath(str(cand), str(root))
+        except ValueError:
+            chain = [cand]
+        else:
+            if rel == "." or rel.startswith("..") or os.path.isabs(rel):
+                chain = [cand]
+            else:
+                chain = []
+                cur = root
+                for part in Path(rel).parts:
+                    cur = cur / part
+                    chain.append(cur)
+
+        ignored = False
+        for p in chain:
+            cached = ignore_cache.get(p)
+            if cached is None:
+                try:
+                    ihook = session.gethookproxy(p.parent)
+                    cached = bool(
+                        ihook.pytest_ignore_collect(collection_path=p, config=config)
+                    )
+                except Exception:
+                    # Let pytest's normal collection surface any conftest import error.
+                    cached = False
+                ignore_cache[p] = cached
+            if cached:
+                ignored = True
+                break
+        if not ignored:
+            kept.append(arg)
+
+    if len(kept) != len(args):
+        config.args[:] = kept
+
+
 class _TimingPlugin:
     def __init__(self, record_timings: bool) -> None:
         self.entered = False
@@ -77,6 +149,7 @@ class _TimingPlugin:
             "xpassed": 0,
             "deselected": 0,
             "rerun": 0,
+            "subtests_passed": 0,
         }
         self.file_durations = {}
         self.test_durations = {}
@@ -88,6 +161,7 @@ class _TimingPlugin:
 
     def pytest_sessionstart(self, session) -> None:
         self.entered = True
+        _filter_ignored_args(session)
         self._collect_start = time.monotonic()
 
     def pytest_collection_finish(self, session) -> None:
@@ -106,8 +180,9 @@ class _TimingPlugin:
         when = getattr(report, "when", None)
         outcome = getattr(report, "outcome", None)
         has_xfail = hasattr(report, "wasxfail")
+        is_subtest = _is_subtest_report(report)
 
-        if self.record_timings:
+        if self.record_timings and not is_subtest:
             raw_dur = getattr(report, "duration", 0.0)
             try:
                 dur = float(raw_dur)
@@ -124,7 +199,12 @@ class _TimingPlugin:
             if outcome == "rerun":
                 self.counts["rerun"] += 1
             elif outcome == "passed":
-                self.counts["xpassed" if has_xfail else "passed"] += 1
+                if has_xfail:
+                    self.counts["xpassed"] += 1
+                elif is_subtest:
+                    self.counts["subtests_passed"] += 1
+                else:
+                    self.counts["passed"] += 1
             elif outcome == "failed":
                 self.counts["failed"] += 1
             elif outcome == "skipped":
@@ -187,7 +267,8 @@ def _open_or_reset_fd(path: str, cached_path, cached_fd: int):
         return cached_path, cached_fd
     if cached_fd >= 0:
         os.close(cached_fd)
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o666)
+    flags = os.O_RDWR | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags, 0o666)
     return path, fd
 
 
@@ -208,8 +289,12 @@ def _main() -> None:
     # (closefd=False) so modules that cache stream references at import time (such as
     # logging.StreamHandler) never hold a closed file handle across work units.
     persistent_in = open(0, "r", encoding="utf-8", closefd=False)
-    persistent_out = open(1, "w", encoding="utf-8", errors="replace", closefd=False)
-    persistent_err = open(2, "w", encoding="utf-8", errors="replace", closefd=False)
+    persistent_out = open(
+        1, "w", encoding="utf-8", errors="replace", newline="\n", closefd=False
+    )
+    persistent_err = open(
+        2, "w", encoding="utf-8", errors="replace", newline="\n", closefd=False
+    )
     sys.stdin = persistent_in
     sys.__stdin__ = persistent_in
     sys.stdout = persistent_out
@@ -259,9 +344,13 @@ def _main() -> None:
             os.chdir(initial_cwd)
 
             if persistent_out.closed:
-                persistent_out = open(1, "w", encoding="utf-8", errors="replace", closefd=False)
+                persistent_out = open(
+                    1, "w", encoding="utf-8", errors="replace", newline="\n", closefd=False
+                )
             if persistent_err.closed:
-                persistent_err = open(2, "w", encoding="utf-8", errors="replace", closefd=False)
+                persistent_err = open(
+                    2, "w", encoding="utf-8", errors="replace", newline="\n", closefd=False
+                )
 
             cached_out_path, cached_out_fd = _open_or_reset_fd(
                 out_path, cached_out_path, cached_out_fd
@@ -1600,11 +1689,18 @@ pub(crate) struct TimingPayload {
     pub test_durations: BTreeMap<String, f64>,
 }
 
+fn normalize_worker_newlines(content: String) -> String {
+    if !content.contains("\r\n") {
+        return content;
+    }
+    content.replace("\r\r\n", "\n").replace("\r\n", "\n")
+}
+
 fn read_worker_output(path: &Path, known_bytes: Option<u64>) -> Option<String> {
     if known_bytes == Some(0) {
         return None;
     }
-    fs::read_to_string(path).ok()
+    fs::read_to_string(path).ok().map(normalize_worker_newlines)
 }
 
 /// Parsed response from a persistent worker's `DONE` protocol line.
@@ -1762,6 +1858,7 @@ fn parse_counts_object(parser: &mut FlatJsonParser<'_>) -> Option<TestCounts> {
             "xpassed" => counts.xpassed = val,
             "deselected" => counts.deselected = val,
             "rerun" => counts.rerun = val,
+            "subtests_passed" => counts.subtests_passed = val,
             _ => {}
         }
         parser.skip_ws();
@@ -1968,7 +2065,7 @@ mod tests {
         assert!(parse_done_line("DONE abc 0.1").is_none());
 
         let with_json = parse_done_line(
-            r#"DONE 0 0.500000 {"c":{"passed":3,"failed":1,"errors":0,"skipped":2,"xfailed":1,"xpassed":0,"deselected":4,"rerun":1},"f":{"tests/a.py":0.25},"t":{"tests/a.py::test_one":0.15,"tests/a.py::test_two":0.10},"collect":0.08}"#,
+            r#"DONE 0 0.500000 {"c":{"passed":3,"failed":1,"errors":0,"skipped":2,"xfailed":1,"xpassed":0,"deselected":4,"rerun":1,"subtests_passed":12},"f":{"tests/a.py":0.25},"t":{"tests/a.py::test_one":0.15,"tests/a.py::test_two":0.10},"collect":0.08}"#,
         )
         .expect("DONE with json");
         assert_eq!(with_json.exit_code, 0);
@@ -1984,6 +2081,7 @@ mod tests {
                 xpassed: 0,
                 deselected: 4,
                 rerun: 1,
+                subtests_passed: 12,
             })
         );
         assert_eq!(with_json.file_durations.get("tests/a.py"), Some(&0.25));
@@ -2016,6 +2114,13 @@ mod tests {
         assert_eq!(
             read_worker_output(&nonempty, None).as_deref(),
             Some("hello")
+        );
+
+        let crlf_file = tmp.path().join("crlf.txt");
+        fs::write(&crlf_file, "line1\r\r\nline2\r\nline3\n").expect("write crlf.txt");
+        assert_eq!(
+            read_worker_output(&crlf_file, None).as_deref(),
+            Some("line1\nline2\nline3\n")
         );
     }
 }

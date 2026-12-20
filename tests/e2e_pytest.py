@@ -180,7 +180,7 @@ def main() -> None:
         setup_sample_repo(repo)
 
         # 1. Parallel run + serial lane + aggregated summary + timing cache + merged JUnit XML
-        print("[1/10] Parallel run, serial lane, summary counts, cache, merged JUnit XML...")
+        print("[1/11] Parallel run, serial lane, summary counts, cache, merged JUnit XML...")
         res = run_cmd(
             [
                 str(binary),
@@ -232,7 +232,7 @@ def main() -> None:
         assert len(root.findall("testsuite")) >= 2
 
         # 2. Forwarded --junitxml after `--` should also merge cleanly
-        print("[2/10] Forwarded --junitxml after `--`...")
+        print("[2/11] Forwarded --junitxml after `--`...")
         res_fwd = run_cmd(
             [
                 str(binary),
@@ -250,7 +250,7 @@ def main() -> None:
         assert int(fwd_tree.getroot().attrib["tests"]) == 8
 
         # 3. [tool.fast-pytest] project config in pyproject.toml
-        print("[3/10] [tool.fast-pytest] config in pyproject.toml...")
+        print("[3/11] [tool.fast-pytest] config in pyproject.toml...")
         write_file(
             repo / "tests" / "test_pattern_serial.py",
             """import os
@@ -302,7 +302,7 @@ jobs = 2
         run_cmd(["git", "checkout", "--", "pyproject.toml"], repo)
 
         # 4. --changed mode (Python import graph + non-Python data file)
-        print("[4/10] --changed mode (Python import + data file)...")
+        print("[4/11] --changed mode (Python import + data file)...")
         write_file(
             repo / "pkg" / "math_ops.py",
             """def add(a: int, b: int) -> int:
@@ -331,7 +331,7 @@ def unused_branch(x: int) -> int:
         run_cmd(["git", "checkout", "--", "data/sample.json"], repo)
 
         # 5. Exit code 5 when no tests collected
-        print("[5/10] Exit code 5 when -k selects nothing...")
+        print("[5/11] Exit code 5 when -k selects nothing...")
         res_empty = run_cmd(
             [
                 str(binary),
@@ -352,7 +352,7 @@ def unused_branch(x: int) -> int:
         assert "NO TESTS COLLECTED" in res_empty.stdout, res_empty.stdout
 
         # 6. Cross-shard fail-fast (-x) cancels slow sibling shard and skips serial lane
-        print("[6/10] Cross-shard fail-fast (-x)...")
+        print("[6/11] Cross-shard fail-fast (-x)...")
         ff_repo = tmp_dir / "failfast-repo"
         ff_repo.mkdir()
         write_file(
@@ -399,7 +399,7 @@ def test_serial_skipped():
             and importlib.util.find_spec("coverage") is not None
         )
         if has_pytest_cov:
-            print("[7/10] Coverage isolation & combining (--cov)...")
+            print("[7/11] Coverage isolation & combining (--cov)...")
             res_cov = run_cmd(
                 [
                     str(binary),
@@ -439,11 +439,11 @@ def test_serial_skipped():
                 f"expected exit code 1 for --cov-fail-under=100, got {res_cov_fail.returncode}"
             )
         else:
-            print("[7/10] Skipping --cov E2E test (pytest-cov not installed in this Python)")
+            print("[7/11] Skipping --cov E2E test (pytest-cov not installed in this Python)")
 
         # 8. Slow outlier file splitting (per-test cache, parametrized tests,
         #    class methods, module-fixture & serial safety fallbacks, newly added test fallback)
-        print("[8/10] Slow outlier file splitting & safety guardrails...")
+        print("[8/11] Slow outlier file splitting & safety guardrails...")
         split_repo = tmp_dir / "split-repo"
         split_repo.mkdir()
         write_file(
@@ -609,7 +609,7 @@ def test_serial_2():
 
         # 9. Dynamic work-stealing with persistent warm workers, stale-cache speedup,
         #    dynamic fail-fast, and --static fallback
-        print("[9/10] Dynamic work-stealing, warm worker reuse, fail-fast, and --static fallback...")
+        print("[9/11] Dynamic work-stealing, warm worker reuse, fail-fast, and --static fallback...")
         dyn_repo = tmp_dir / "dynamic-repo"
         dyn_repo.mkdir()
         write_file(
@@ -852,7 +852,7 @@ def test_queued():
 
         # Live-display GUI guard serializes Qt test files (preventing focus conflicts &
         # outlier splitting) unless QT_QPA_PLATFORM is set to a headless backend.
-        print("[10/10] Live-display GUI auto-serialization and offscreen bypass...")
+        print("[10/11] Live-display GUI auto-serialization and offscreen bypass...")
         gui_repo = tmp_dir / "gui-repo"
         gui_repo.mkdir()
         write_file(
@@ -965,6 +965,137 @@ def test_popup_two():
         )
         assert "grouped" not in res_gui_offscreen.stdout, res_gui_offscreen.stdout
         assert "gui (" not in res_gui_offscreen.stdout, res_gui_offscreen.stdout
+
+        print("[11/11] [tool.pytest], conftest collect_ignore, pytest 9 subtests, and worker newlines...")
+        compat_repo = tmp_dir / "compat-repo"
+        write_file(
+            compat_repo / "pyproject.toml",
+            """[tool.pytest]
+testpaths = ["tests"]
+""",
+        )
+        write_file(
+            compat_repo / "benchmarks" / "test_bench.py",
+            "raise RuntimeError('benchmarks should be excluded by [tool.pytest] testpaths')\n",
+        )
+        write_file(
+            compat_repo / "tests" / "conftest.py",
+            """collect_ignore = ["test_ignored.py", "ignored_dir"]
+collect_ignore_glob = ["test_glob_*.py"]
+""",
+        )
+        write_file(
+            compat_repo / "tests" / "test_ignored.py",
+            "raise RuntimeError('test_ignored.py must be ignored by conftest.py')\n",
+        )
+        write_file(
+            compat_repo / "tests" / "test_glob_skip.py",
+            "raise RuntimeError('test_glob_skip.py must be ignored by collect_ignore_glob')\n",
+        )
+        write_file(
+            compat_repo / "tests" / "ignored_dir" / "test_nested.py",
+            "raise RuntimeError('ignored_dir must be ignored by collect_ignore')\n",
+        )
+        for idx in range(3):
+            write_file(
+                compat_repo / "tests" / f"test_ok_{idx}.py",
+                f"def test_ok_{idx}():\n    assert True\n",
+            )
+
+        res_compat_dry = run_cmd(
+            [str(binary), "--dry-run", "--pytest", pytest_override],
+            compat_repo,
+        )
+        assert "test_bench.py" not in res_compat_dry.stdout, res_compat_dry.stdout
+
+        for sched in ("dynamic", "static"):
+            res_compat = run_cmd(
+                [
+                    str(binary),
+                    "-j",
+                    "2",
+                    "--scheduler",
+                    sched,
+                    "--no-cache",
+                    "--pytest",
+                    pytest_override,
+                ],
+                compat_repo,
+            )
+            assert "PASSED (3 passed)" in res_compat.stdout, (sched, res_compat.stdout)
+
+        # Verify pytest 9 native subtests are counted separately from passed tests.
+        import pytest as _pytest_mod
+
+        pytest_major = int(_pytest_mod.__version__.split(".", 1)[0])
+        if pytest_major >= 9:
+            subtest_repo = tmp_dir / "subtest-repo"
+            write_file(
+                subtest_repo / "tests" / "test_sub_a.py",
+                """def test_sub_a(subtests):
+    for i in range(4):
+        with subtests.test(i=i):
+            assert i >= 0
+""",
+            )
+            write_file(
+                subtest_repo / "tests" / "test_sub_b.py",
+                """def test_sub_b(subtests):
+    for i in range(2):
+        with subtests.test(i=i):
+            assert i >= 0
+""",
+            )
+            for sched in ("dynamic", "static"):
+                res_sub = run_cmd(
+                    [
+                        str(binary),
+                        "-j",
+                        "2",
+                        "--scheduler",
+                        sched,
+                        "--no-cache",
+                        "--pytest",
+                        pytest_override,
+                    ],
+                    subtest_repo,
+                )
+                assert "PASSED (2 passed, 6 subtests passed)" in res_sub.stdout, (
+                    sched,
+                    res_sub.stdout,
+                )
+
+        # Verify dynamic worker failure output has single-spaced lines (no double CRLF).
+        crlf_repo = tmp_dir / "crlf-repo"
+        write_file(
+            crlf_repo / "tests" / "test_fail.py",
+            "def test_fail():\n    assert False\n",
+        )
+        for idx in range(2):
+            write_file(
+                crlf_repo / "tests" / f"test_pass_{idx}.py",
+                f"def test_pass_{idx}():\n    assert True\n",
+            )
+        raw_fail = subprocess.run(
+            [
+                str(binary),
+                "-j",
+                "1",
+                "--scheduler",
+                "dynamic",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+            ],
+            cwd=str(crlf_repo),
+            capture_output=True,
+        )
+        assert raw_fail.returncode == 1, raw_fail.returncode
+        assert b"\r\r\n" not in raw_fail.stdout, repr(raw_fail.stdout[:400])
+        decoded_fail = raw_fail.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n")
+        assert "=== test session starts ===" in decoded_fail, decoded_fail
+        assert "\n\nplatform " not in decoded_fail, repr(decoded_fail[:400])
+        assert "\n\nrootdir: " not in decoded_fail, repr(decoded_fail[:400])
 
         print("All E2E tests passed!")
     finally:
