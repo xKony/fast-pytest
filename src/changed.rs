@@ -5,10 +5,10 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::discovery::{
-    analyze_conftest, analyze_python_test_metadata, discover_test_files_with_config,
+    analyze_conftest, analyze_python_source, discover_test_files_with_config,
     find_nearest_conftest, has_ancestor_in, is_test_filename, map_maybe_parallel,
     normalize_rel_path, read_python_source, resolve_walk_roots, walk_files, wildcard_match,
-    ConftestIgnoreRules, TestFile, PARALLEL_READ_THRESHOLD,
+    ConftestIgnoreRules, ConftestMetadata, TestFile, PARALLEL_READ_THRESHOLD,
 };
 use crate::imports::{expand_affinity_and_gui_imports, extract_import_targets, ModulePath};
 use crate::pytest_config::load_pytest_config_with_cached_pyproject;
@@ -118,49 +118,33 @@ pub fn discover_changed_tests_with_cached_pyproject(
         key: String,
         path: PathBuf,
         is_test_in_scope: bool,
+        conftest_dir: Option<String>,
+    }
+
+    struct TestMetadata {
+        is_serial: bool,
+        test_nodes: BTreeSet<String>,
+        split_safe: bool,
     }
 
     let mut interner = FileInterner::default();
     let mut target_to_importers: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut conftest_dirs: BTreeSet<String> = BTreeSet::new();
-    let mut conftest_paths: HashMap<String, PathBuf> = HashMap::new();
+    let mut conftest_meta_by_dir: HashMap<String, ConftestMetadata> = HashMap::new();
     let mut candidates: Vec<PyCandidate> = Vec::new();
 
-    let mut unique_exts: Vec<String> = Vec::new();
-    let mut ext_to_idx: HashMap<String, usize> = HashMap::new();
-    let mut changed_data_files: Vec<ChangedDataFile> = Vec::new();
-    for f in &changed_files {
-        if let Some(mut df) = ChangedDataFile::from_changed_path(f) {
-            if let Some(ext) = &df.ext {
-                let idx = if let Some(&idx) = ext_to_idx.get(ext) {
-                    idx
-                } else {
-                    let idx = unique_exts.len();
-                    unique_exts.push(ext.clone());
-                    ext_to_idx.insert(ext.clone(), idx);
-                    idx
-                };
-                df.ext_idx = Some(idx);
-            }
-            changed_data_files.push(df);
-        }
-    }
-    let mut data_direct_matches: Vec<Vec<usize>> = vec![Vec::new(); changed_data_files.len()];
-    let mut data_dir_matches: Vec<Vec<usize>> = vec![Vec::new(); changed_data_files.len()];
-    let has_direct_match: Vec<AtomicBool> = (0..changed_data_files.len())
-        .map(|_| AtomicBool::new(false))
-        .collect();
+    let data_matcher = ChangedDataMatcher::from_changed_files(&changed_files);
+    let mut data_direct_matches: Vec<Vec<usize>> = vec![Vec::new(); data_matcher.len()];
+    let mut data_dir_matches: Vec<Vec<usize>> = vec![Vec::new(); data_matcher.len()];
 
     walk_files(root, &pytest_cfg.norecursedirs, &mut |path, name| {
-        let is_conftest = name == "conftest.py";
-        if is_conftest {
+        let mut conftest_dir = None;
+        if name == "conftest.py" {
             if let Some(dir) = path.parent() {
                 if let Ok(rel_dir) = dir.strip_prefix(root) {
                     let norm_dir = normalize_rel_path(rel_dir);
                     conftest_dirs.insert(norm_dir.clone());
-                    conftest_paths
-                        .entry(norm_dir)
-                        .or_insert_with(|| path.to_path_buf());
+                    conftest_dir = Some(norm_dir);
                 }
             }
         }
@@ -178,58 +162,61 @@ pub fn discover_changed_tests_with_cached_pyproject(
             key,
             path: path.to_path_buf(),
             is_test_in_scope: is_explicit_file || in_dir_scope,
+            conftest_dir,
         });
     })?;
 
-    // Phase 1: repo-wide pass extracts only import targets and matches changed data files.
-    // Split/serial/fixture analysis and transitive affinity expansion run in Phase 2 exclusively
-    // for the selected affected tests.
+    // Phase 1: single repo-wide pass reads every `.py` file once to extract import targets,
+    // fuse `conftest.py` metadata, fuse test metadata for in-scope test files, and match
+    // changed data files in O(|src|) time via grouped/indexed lookup.
     let analyzed = map_maybe_parallel(&candidates, PARALLEL_READ_THRESHOLD, |cand| {
         let src = read_python_source(&cand.path)?;
-        let import_targets = extract_import_targets(&src, &cand.key);
+        let (import_targets, test_meta) = if cand.is_test_in_scope {
+            let pattern_serial = serial_patterns
+                .iter()
+                .any(|pat| wildcard_match(pat, &cand.key));
+            let analysis = analyze_python_source(&src, &cand.key, pattern_serial);
+            (
+                analysis.import_targets,
+                Some(TestMetadata {
+                    is_serial: analysis.is_serial,
+                    test_nodes: analysis.test_nodes,
+                    split_safe: analysis.split_safe,
+                }),
+            )
+        } else {
+            (extract_import_targets(&src, &cand.key), None)
+        };
+        let conftest_meta = cand.conftest_dir.as_ref().map(|_| analyze_conftest(&src));
 
         let mut direct_hits = Vec::new();
         let mut dir_hits = Vec::new();
-        if !changed_data_files.is_empty() {
-            let mut ext_present: Vec<Option<bool>> = vec![None; unique_exts.len()];
-            let mut has_dir_scan: Option<bool> = None;
-
-            for (idx, data_file) in changed_data_files.iter().enumerate() {
-                let has_ext_in_src = match data_file.ext_idx {
-                    Some(i) => *ext_present[i].get_or_insert_with(|| src.contains(&unique_exts[i])),
-                    None => false,
-                };
-                let can_match_direct = data_file.ext_idx.is_none() || has_ext_in_src;
-                if can_match_direct && data_file.matches_direct_with_ext(&src, has_ext_in_src) {
-                    has_direct_match[idx].store(true, Ordering::Relaxed);
-                    direct_hits.push(idx);
-                } else if !has_direct_match[idx].load(Ordering::Relaxed)
-                    && data_file.parent_dir_name.is_some()
-                    && (has_ext_in_src
-                        || *has_dir_scan.get_or_insert_with(|| {
-                            DIR_SCAN_MARKERS.iter().any(|m| src.contains(m))
-                        }))
-                    && data_file.matches_parent_dir_token(&src)
-                {
-                    dir_hits.push(idx);
-                }
-            }
+        if !data_matcher.is_empty() {
+            data_matcher.match_source(&src, &mut direct_hits, &mut dir_hits);
         }
 
-        Ok::<_, String>((import_targets, direct_hits, dir_hits))
+        Ok::<_, String>((
+            import_targets,
+            test_meta,
+            conftest_meta,
+            direct_hits,
+            dir_hits,
+        ))
     });
 
     let mut all_test_ids: Vec<usize> = Vec::new();
-    let mut test_files: HashMap<usize, (PathBuf, Rc<BTreeSet<String>>)> = HashMap::new();
+    let mut test_files: HashMap<usize, (TestMetadata, Rc<BTreeSet<String>>)> = HashMap::new();
     let mut module_imports: HashMap<String, (u8, Rc<BTreeSet<String>>)> = HashMap::new();
     for (cand, entry) in candidates.into_iter().zip(analyzed) {
-        let (import_targets, direct_hits, dir_hits) = entry?;
-        let is_test_in_scope = cand.is_test_in_scope;
-        let path = cand.path;
+        let (import_targets, test_meta, conftest_meta, direct_hits, dir_hits) = entry?;
         let imports_rc = Rc::new(import_targets);
         let mod_rank = module_precedence(&cand.key);
         let canonical_mod = ModulePath::from_file_key(&cand.key).map(|m| m.canonical());
         let file_id = interner.intern(cand.key);
+
+        if let (Some(norm_dir), Some(meta)) = (cand.conftest_dir, conftest_meta) {
+            conftest_meta_by_dir.entry(norm_dir).or_insert(meta);
+        }
 
         for target in imports_rc.iter() {
             if let Some(importers) = target_to_importers.get_mut(target) {
@@ -262,13 +249,15 @@ pub fn discover_changed_tests_with_cached_pyproject(
             }
         }
 
-        if is_test_in_scope && test_files.insert(file_id, (path, imports_rc)).is_none() {
-            all_test_ids.push(file_id);
+        if let Some(meta) = test_meta {
+            if test_files.insert(file_id, (meta, imports_rc)).is_none() {
+                all_test_ids.push(file_id);
+            }
         }
     }
 
     let mut extra_affected_ids: Vec<usize> = Vec::new();
-    for idx in 0..changed_data_files.len() {
+    for idx in 0..data_matcher.len() {
         if !data_direct_matches[idx].is_empty() {
             extra_affected_ids.extend_from_slice(&data_direct_matches[idx]);
         } else {
@@ -293,87 +282,53 @@ pub fn discover_changed_tests_with_cached_pyproject(
         .collect();
     selected_ids.sort_by(|a, b| interner.key(*a).cmp(interner.key(*b)));
 
-    let mut selected_entries: Vec<(String, PathBuf)> = Vec::with_capacity(selected_ids.len());
-    let mut selected_imports: Vec<Rc<BTreeSet<String>>> = Vec::with_capacity(selected_ids.len());
-    for id in selected_ids {
-        if let Some((path, imports)) = test_files.remove(&id) {
-            selected_entries.push((interner.key(id).to_string(), path));
-            selected_imports.push(imports);
-        }
-    }
-
-    // Phase 2: check only ancestor conftests of selected tests for split-blocking scopes.
-    let mut ancestor_conftests: Vec<(String, PathBuf)> = Vec::new();
+    // Phase 2: reuse Phase 1 conftest and test metadata with zero disk re-reads or re-lexing.
+    let mut blocked_conftest_dirs: BTreeSet<String> = BTreeSet::new();
+    let mut ignore_rules = ConftestIgnoreRules::default();
     let mut checked_dirs: HashSet<String> = HashSet::new();
-    for (key, _) in &selected_entries {
+    for &id in &selected_ids {
+        let key = interner.key(id);
         let mut cursor = Path::new(key).parent();
         while let Some(dir) = cursor {
             let norm_dir = normalize_rel_path(dir);
             if !checked_dirs.insert(norm_dir.clone()) {
                 break;
             }
-            if let Some(path) = conftest_paths.get(&norm_dir) {
-                ancestor_conftests.push((norm_dir, path.clone()));
+            if let Some(meta) = conftest_meta_by_dir.get(&norm_dir) {
+                if meta.blocks_splitting {
+                    blocked_conftest_dirs.insert(norm_dir.clone());
+                }
+                ignore_rules.push(&norm_dir, &meta.collect_ignore, &meta.collect_ignore_glob);
             }
             cursor = dir.parent();
         }
     }
 
-    let conftest_checks = map_maybe_parallel(
-        &ancestor_conftests,
-        PARALLEL_READ_THRESHOLD,
-        |(norm_dir, path)| {
-            let src = read_python_source(path)?;
-            Ok::<_, String>((norm_dir.as_str(), analyze_conftest(&src)))
-        },
-    );
-    let mut blocked_conftest_dirs: BTreeSet<String> = BTreeSet::new();
-    let mut ignore_rules = ConftestIgnoreRules::default();
-    for entry in conftest_checks {
-        let (norm_dir, meta) = entry?;
-        if meta.blocks_splitting {
-            blocked_conftest_dirs.insert(norm_dir.to_string());
+    let mut results = Vec::with_capacity(selected_ids.len());
+    for id in selected_ids {
+        let key = interner.key(id);
+        if ignore_rules.is_ignored(key) {
+            continue;
         }
-        ignore_rules.push(norm_dir, &meta.collect_ignore, &meta.collect_ignore_glob);
-    }
-
-    let (selected_entries, selected_imports): (Vec<_>, Vec<_>) = selected_entries
-        .into_iter()
-        .zip(selected_imports)
-        .filter(|((key, _), _)| !ignore_rules.is_ignored(key))
-        .unzip();
-
-    // Reuse Phase 1 import targets and local module graph so Phase 2 skips re-parsing
-    // imports and performs zero directory re-walks or local-module disk reads.
-    let selected_analyzed =
-        map_maybe_parallel(&selected_entries, PARALLEL_READ_THRESHOLD, |(key, path)| {
-            let src = read_python_source(path)?;
-            let pattern_serial = serial_patterns.iter().any(|pat| wildcard_match(pat, key));
-            let analysis = analyze_python_test_metadata(&src, key, pattern_serial);
-            let conftest_dir = find_nearest_conftest(key, &conftest_dirs);
-            let split_safe = analysis.split_safe && !has_ancestor_in(key, &blocked_conftest_dirs);
-            Ok::<_, String>(TestFile {
-                key: key.clone(),
-                affinity_imports: BTreeSet::new(),
-                gui_imports: BTreeSet::new(),
-                is_gui_serial: false,
-                conftest_dir,
-                is_serial: analysis.is_serial,
-                test_nodes: analysis.test_nodes,
-                split_safe,
-            })
-        });
-
-    let mut results = Vec::with_capacity(selected_analyzed.len());
-    for (entry, import_targets) in selected_analyzed.into_iter().zip(selected_imports) {
-        let mut test = entry?;
+        let Some((meta, import_targets)) = test_files.remove(&id) else {
+            continue;
+        };
+        let conftest_dir = find_nearest_conftest(key, &conftest_dirs);
+        let split_safe = meta.split_safe && !has_ancestor_in(key, &blocked_conftest_dirs);
         let (affinity_imports, gui_imports) =
             expand_affinity_and_gui_imports(&import_targets, |target| {
                 module_imports.get(target).map(|(_, rc)| Rc::clone(rc))
             });
-        test.affinity_imports = affinity_imports;
-        test.gui_imports = gui_imports;
-        results.push(test);
+        results.push(TestFile {
+            key: key.to_string(),
+            affinity_imports,
+            gui_imports,
+            is_gui_serial: false,
+            conftest_dir,
+            is_serial: meta.is_serial,
+            test_nodes: meta.test_nodes,
+            split_safe,
+        });
     }
 
     Ok(results)
@@ -670,12 +625,437 @@ const DIR_SCAN_MARKERS: &[&str] = &[
     "glob(", "rglob(", "iterdir(", "listdir(", "scandir(", "os.walk(",
 ];
 
+/// Threshold above which multi-pattern hash scanning replaces per-item substring checks.
+const LINEAR_SCAN_THRESHOLD: usize = 8;
+
+/// Grouped, indexed matcher for changed non-Python data/fixture/reference files.
+///
+/// Groups entries by extension and unique parent directory and indexes ASCII word stems,
+/// template prefixes, and directory tokens so scanning stays `O(|src|)` even when hundreds
+/// of non-Python files change in a single branch.
+struct ChangedDataMatcher {
+    count: usize,
+    has_direct_match: Vec<AtomicBool>,
+    ext_groups: Vec<ExtGroup>,
+    extensionless: Vec<ExtensionlessEntry>,
+    global_word_prefixes: HashMap<String, Vec<(usize, usize)>>,
+    min_global_prefix_len: usize,
+    max_global_prefix_len: usize,
+    dir_groups: Vec<DirGroup>,
+    dir_name_to_id: HashMap<Vec<u8>, usize>,
+    min_dir_len: usize,
+    max_dir_len: usize,
+    fallback_dir_ids: Vec<usize>,
+}
+
+struct ExtGroup {
+    ext: String,
+    stem_to_ids: HashMap<String, Vec<usize>>,
+    min_stem_len: usize,
+    max_stem_len: usize,
+    fallback_direct: Vec<(usize, String)>,
+    small_word_prefixes: Vec<(String, Vec<usize>)>,
+    has_large_word_prefixes: bool,
+    fallback_prefixes: Vec<(String, Vec<usize>)>,
+    dir_ids: Vec<usize>,
+}
+
+struct ExtensionlessEntry {
+    idx: usize,
+    file_name: String,
+    template_prefixes: Vec<String>,
+}
+
+struct DirGroup {
+    name: String,
+    members: Vec<(usize, Option<usize>)>,
+}
+
+impl ChangedDataMatcher {
+    fn from_changed_files(changed_files: &BTreeSet<String>) -> Self {
+        let mut ext_to_idx: HashMap<String, usize> = HashMap::new();
+        let mut ext_groups: Vec<ExtGroup> = Vec::new();
+        let mut ext_word_prefixes: Vec<HashMap<String, Vec<usize>>> = Vec::new();
+        let mut ext_fallback_prefixes: Vec<HashMap<String, Vec<usize>>> = Vec::new();
+        let mut ext_dir_seen: Vec<HashSet<usize>> = Vec::new();
+        let mut extensionless: Vec<ExtensionlessEntry> = Vec::new();
+
+        let mut dir_to_id: HashMap<String, usize> = HashMap::new();
+        let mut dir_groups: Vec<DirGroup> = Vec::new();
+        let mut dir_name_to_id: HashMap<Vec<u8>, usize> = HashMap::new();
+        let mut min_dir_len = usize::MAX;
+        let mut max_dir_len = 0;
+        let mut fallback_dir_ids: Vec<usize> = Vec::new();
+
+        let mut count = 0usize;
+
+        for changed in changed_files {
+            let Some(df) = ChangedDataFile::from_changed_path(changed) else {
+                continue;
+            };
+            let idx = count;
+            count += 1;
+
+            let ext_idx = df.ext.as_ref().map(|ext| {
+                if let Some(&i) = ext_to_idx.get(ext) {
+                    i
+                } else {
+                    let i = ext_groups.len();
+                    ext_to_idx.insert(ext.clone(), i);
+                    ext_groups.push(ExtGroup {
+                        ext: ext.clone(),
+                        stem_to_ids: HashMap::new(),
+                        min_stem_len: usize::MAX,
+                        max_stem_len: 0,
+                        fallback_direct: Vec::new(),
+                        small_word_prefixes: Vec::new(),
+                        has_large_word_prefixes: false,
+                        fallback_prefixes: Vec::new(),
+                        dir_ids: Vec::new(),
+                    });
+                    ext_word_prefixes.push(HashMap::new());
+                    ext_fallback_prefixes.push(HashMap::new());
+                    ext_dir_seen.push(HashSet::new());
+                    i
+                }
+            });
+
+            if let Some(dir_name) = df.parent_dir_name {
+                let dir_id = if let Some(&id) = dir_to_id.get(&dir_name) {
+                    id
+                } else {
+                    let id = dir_groups.len();
+                    if dir_name
+                        .bytes()
+                        .any(|b| matches!(b, b'\'' | b'"' | b'/' | b'\\'))
+                    {
+                        fallback_dir_ids.push(id);
+                    } else {
+                        min_dir_len = min_dir_len.min(dir_name.len());
+                        max_dir_len = max_dir_len.max(dir_name.len());
+                        dir_name_to_id.insert(dir_name.as_bytes().to_vec(), id);
+                    }
+                    dir_to_id.insert(dir_name.clone(), id);
+                    dir_groups.push(DirGroup {
+                        name: dir_name,
+                        members: Vec::new(),
+                    });
+                    id
+                };
+                dir_groups[dir_id].members.push((idx, ext_idx));
+                if let Some(i) = ext_idx {
+                    if ext_dir_seen[i].insert(dir_id) {
+                        ext_groups[i].dir_ids.push(dir_id);
+                    }
+                }
+            }
+
+            if let Some(i) = ext_idx {
+                let group = &mut ext_groups[i];
+                if let Some(stem) = df
+                    .file_name
+                    .strip_suffix(group.ext.as_str())
+                    .filter(|s| !s.is_empty() && s.bytes().all(is_filename_word_byte))
+                {
+                    group.min_stem_len = group.min_stem_len.min(stem.len());
+                    group.max_stem_len = group.max_stem_len.max(stem.len());
+                    group
+                        .stem_to_ids
+                        .entry(stem.to_string())
+                        .or_default()
+                        .push(idx);
+                } else {
+                    group.fallback_direct.push((idx, df.file_name));
+                }
+
+                for pfx in df.template_prefixes {
+                    if !pfx.is_empty() && pfx.bytes().all(is_filename_word_byte) {
+                        ext_word_prefixes[i].entry(pfx).or_default().push(idx);
+                    } else {
+                        ext_fallback_prefixes[i].entry(pfx).or_default().push(idx);
+                    }
+                }
+            } else {
+                extensionless.push(ExtensionlessEntry {
+                    idx,
+                    file_name: df.file_name,
+                    template_prefixes: df.template_prefixes,
+                });
+            }
+        }
+
+        let mut global_word_prefixes: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+        let mut min_global_prefix_len = usize::MAX;
+        let mut max_global_prefix_len = 0;
+
+        for (i, group) in ext_groups.iter_mut().enumerate() {
+            let word_map = std::mem::take(&mut ext_word_prefixes[i]);
+            if word_map.len() > LINEAR_SCAN_THRESHOLD {
+                group.has_large_word_prefixes = true;
+                for (pfx, ids) in word_map {
+                    min_global_prefix_len = min_global_prefix_len.min(pfx.len());
+                    max_global_prefix_len = max_global_prefix_len.max(pfx.len());
+                    let entry = global_word_prefixes.entry(pfx).or_default();
+                    for id in ids {
+                        entry.push((id, i));
+                    }
+                }
+            } else {
+                group.small_word_prefixes = word_map.into_iter().collect();
+            }
+            group.fallback_prefixes = std::mem::take(&mut ext_fallback_prefixes[i])
+                .into_iter()
+                .collect();
+        }
+
+        let has_direct_match = (0..count).map(|_| AtomicBool::new(false)).collect();
+
+        Self {
+            count,
+            has_direct_match,
+            ext_groups,
+            extensionless,
+            global_word_prefixes,
+            min_global_prefix_len,
+            max_global_prefix_len,
+            dir_groups,
+            dir_name_to_id,
+            min_dir_len,
+            max_dir_len,
+            fallback_dir_ids,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.count
+    }
+
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    fn mark_direct(&self, idx: usize, direct_hits: &mut Vec<usize>) {
+        self.has_direct_match[idx].store(true, Ordering::Relaxed);
+        direct_hits.push(idx);
+    }
+
+    fn dir_group_has_open_member(
+        &self,
+        dir_id: usize,
+        has_dir_scan: bool,
+        ext_present: &[bool],
+    ) -> bool {
+        self.dir_groups[dir_id]
+            .members
+            .iter()
+            .any(|&(idx, ext_idx)| {
+                !self.has_direct_match[idx].load(Ordering::Relaxed)
+                    && (has_dir_scan || ext_idx.is_some_and(|i| ext_present[i]))
+            })
+    }
+
+    fn emit_dir_hits(
+        &self,
+        dir_id: usize,
+        has_dir_scan: bool,
+        ext_present: &[bool],
+        dir_hits: &mut Vec<usize>,
+    ) {
+        for &(idx, ext_idx) in &self.dir_groups[dir_id].members {
+            if !self.has_direct_match[idx].load(Ordering::Relaxed)
+                && (has_dir_scan || ext_idx.is_some_and(|i| ext_present[i]))
+            {
+                dir_hits.push(idx);
+            }
+        }
+    }
+
+    fn match_source(&self, src: &str, direct_hits: &mut Vec<usize>, dir_hits: &mut Vec<usize>) {
+        let bytes = src.as_bytes();
+        let mut ext_present = vec![false; self.ext_groups.len()];
+        let mut any_ext_present = false;
+        let mut need_global_prefix_scan = false;
+
+        // 1. Extension-grouped direct matches (only scan extensions present in `src`).
+        for (i, group) in self.ext_groups.iter().enumerate() {
+            let Some(first_pos) = src.find(group.ext.as_str()) else {
+                continue;
+            };
+            ext_present[i] = true;
+            any_ext_present = true;
+
+            if !group.stem_to_ids.is_empty() {
+                let mut offset = first_pos;
+                while let Some(rel) = src[offset..].find(group.ext.as_str()) {
+                    let ext_start = offset + rel;
+                    let ext_end = ext_start + group.ext.len();
+                    let end_ok = ext_end == bytes.len()
+                        || !(is_filename_word_byte(bytes[ext_end]) || bytes[ext_end] == b'.');
+                    if end_ok {
+                        let mut s = ext_start;
+                        while s > 0 && is_filename_word_byte(bytes[s - 1]) {
+                            s -= 1;
+                        }
+                        let stem_len = ext_start - s;
+                        if stem_len >= group.min_stem_len && stem_len <= group.max_stem_len {
+                            if let Some(ids) = group.stem_to_ids.get(&src[s..ext_start]) {
+                                for &idx in ids {
+                                    self.mark_direct(idx, direct_hits);
+                                }
+                            }
+                        }
+                    }
+                    // `ext` starts with ASCII '.', so advancing by 1 byte preserves UTF-8 boundaries.
+                    offset = ext_start + 1;
+                }
+            }
+
+            for (idx, file_name) in &group.fallback_direct {
+                if contains_filename_token(src, file_name) {
+                    self.mark_direct(*idx, direct_hits);
+                }
+            }
+
+            if group.has_large_word_prefixes {
+                need_global_prefix_scan = true;
+            } else {
+                for (pfx, ids) in &group.small_word_prefixes {
+                    if contains_template_prefix(src, pfx) {
+                        for &idx in ids {
+                            self.mark_direct(idx, direct_hits);
+                        }
+                    }
+                }
+            }
+
+            for (pfx, ids) in &group.fallback_prefixes {
+                if contains_template_prefix(src, pfx) {
+                    for &idx in ids {
+                        self.mark_direct(idx, direct_hits);
+                    }
+                }
+            }
+        }
+
+        // Single-pass scan for template prefixes when any active extension has many distinct prefixes.
+        if need_global_prefix_scan {
+            for (end, &b) in bytes.iter().enumerate() {
+                if !matches!(b, b'{' | b'%' | b'\'' | b'"') {
+                    continue;
+                }
+                let mut s = end;
+                while s > 0 && is_filename_word_byte(bytes[s - 1]) {
+                    s -= 1;
+                }
+                let len = end - s;
+                if len >= self.min_global_prefix_len && len <= self.max_global_prefix_len {
+                    if let Some(entries) = self.global_word_prefixes.get(&src[s..end]) {
+                        for &(idx, ext_idx) in entries {
+                            if ext_present[ext_idx] {
+                                self.mark_direct(idx, direct_hits);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Extensionless files (typically rare).
+        for entry in &self.extensionless {
+            if contains_filename_token(src, &entry.file_name)
+                || entry
+                    .template_prefixes
+                    .iter()
+                    .any(|pfx| contains_template_prefix(src, pfx))
+            {
+                self.mark_direct(entry.idx, direct_hits);
+            }
+        }
+
+        // 3. Parent-directory fallback matches (deduplicated per unique directory name).
+        if self.dir_groups.is_empty() {
+            return;
+        }
+        let has_dir_scan = DIR_SCAN_MARKERS.iter().any(|m| src.contains(m));
+        if !has_dir_scan && !any_ext_present {
+            return;
+        }
+
+        let mut use_linear_scan = false;
+        let mut candidate_dirs_small: Vec<usize> = Vec::new();
+        if has_dir_scan {
+            if self.dir_groups.len() > LINEAR_SCAN_THRESHOLD {
+                use_linear_scan = true;
+            } else {
+                candidate_dirs_small.extend(0..self.dir_groups.len());
+            }
+        } else {
+            // Only consider directories linked to extensions actually present in `src`.
+            for (i, group) in self.ext_groups.iter().enumerate() {
+                if !ext_present[i] {
+                    continue;
+                }
+                if candidate_dirs_small.len() + group.dir_ids.len() > LINEAR_SCAN_THRESHOLD {
+                    use_linear_scan = true;
+                    break;
+                }
+                for &dir_id in &group.dir_ids {
+                    if !candidate_dirs_small.contains(&dir_id) {
+                        candidate_dirs_small.push(dir_id);
+                    }
+                }
+            }
+        }
+
+        if use_linear_scan {
+            if !self.dir_name_to_id.is_empty() {
+                let mut matched_dirs: HashSet<usize> = HashSet::new();
+                let mut seg_start: Option<usize> = None;
+                for (i, &b) in bytes.iter().enumerate() {
+                    if matches!(b, b'\'' | b'"' | b'/' | b'\\') {
+                        if let Some(start) = seg_start {
+                            let len = i - start;
+                            if len >= self.min_dir_len && len <= self.max_dir_len {
+                                if let Some(&dir_id) = self.dir_name_to_id.get(&bytes[start..i]) {
+                                    if matched_dirs.insert(dir_id) {
+                                        self.emit_dir_hits(
+                                            dir_id,
+                                            has_dir_scan,
+                                            &ext_present,
+                                            dir_hits,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        seg_start = Some(i + 1);
+                    }
+                }
+            }
+            for &dir_id in &self.fallback_dir_ids {
+                if self.dir_group_has_open_member(dir_id, has_dir_scan, &ext_present)
+                    && contains_dir_token(src, &self.dir_groups[dir_id].name)
+                {
+                    self.emit_dir_hits(dir_id, has_dir_scan, &ext_present, dir_hits);
+                }
+            }
+        } else {
+            for dir_id in candidate_dirs_small {
+                if self.dir_group_has_open_member(dir_id, has_dir_scan, &ext_present)
+                    && contains_dir_token(src, &self.dir_groups[dir_id].name)
+                {
+                    self.emit_dir_hits(dir_id, has_dir_scan, &ext_present, dir_hits);
+                }
+            }
+        }
+    }
+}
+
 /// Precomputed match patterns for a changed non-Python data/fixture/reference file
 /// (e.g. `.xlsx`, `.csv`, `.json`, `.yaml`, `.sql`, golden snapshots).
 struct ChangedDataFile {
     file_name: String,
     ext: Option<String>,
-    ext_idx: Option<usize>,
     template_prefixes: Vec<String>,
     parent_dir_name: Option<String>,
 }
@@ -718,7 +1098,6 @@ impl ChangedDataFile {
         Some(Self {
             file_name,
             ext,
-            ext_idx: None,
             template_prefixes,
             parent_dir_name,
         })
@@ -732,17 +1111,10 @@ impl ChangedDataFile {
         if self.ext.is_some() && !has_ext {
             return false;
         }
-        self.matches_direct_with_ext(src, has_ext)
-    }
-
-    fn matches_direct_with_ext(&self, src: &str, has_ext_in_src: bool) -> bool {
         if contains_filename_token(src, &self.file_name) {
             return true;
         }
         if self.template_prefixes.is_empty() {
-            return false;
-        }
-        if self.ext.is_some() && !has_ext_in_src {
             return false;
         }
         self.template_prefixes
@@ -755,7 +1127,11 @@ impl ChangedDataFile {
     /// mentions either this file's extension or a directory-scanning call (`glob`, `iterdir`, etc.).
     #[cfg(test)]
     fn matches_parent_dir(&self, src: &str) -> bool {
-        if !self.matches_parent_dir_token(src) {
+        let dir_hit = self
+            .parent_dir_name
+            .as_deref()
+            .is_some_and(|dir| contains_dir_token(src, dir));
+        if !dir_hit {
             return false;
         }
         if let Some(ext) = &self.ext {
@@ -764,12 +1140,6 @@ impl ChangedDataFile {
             }
         }
         DIR_SCAN_MARKERS.iter().any(|m| src.contains(m))
-    }
-
-    fn matches_parent_dir_token(&self, src: &str) -> bool {
-        self.parent_dir_name
-            .as_deref()
-            .is_some_and(|dir| contains_dir_token(src, dir))
     }
 }
 
@@ -856,6 +1226,25 @@ fn contains_dir_token(src: &str, dir_name: &str) -> bool {
 mod tests {
     use super::*;
     use std::fs;
+
+    fn run_test_git(cwd: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args(args)
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(cwd)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 
     fn build_interned_graph(
         edges: &[(&str, &[&str])],
@@ -997,31 +1386,20 @@ mod tests {
         fs::create_dir_all(backend.join("src")).unwrap();
         fs::create_dir_all(repo_root.join("frontend")).unwrap();
 
-        let run_git = |args: &[&str]| {
-            let out = Command::new("git")
-                .args(args)
-                .current_dir(&repo_root)
-                .output()
-                .expect("run git");
-            assert!(
-                out.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-
-        run_git(&["init", "-q"]);
-        run_git(&["config", "user.email", "test@example.com"]);
-        run_git(&["config", "user.name", "Test"]);
+        run_test_git(&repo_root, &["init", "-q"]);
+        run_test_git(&repo_root, &["config", "user.email", "test@example.com"]);
+        run_test_git(&repo_root, &["config", "user.name", "Test"]);
 
         fs::write(backend.join("src/old_mod.py"), "x = 1\n").unwrap();
         fs::write(repo_root.join("frontend/index.ts"), "export {};\n").unwrap();
-        run_git(&["add", "."]);
-        run_git(&["commit", "-q", "-m", "initial"]);
+        run_test_git(&repo_root, &["add", "."]);
+        run_test_git(&repo_root, &["commit", "-q", "-m", "initial"]);
 
         // 1. Staged rename inside backend/
-        run_git(&["mv", "backend/src/old_mod.py", "backend/src/new_mod.py"]);
+        run_test_git(
+            &repo_root,
+            &["mv", "backend/src/old_mod.py", "backend/src/new_mod.py"],
+        );
         // 2. Untracked nested directory with spaces inside backend/
         fs::create_dir_all(backend.join("tests/new feature")).unwrap();
         fs::write(
@@ -1050,23 +1428,9 @@ mod tests {
         fs::create_dir_all(repo_root.join("src/pkg")).unwrap();
         fs::create_dir_all(repo_root.join("tests")).unwrap();
 
-        let run_git = |args: &[&str]| {
-            let out = Command::new("git")
-                .args(args)
-                .current_dir(&repo_root)
-                .output()
-                .expect("run git");
-            assert!(
-                out.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-
-        run_git(&["init", "-q"]);
-        run_git(&["config", "user.email", "test@example.com"]);
-        run_git(&["config", "user.name", "Test"]);
+        run_test_git(&repo_root, &["init", "-q"]);
+        run_test_git(&repo_root, &["config", "user.email", "test@example.com"]);
+        run_test_git(&repo_root, &["config", "user.name", "Test"]);
 
         fs::write(
             repo_root.join("src/pkg/helper.py"),
@@ -1083,8 +1447,8 @@ mod tests {
             b"def test_other(): pass\n",
         )
         .unwrap();
-        run_git(&["add", "."]);
-        run_git(&["commit", "-q", "-m", "initial"]);
+        run_test_git(&repo_root, &["add", "."]);
+        run_test_git(&repo_root, &["commit", "-q", "-m", "initial"]);
 
         // Clean working tree should short-circuit before walking/validating search paths.
         let clean_selected = discover_changed_tests(
@@ -1149,23 +1513,9 @@ mod tests {
         fs::create_dir_all(repo_root.join("data/golden_sheets")).unwrap();
         fs::create_dir_all(repo_root.join("tests")).unwrap();
 
-        let run_git = |args: &[&str]| {
-            let out = Command::new("git")
-                .args(args)
-                .current_dir(&repo_root)
-                .output()
-                .expect("run git");
-            assert!(
-                out.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-
-        run_git(&["init", "-q"]);
-        run_git(&["config", "user.email", "test@example.com"]);
-        run_git(&["config", "user.name", "Test"]);
+        run_test_git(&repo_root, &["init", "-q"]);
+        run_test_git(&repo_root, &["config", "user.email", "test@example.com"]);
+        run_test_git(&repo_root, &["config", "user.name", "Test"]);
 
         fs::write(repo_root.join("README.md"), "# Demo\n").unwrap();
         fs::write(repo_root.join("data/inputs/sales_q1.xlsx"), b"v1").unwrap();
@@ -1196,8 +1546,8 @@ mod tests {
             "def test_u(): assert 2 + 2 == 4\n",
         )
         .unwrap();
-        run_git(&["add", "."]);
-        run_git(&["commit", "-q", "-m", "initial"]);
+        run_test_git(&repo_root, &["add", "."]);
+        run_test_git(&repo_root, &["commit", "-q", "-m", "initial"]);
 
         let cache = repo_root.join(".fast-pytest-cache.json");
 
@@ -1205,7 +1555,7 @@ mod tests {
         fs::write(repo_root.join("README.md"), "# Demo updated\n").unwrap();
         let selected = discover_changed_tests(&repo_root, &[], &[], None, &cache).unwrap();
         assert!(selected.is_empty());
-        run_git(&["checkout", "--", "README.md"]);
+        run_test_git(&repo_root, &["checkout", "--", "README.md"]);
 
         // 2. Editing sales_q1.xlsx referenced in app/loader.py propagates to tests/test_via_helper.py.
         fs::write(repo_root.join("data/inputs/sales_q1.xlsx"), b"v2").unwrap();
@@ -1215,7 +1565,7 @@ mod tests {
             .map(|t| t.key)
             .collect();
         assert_eq!(selected, vec!["tests/test_via_helper.py".to_string()]);
-        run_git(&["checkout", "--", "data/inputs/sales_q1.xlsx"]);
+        run_test_git(&repo_root, &["checkout", "--", "data/inputs/sales_q1.xlsx"]);
 
         // 3. Editing ledger_eu.xlsx matches parametrized f'ledger_{entity}.xlsx'.
         fs::write(repo_root.join("data/inputs/ledger_eu.xlsx"), b"v2").unwrap();
@@ -1225,7 +1575,10 @@ mod tests {
             .map(|t| t.key)
             .collect();
         assert_eq!(selected, vec!["tests/test_ledger_param.py".to_string()]);
-        run_git(&["checkout", "--", "data/inputs/ledger_eu.xlsx"]);
+        run_test_git(
+            &repo_root,
+            &["checkout", "--", "data/inputs/ledger_eu.xlsx"],
+        );
 
         // 4. Editing a glob-loaded golden sheet triggers only the globbing test via directory fallback.
         fs::write(repo_root.join("data/golden_sheets/case_a.xlsx"), b"v2").unwrap();
@@ -1331,32 +1684,18 @@ mod tests {
         let repo_root = _guard.path().to_path_buf();
         fs::create_dir_all(repo_root.join("src")).unwrap();
 
-        let run_git = |args: &[&str]| {
-            let out = Command::new("git")
-                .args(args)
-                .current_dir(&repo_root)
-                .output()
-                .expect("run git");
-            assert!(
-                out.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-
-        run_git(&["init", "-q"]);
-        run_git(&["config", "user.email", "test@example.com"]);
-        run_git(&["config", "user.name", "Test"]);
+        run_test_git(&repo_root, &["init", "-q"]);
+        run_test_git(&repo_root, &["config", "user.email", "test@example.com"]);
+        run_test_git(&repo_root, &["config", "user.name", "Test"]);
 
         fs::write(repo_root.join("src/a.py"), "x = 1\n").unwrap();
-        run_git(&["add", "."]);
-        run_git(&["commit", "-q", "-m", "base"]);
-        run_git(&["tag", "base-tag"]);
+        run_test_git(&repo_root, &["add", "."]);
+        run_test_git(&repo_root, &["commit", "-q", "-m", "base"]);
+        run_test_git(&repo_root, &["tag", "base-tag"]);
 
         fs::write(repo_root.join("src/a.py"), "x = 2\n").unwrap();
-        run_git(&["add", "."]);
-        run_git(&["commit", "-q", "-m", "head change"]);
+        run_test_git(&repo_root, &["add", "."]);
+        run_test_git(&repo_root, &["commit", "-q", "-m", "head change"]);
 
         let changed = collect_git_changed_files(&repo_root, Some("base-tag"), None).unwrap();
         assert_eq!(changed, BTreeSet::from(["src/a.py".to_string()]));
@@ -1369,23 +1708,9 @@ mod tests {
         fs::create_dir_all(repo_root.join("tests/scoped/nested")).unwrap();
         fs::create_dir_all(repo_root.join("tests/func_only")).unwrap();
 
-        let run_git = |args: &[&str]| {
-            let out = Command::new("git")
-                .args(args)
-                .current_dir(&repo_root)
-                .output()
-                .expect("run git");
-            assert!(
-                out.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-
-        run_git(&["init", "-q"]);
-        run_git(&["config", "user.email", "test@example.com"]);
-        run_git(&["config", "user.name", "Test"]);
+        run_test_git(&repo_root, &["init", "-q"]);
+        run_test_git(&repo_root, &["config", "user.email", "test@example.com"]);
+        run_test_git(&repo_root, &["config", "user.name", "Test"]);
 
         fs::write(
             repo_root.join("tests/scoped/conftest.py"),
@@ -1407,8 +1732,8 @@ mod tests {
             "def test_1(): pass\ndef test_2(): pass\n",
         )
         .unwrap();
-        run_git(&["add", "."]);
-        run_git(&["commit", "-q", "-m", "init"]);
+        run_test_git(&repo_root, &["add", "."]);
+        run_test_git(&repo_root, &["commit", "-q", "-m", "init"]);
 
         // Modify only the test files so we exercise the single-pass `--changed` path.
         fs::write(
@@ -1439,18 +1764,9 @@ mod tests {
         let repo = crate::process::TempDir::create().expect("create temp repo");
         let repo_root = repo.path().to_path_buf();
 
-        let run_git = |args: &[&str]| {
-            let status = Command::new("git")
-                .args(args)
-                .current_dir(&repo_root)
-                .status()
-                .expect("run git");
-            assert!(status.success(), "git {args:?} failed");
-        };
-
-        run_git(&["init", "-q"]);
-        run_git(&["config", "user.name", "Test User"]);
-        run_git(&["config", "user.email", "test@example.com"]);
+        run_test_git(&repo_root, &["init", "-q"]);
+        run_test_git(&repo_root, &["config", "user.name", "Test User"]);
+        run_test_git(&repo_root, &["config", "user.email", "test@example.com"]);
 
         fs::create_dir_all(repo_root.join("bizapp")).unwrap();
         fs::create_dir_all(repo_root.join("tests")).unwrap();
@@ -1471,8 +1787,8 @@ mod tests {
             "from bizapp.rules import calc\ndef test_u(): pass\n",
         )
         .unwrap();
-        run_git(&["add", "."]);
-        run_git(&["commit", "-q", "-m", "init"]);
+        run_test_git(&repo_root, &["add", "."]);
+        run_test_git(&repo_root, &["commit", "-q", "-m", "init"]);
 
         fs::write(
             repo_root.join("bizapp/excel_verifier.py"),
@@ -1494,26 +1810,17 @@ mod tests {
         let repo = crate::process::TempDir::create().expect("create temp repo");
         let repo_root = repo.path().to_path_buf();
 
-        let run_git = |args: &[&str]| {
-            let status = Command::new("git")
-                .args(args)
-                .current_dir(&repo_root)
-                .status()
-                .expect("run git");
-            assert!(status.success(), "git {args:?} failed");
-        };
-
-        run_git(&["init", "-q"]);
-        run_git(&["config", "user.name", "Test User"]);
-        run_git(&["config", "user.email", "test@example.com"]);
+        run_test_git(&repo_root, &["init", "-q"]);
+        run_test_git(&repo_root, &["config", "user.name", "Test User"]);
+        run_test_git(&repo_root, &["config", "user.email", "test@example.com"]);
 
         fs::create_dir_all(repo_root.join("tests")).unwrap();
         let conftest_path = repo_root.join("tests/conftest.py");
         let test_path = repo_root.join("tests/test_sample.py");
         fs::write(&conftest_path, "import pytest\n").unwrap();
         fs::write(&test_path, "def test_ok(): pass\n").unwrap();
-        run_git(&["add", "."]);
-        run_git(&["commit", "-q", "-m", "init"]);
+        run_test_git(&repo_root, &["add", "."]);
+        run_test_git(&repo_root, &["commit", "-q", "-m", "init"]);
 
         fs::write(&test_path, "def test_ok(): pass\n# changed\n").unwrap();
 
@@ -1563,23 +1870,9 @@ mod tests {
         let repo = crate::process::TempDir::create().expect("create temp repo");
         let repo_root = repo.path().to_path_buf();
 
-        let run_git = |args: &[&str]| {
-            let status = Command::new("git")
-                .args(args)
-                .env(
-                    "GIT_CONFIG_GLOBAL",
-                    if cfg!(windows) { "NUL" } else { "/dev/null" },
-                )
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .current_dir(&repo_root)
-                .status()
-                .expect("run git");
-            assert!(status.success(), "git {args:?} failed");
-        };
-
-        run_git(&["init", "-q"]);
-        run_git(&["config", "user.name", "Test User"]);
-        run_git(&["config", "user.email", "test@example.com"]);
+        run_test_git(&repo_root, &["init", "-q"]);
+        run_test_git(&repo_root, &["config", "user.name", "Test User"]);
+        run_test_git(&repo_root, &["config", "user.email", "test@example.com"]);
 
         fs::create_dir_all(repo_root.join("src")).unwrap();
         fs::create_dir_all(repo_root.join("tests")).unwrap();
@@ -1590,8 +1883,8 @@ mod tests {
             "import shared\nimport tkinter\ndef test_a(): pass\ndef test_b(): pass\n",
         )
         .unwrap();
-        run_git(&["add", "."]);
-        run_git(&["commit", "-q", "-m", "init"]);
+        run_test_git(&repo_root, &["add", "."]);
+        run_test_git(&repo_root, &["commit", "-q", "-m", "init"]);
 
         // Modify root shared.py so test_shared.py is selected.
         fs::write(repo_root.join("shared.py"), "import openpyxl\n# touch\n").unwrap();
@@ -1607,5 +1900,134 @@ mod tests {
         assert!(test.gui_imports.contains("tkinter"));
         assert!(test.split_safe);
         assert_eq!(test.test_nodes.len(), 2);
+    }
+
+    #[test]
+    fn changed_data_matcher_should_match_large_sets_and_edge_cases() {
+        let mut changed = BTreeSet::new();
+        // > LINEAR_SCAN_THRESHOLD distinct stems, template prefixes, and directories.
+        for i in 0..16 {
+            changed.insert(format!("bundle_{i:02}/item{i:02}_v1.json"));
+        }
+        // Fallback direct cases: dot in stem, space, non-ASCII, extensionless.
+        changed.insert("dotted_dir/a.b.csv".to_string());
+        changed.insert("spaced_dir/my data.csv".to_string());
+        changed.insert("donn\u{00e9}es/r\u{00e9}sum\u{00e9}.csv".to_string());
+        changed.insert("raw_dir/Makefile".to_string());
+
+        let matcher = ChangedDataMatcher::from_changed_files(&changed);
+
+        let check = |src: &str| -> (Vec<usize>, Vec<usize>) {
+            let mut direct = Vec::new();
+            let mut dir = Vec::new();
+            matcher.match_source(src, &mut direct, &mut dir);
+            (direct, dir)
+        };
+
+        // 1. Exact filename with word boundary check (and `cfg.item05_v1.json` dot prefix).
+        let (d, dir) = check("load('ref_item05_v1.json')");
+        assert!(
+            d.is_empty() && dir.is_empty(),
+            "must not match prefixed stem"
+        );
+        let (d, _) = check("load(cfg.item05_v1.json)");
+        assert_eq!(d.len(), 1, "expected exact match after attribute dot");
+
+        // 2. Large-set template prefix match (triggers global_word_prefixes scan).
+        let (d, _) = check("p = f'item12_{env}.json'");
+        assert_eq!(d.len(), 1, "expected template prefix match");
+        let (d, _) = check("p = f'ref_item12_{env}.json'");
+        assert!(d.is_empty(), "must not match prefixed template");
+
+        // 3. Large-set directory linear scan match (with ext or DIR_SCAN_MARKERS).
+        let (d, dir) = check("for f in Path('bundle_09').glob('*'): pass");
+        assert!(
+            d.is_empty() && !dir.is_empty(),
+            "expected dir fallback via glob"
+        );
+
+        // 4. Non-ASCII dir fallback match BEFORE direct match, then verify direct matches.
+        let (_, dir) = check("list(Path('donn\u{00e9}es').iterdir())");
+        assert!(!dir.is_empty(), "expected non-ASCII dir fallback match");
+        let (d, _) = check("open('a.b.csv')");
+        assert_eq!(d.len(), 1, "expected dotted-stem match");
+        let (d, _) = check("open('my data.csv')");
+        assert_eq!(d.len(), 1, "expected spaced-filename match");
+        let (d, _) = check("open('r\u{00e9}sum\u{00e9}.csv')");
+        assert_eq!(d.len(), 1, "expected non-ASCII filename match");
+        let (d, _) = check("read('Makefile')");
+        assert_eq!(d.len(), 1, "expected extensionless filename match");
+        let (_, dir_after) = check("list(Path('donn\u{00e9}es').iterdir())");
+        assert!(
+            dir_after.is_empty(),
+            "dir fallback must be skipped after direct match"
+        );
+    }
+
+    #[test]
+    fn changed_data_matcher_should_skip_dir_fallback_once_direct_hit_exists() {
+        let changed = BTreeSet::from(["golden_sheets/case_01.xlsx".to_string()]);
+        let matcher = ChangedDataMatcher::from_changed_files(&changed);
+
+        let mut direct = Vec::new();
+        let mut dir = Vec::new();
+        matcher.match_source("load('case_01.xlsx')", &mut direct, &mut dir);
+        assert_eq!(direct, vec![0]);
+        assert!(dir.is_empty());
+
+        let mut direct2 = Vec::new();
+        let mut dir2 = Vec::new();
+        matcher.match_source(
+            "list(Path('golden_sheets').glob('*.xlsx'))",
+            &mut direct2,
+            &mut dir2,
+        );
+        assert!(direct2.is_empty());
+        assert!(dir2.is_empty());
+    }
+
+    #[test]
+    fn discover_changed_tests_should_respect_conftest_collect_ignore_from_phase1() {
+        let repo = crate::process::TempDir::create().expect("create temp repo");
+        let repo_root = repo.path().to_path_buf();
+
+        run_test_git(&repo_root, &["init", "-q"]);
+        run_test_git(&repo_root, &["config", "user.name", "Test User"]);
+        run_test_git(&repo_root, &["config", "user.email", "test@example.com"]);
+
+        fs::create_dir_all(repo_root.join("tests/suite")).unwrap();
+        fs::write(
+            repo_root.join("tests/suite/conftest.py"),
+            "collect_ignore = ['test_ignored.py']\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_root.join("tests/suite/test_ignored.py"),
+            "def test_skip(): pass\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_root.join("tests/suite/test_kept.py"),
+            "def test_run(): pass\n",
+        )
+        .unwrap();
+        run_test_git(&repo_root, &["add", "."]);
+        run_test_git(&repo_root, &["commit", "-q", "-m", "init"]);
+
+        fs::write(
+            repo_root.join("tests/suite/test_ignored.py"),
+            "def test_skip(): pass\n# changed\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_root.join("tests/suite/test_kept.py"),
+            "def test_run(): pass\n# changed\n",
+        )
+        .unwrap();
+
+        let cache = repo_root.join(".fast-pytest-cache.json");
+        let tests = discover_changed_tests(&repo_root, &[], &[], None, &cache).unwrap();
+        let keys: Vec<String> = tests.into_iter().map(|t| t.key).collect();
+        assert_eq!(keys, vec!["tests/suite/test_kept.py".to_string()]);
     }
 }

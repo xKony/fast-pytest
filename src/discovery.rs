@@ -663,8 +663,9 @@ pub(crate) fn analyze_python_source(
     analyze_python_source_inner(source, file_key, serial_pattern_matched, true)
 }
 
-/// Analyze serial marker, fixture scopes, and split-safe test nodes without re-extracting
-/// import targets (used by `--changed` Phase 2 when imports were already extracted in Phase 1).
+/// Analyze serial marker, fixture scopes, and split-safe test nodes without extracting
+/// import targets.
+#[cfg(test)]
 pub(crate) fn analyze_python_test_metadata(
     source: &str,
     file_key: &str,
