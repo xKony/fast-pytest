@@ -1100,6 +1100,113 @@ collect_ignore_glob = ["test_glob_*.py"]
         assert b"\r" not in raw_fail.stderr, repr(raw_fail.stderr[:400])
         assert b"PROG " not in raw_fail.stdout, repr(raw_fail.stdout[:400])
 
+        # Verify invalid UTF-8 bytes written directly to OS fd 1/2 do not drop batch output
+        # in either dynamic workers or the warm serial lane.
+        bad_utf8_repo = tmp_dir / "bad-utf8-repo"
+        write_file(
+            bad_utf8_repo / "pyproject.toml",
+            '[tool.pytest.ini_options]\nmarkers = ["serial: serial lane"]\n',
+        )
+        write_file(
+            bad_utf8_repo / "tests" / "test_bad_dyn.py",
+            (
+                "import os\n"
+                "def test_bad_dyn():\n"
+                "    os.write(1, b'DYN_OUT_BEFORE\\xff\\xfeDYN_OUT_AFTER\\n')\n"
+                "    os.write(2, b'DYN_ERR_BEFORE\\xff\\xfeDYN_ERR_AFTER\\n')\n"
+                "    assert False, 'dyn_boom_marker'\n"
+            ),
+        )
+        for idx in range(2):
+            write_file(
+                bad_utf8_repo / "tests" / f"test_ok_{idx}.py",
+                f"def test_ok_{idx}():\n    assert True\n",
+            )
+        res_bad_dyn = run_cmd(
+            [
+                str(binary),
+                "-j",
+                "2",
+                "--scheduler=dynamic",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+                "--",
+                "-s",
+            ],
+            bad_utf8_repo,
+            check=False,
+        )
+        assert res_bad_dyn.returncode == 1, res_bad_dyn.stdout
+        assert "DYN_OUT_BEFORE" in res_bad_dyn.stdout, res_bad_dyn.stdout
+        assert "DYN_OUT_AFTER" in res_bad_dyn.stdout, res_bad_dyn.stdout
+        assert "dyn_boom_marker" in res_bad_dyn.stdout, res_bad_dyn.stdout
+        assert "DYN_ERR_BEFORE" in res_bad_dyn.stderr, res_bad_dyn.stderr
+        assert "DYN_ERR_AFTER" in res_bad_dyn.stderr, res_bad_dyn.stderr
+
+        bad_utf8_serial_repo = tmp_dir / "bad-utf8-serial-repo"
+        write_file(
+            bad_utf8_serial_repo / "pyproject.toml",
+            '[tool.pytest.ini_options]\nmarkers = ["serial: serial lane"]\n',
+        )
+        write_file(
+            bad_utf8_serial_repo / "tests" / "test_bad_serial.py",
+            (
+                "import os, pytest\n"
+                "@pytest.mark.serial\n"
+                "def test_bad_serial():\n"
+                "    os.write(1, b'SER_OUT_BEFORE\\xff\\xfeSER_OUT_AFTER\\n')\n"
+                "    os.write(2, b'SER_ERR_BEFORE\\xff\\xfeSER_ERR_AFTER\\n')\n"
+                "    assert False, 'ser_boom_marker'\n"
+            ),
+        )
+        for idx in range(3):
+            write_file(
+                bad_utf8_serial_repo / "tests" / f"test_ok_{idx}.py",
+                f"def test_ok_{idx}():\n    assert True\n",
+            )
+        res_bad_serial = run_cmd(
+            [
+                str(binary),
+                "-j",
+                "2",
+                "--scheduler=dynamic",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+                "--",
+                "-s",
+            ],
+            bad_utf8_serial_repo,
+            check=False,
+        )
+        assert res_bad_serial.returncode == 1, res_bad_serial.stdout
+        assert "SER_OUT_BEFORE" in res_bad_serial.stdout, res_bad_serial.stdout
+        assert "SER_OUT_AFTER" in res_bad_serial.stdout, res_bad_serial.stdout
+        assert "ser_boom_marker" in res_bad_serial.stdout, res_bad_serial.stdout
+        assert "SER_ERR_BEFORE" in res_bad_serial.stderr, res_bad_serial.stderr
+        assert "SER_ERR_AFTER" in res_bad_serial.stderr, res_bad_serial.stderr
+
+        # On Windows, verify global `<pyroot>/Scripts/pytest.exe` resolves parent `<pyroot>/python.exe`.
+        if os.name == "nt":
+            win_pyroot = tmp_dir / "win-global-py"
+            write_file(win_pyroot / "python.exe", "")
+            write_file(win_pyroot / "Scripts" / "pytest.exe", "")
+            res_win_global = run_cmd(
+                [
+                    str(binary),
+                    "-j",
+                    "2",
+                    "--scheduler=dynamic",
+                    "--dry-run",
+                    "--pytest",
+                    str(win_pyroot / "Scripts" / "pytest.exe"),
+                ],
+                bad_utf8_repo,
+            )
+            assert "scheduler: dynamic" in res_win_global.stdout, res_win_global.stdout
+            assert "non-Python pytest command" not in res_win_global.stdout, res_win_global.stdout
+
         print("All E2E tests passed!")
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

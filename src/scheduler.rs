@@ -297,6 +297,15 @@ struct PendingEntry {
     conftest_id: Option<usize>,
 }
 
+/// A batch of affinity-compatible work units dispatched from [`WorkQueue`], carrying
+/// the queue's own IDF-based purity classification so cold-duration calibration matches
+/// the bucket used for remaining-work accounting.
+#[derive(Debug)]
+pub struct DispatchedBatch {
+    pub units: Vec<WorkUnit>,
+    pub is_pure: bool,
+}
+
 /// Central LPT + import-affinity work-stealing queue shared across persistent workers.
 ///
 /// Import names and `conftest.py` directories are interned once at construction time so
@@ -751,9 +760,9 @@ impl WorkQueue {
     /// sessions, while capping that floor at `remaining_secs / warm_worker_count` (never
     /// below `batch_overhead_secs`) prevents both tail starvation and shredding tiny tail
     /// files into sub-overhead `pytest.main()` calls.
-    pub fn pop_batch(&mut self, worker_id: usize) -> Vec<WorkUnit> {
+    pub fn pop_batch(&mut self, worker_id: usize) -> Option<DispatchedBatch> {
         if self.pending.is_empty() {
-            return Vec::new();
+            return None;
         }
         let remaining_secs = self.effective_remaining_secs();
         let factoring_budget = remaining_secs / (self.worker_count as f64 * BATCH_FACTOR);
@@ -771,15 +780,16 @@ impl WorkQueue {
         };
         let budget = factoring_budget.max(floor);
 
-        let Some(seed) = self.pop_next_entry(worker_id) else {
-            return Vec::new();
-        };
+        let seed = self.pop_next_entry(worker_id)?;
         let mut batch_est =
             entry_effective_est(&seed, self.pure_cold_scale, self.import_cold_scale);
         let mut batch = vec![seed.unit];
         let seed_imports = seed.import_ids;
         let seed_weight = seed.total_import_weight;
         let seed_conftest = seed.conftest_id;
+        // `find_best_batch_candidate` never mixes zero-weight and positive-weight units,
+        // so the seed's classification applies to the entire batch.
+        let is_pure = seed_weight <= 0.0;
 
         while batch_est < budget && !self.pending.is_empty() {
             let room = budget - batch_est;
@@ -798,7 +808,10 @@ impl WorkQueue {
             batch.push(entry.unit);
         }
 
-        batch
+        Some(DispatchedBatch {
+            units: batch,
+            is_pure,
+        })
     }
 
     fn record_worker_warmth(&mut self, worker_id: usize, entry: &PendingEntry) {
@@ -1525,7 +1538,7 @@ mod tests {
         ];
         // Total = 8.0s, 2 workers -> budget = 8.0 / (2 * 2.0) = 2.0s.
         let mut queue = WorkQueue::new(units, 2);
-        let batch = queue.pop_batch(0);
+        let batch = queue.pop_batch(0).expect("batch").units;
         let targets: Vec<&str> = batch.iter().map(|u| u.target.as_str()).collect();
         assert_eq!(targets, vec!["tests/pandas_1.py", "tests/pandas_2.py"]);
     }
@@ -1539,7 +1552,7 @@ mod tests {
         ];
         // Total = 11.0s, 2 workers -> budget = 2.75s < 10.0s straggler.
         let mut queue = WorkQueue::new(units, 2);
-        let batch = queue.pop_batch(0);
+        let batch = queue.pop_batch(0).expect("batch").units;
         let targets: Vec<&str> = batch.iter().map(|u| u.target.as_str()).collect();
         assert_eq!(targets, vec!["tests/slow.py"]);
     }
@@ -1551,7 +1564,7 @@ mod tests {
             .collect();
         // Total = 0.50s <= MIN_BATCH_SECS (0.75s) -> all 10 unit files pack into one batch.
         let mut queue = WorkQueue::new(units, 4);
-        let batch = queue.pop_batch(0);
+        let batch = queue.pop_batch(0).expect("batch").units;
         assert_eq!(batch.len(), 10);
         assert_eq!(queue.remaining(), 0);
     }
@@ -1563,7 +1576,7 @@ mod tests {
             unit("tests/b/test_1.py", 0.05, &[], "tests/b"),
         ];
         let mut queue = WorkQueue::new(units, 2);
-        let batch = queue.pop_batch(0);
+        let batch = queue.pop_batch(0).expect("batch").units;
         let targets: Vec<&str> = batch.iter().map(|u| u.target.as_str()).collect();
         assert_eq!(targets, vec!["tests/a/test_1.py"]);
     }
@@ -1658,7 +1671,7 @@ mod tests {
         // prevents tapering below a single warm pytest.main() invocation.
         let mut counts = Vec::new();
         for w in 0..4 {
-            counts.push(queue.pop_batch(w).len());
+            counts.push(queue.pop_batch(w).expect("batch").units.len());
         }
         assert!(
             counts.iter().all(|&c| (1..=5).contains(&c)),
@@ -1668,7 +1681,7 @@ mod tests {
 
         // Remaining 6 files (0.30s <= 2 * batch_overhead_secs) pack into a single tail batch
         // instead of 6 separate 1-file pytest.main() calls.
-        let tail = queue.pop_batch(0);
+        let tail = queue.pop_batch(0).expect("tail batch").units;
         assert_eq!(tail.len(), 6);
         assert_eq!(queue.remaining(), 0);
         assert_eq!(queue.effective_remaining_secs(), 0.0);
@@ -1696,7 +1709,7 @@ mod tests {
             assert!(heavy.target.starts_with("tests/heavy_"));
         }
 
-        let tail = queue.pop_batch(0);
+        let tail = queue.pop_batch(0).expect("tail batch").units;
         assert_eq!(
             tail.len(),
             24,
@@ -1735,7 +1748,7 @@ mod tests {
         queue.record_batch_overhead(10.0);
         assert!((queue.batch_overhead_secs - (0.7 * 0.24 + 0.3 * 0.50)).abs() < 1e-9);
         // With remaining 0.60s and overhead ~0.318s, 0.60 <= 2 * 0.318 -> one batch.
-        assert_eq!(queue.pop_batch(0).len(), 20);
+        assert_eq!(queue.pop_batch(0).expect("batch").units.len(), 20);
     }
 
     #[test]
@@ -1906,7 +1919,7 @@ mod tests {
         // Total = 7.05s, 2 workers -> budget = 7.05 / 4 = 1.7625s (fits 2 pandas/polars files).
         let mut queue = WorkQueue::new(units, 2);
 
-        let w0_batch = queue.pop_batch(0);
+        let w0_batch = queue.pop_batch(0).expect("w0 batch").units;
         let w0_targets: Vec<&str> = w0_batch.iter().map(|u| u.target.as_str()).collect();
         assert_eq!(w0_targets.len(), 2);
         assert!(
@@ -1914,7 +1927,7 @@ mod tests {
             "expected pure pandas batch without mixing common/polars, got {w0_targets:?}"
         );
 
-        let w1_batch = queue.pop_batch(1);
+        let w1_batch = queue.pop_batch(1).expect("w1 batch").units;
         let w1_targets: Vec<&str> = w1_batch.iter().map(|u| u.target.as_str()).collect();
         assert_eq!(w1_targets.len(), 2);
         assert!(
@@ -1947,7 +1960,7 @@ mod tests {
         units.push(unit("tests/smoke/test_smoke.py", 0.1, &[], ""));
 
         let mut queue = WorkQueue::new(units, 2);
-        let first_batch = queue.pop_batch(0);
+        let first_batch = queue.pop_batch(0).expect("first batch").units;
         assert_eq!(
             first_batch
                 .iter()
@@ -1957,7 +1970,7 @@ mod tests {
             "pure {{common}} files must not be packed into a heavy pandas batch"
         );
 
-        let second_batch = queue.pop_batch(1);
+        let second_batch = queue.pop_batch(1).expect("second batch").units;
         assert_eq!(
             second_batch
                 .iter()
@@ -1967,7 +1980,7 @@ mod tests {
             "pure {{common}} files must not be packed into a heavy polars batch"
         );
 
-        let unit_batch = queue.pop_batch(0);
+        let unit_batch = queue.pop_batch(0).expect("unit batch").units;
         let unit_targets: Vec<&str> = unit_batch.iter().map(|u| u.target.as_str()).collect();
         assert!(
             unit_targets.len() >= 2 && unit_targets.iter().all(|t| t.contains("/unit/")),
@@ -2141,16 +2154,69 @@ mod tests {
         assert!((queue.import_cold_scale - 1.0).abs() < 1e-9);
 
         // Drain heavy polars batch first; pure scale must not shrink heavy estimates.
-        let heavy_batch = queue.pop_batch(0);
-        assert_eq!(heavy_batch.len(), 2);
+        let heavy_batch = queue.pop_batch(0).expect("heavy batch");
+        assert!(!heavy_batch.is_pure);
+        assert_eq!(heavy_batch.units.len(), 2);
         assert!(heavy_batch
+            .units
             .iter()
             .all(|u| u.target.starts_with("tests/heavy_")));
 
         // All 30 remaining pure units (30 * 0.01s = 0.30s <= MIN_BATCH_SECS 0.75s) fit in 1 batch.
-        let pure_batch = queue.pop_batch(0);
-        assert_eq!(pure_batch.len(), 30);
+        let pure_batch = queue.pop_batch(0).expect("pure batch");
+        assert!(pure_batch.is_pure);
+        assert_eq!(pure_batch.units.len(), 30);
         assert_eq!(queue.remaining(), 0);
+    }
+
+    #[test]
+    fn work_queue_cold_calibration_should_classify_ubiquitous_import_batch_as_pure() {
+        let mut units = Vec::new();
+        for i in 0..4 {
+            units.push(unit(
+                &format!("tests/unit/test_{i}.py"),
+                0.20,
+                &["bizapp"],
+                "tests",
+            ));
+        }
+        units.push(unit(
+            "tests/heavy_a.py",
+            0.30,
+            &["bizapp", "pandas"],
+            "tests",
+        ));
+        units.push(unit(
+            "tests/heavy_b.py",
+            0.30,
+            &["bizapp", "pandas"],
+            "tests",
+        ));
+
+        // `bizapp` has df == total_docs (6/6), so its IDF weight is 0.0.
+        let mut queue = WorkQueue::new(units, 2);
+        queue.enable_cold_calibration();
+
+        let heavy_batch = queue.pop_batch(0).expect("heavy batch");
+        assert!(!heavy_batch.is_pure);
+        let heavy_est: f64 = heavy_batch.units.iter().map(|u| u.estimated_secs).sum();
+        queue.record_cold_duration_sample(heavy_batch.is_pure, heavy_est, heavy_est * 2.0);
+        assert!((queue.import_cold_scale - 2.0).abs() < 1e-9);
+        assert!((queue.pure_cold_scale - 1.0).abs() < 1e-9);
+
+        let pure_batch = queue.pop_batch(1).expect("ubiquitous-only batch");
+        assert!(
+            pure_batch.is_pure,
+            "units importing only ubiquitous (IDF=0) packages must be classified as pure"
+        );
+        assert!(pure_batch
+            .units
+            .iter()
+            .all(|u| u.target.starts_with("tests/unit/")));
+        let pure_est: f64 = pure_batch.units.iter().map(|u| u.estimated_secs).sum();
+        queue.record_cold_duration_sample(pure_batch.is_pure, pure_est, pure_est * 0.25);
+        assert!((queue.pure_cold_scale - 0.25).abs() < 1e-9);
+        assert!((queue.import_cold_scale - 2.0).abs() < 1e-9);
     }
 
     #[test]
@@ -2175,7 +2241,7 @@ mod tests {
         let mut seen = HashSet::new();
         let mut w = 0usize;
         while queue.remaining() > 0 {
-            let batch = queue.pop_batch(w % 4);
+            let batch = queue.pop_batch(w % 4).expect("batch").units;
             assert!(!batch.is_empty());
             for u in batch {
                 assert!(seen.insert(u.target), "duplicate unit dispatched");
@@ -2183,5 +2249,6 @@ mod tests {
             w += 1;
         }
         assert_eq!(seen.len(), 60);
+        assert!(queue.pop_batch(0).is_none());
     }
 }
