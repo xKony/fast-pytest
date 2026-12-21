@@ -5,10 +5,10 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::discovery::{
-    analyze_python_test_metadata, discover_test_files_with_config, find_nearest_conftest,
-    has_ancestor_in, has_conftest_split_blocking_scope, is_test_filename, map_maybe_parallel,
+    analyze_conftest, analyze_python_test_metadata, discover_test_files_with_config,
+    find_nearest_conftest, has_ancestor_in, is_test_filename, map_maybe_parallel,
     normalize_rel_path, read_python_source, resolve_walk_roots, walk_files, wildcard_match,
-    TestFile, PARALLEL_READ_THRESHOLD,
+    ConftestIgnoreRules, TestFile, PARALLEL_READ_THRESHOLD,
 };
 use crate::imports::{expand_affinity_and_gui_imports, extract_import_targets, ModulePath};
 use crate::pytest_config::load_pytest_config_with_cached_pyproject;
@@ -324,16 +324,24 @@ pub fn discover_changed_tests_with_cached_pyproject(
         PARALLEL_READ_THRESHOLD,
         |(norm_dir, path)| {
             let src = read_python_source(path)?;
-            Ok::<_, String>((norm_dir.as_str(), has_conftest_split_blocking_scope(&src)))
+            Ok::<_, String>((norm_dir.as_str(), analyze_conftest(&src)))
         },
     );
     let mut blocked_conftest_dirs: BTreeSet<String> = BTreeSet::new();
+    let mut ignore_rules = ConftestIgnoreRules::default();
     for entry in conftest_checks {
-        let (norm_dir, blocks) = entry?;
-        if blocks {
+        let (norm_dir, meta) = entry?;
+        if meta.blocks_splitting {
             blocked_conftest_dirs.insert(norm_dir.to_string());
         }
+        ignore_rules.push(norm_dir, &meta.collect_ignore, &meta.collect_ignore_glob);
     }
+
+    let (selected_entries, selected_imports): (Vec<_>, Vec<_>) = selected_entries
+        .into_iter()
+        .zip(selected_imports)
+        .filter(|((key, _), _)| !ignore_rules.is_ignored(key))
+        .unzip();
 
     // Reuse Phase 1 import targets and local module graph so Phase 2 skips re-parsing
     // imports and performs zero directory re-walks or local-module disk reads.

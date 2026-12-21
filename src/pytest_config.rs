@@ -8,6 +8,7 @@ use crate::scheduler::SchedulerMode;
 pub struct PytestConfig {
     pub testpaths: Vec<String>,
     pub norecursedirs: Vec<String>,
+    pub cache_dir: Option<String>,
 }
 
 /// Project-level `fast-pytest` settings read from `[tool.fast-pytest]` in `pyproject.toml`.
@@ -251,7 +252,7 @@ fn parse_toml_string_value(raw: &str) -> Option<String> {
 
 impl PytestConfig {
     pub fn is_empty(&self) -> bool {
-        self.testpaths.is_empty() && self.norecursedirs.is_empty()
+        self.testpaths.is_empty() && self.norecursedirs.is_empty() && self.cache_dir.is_none()
     }
 
     fn list_mut(&mut self, key: ConfigKey) -> &mut Vec<String> {
@@ -388,14 +389,24 @@ pub fn parse_pyproject_pytest_config(content: &str) -> PytestConfig {
         let Some((k, v)) = line.split_once('=') else {
             continue;
         };
-        let Some(key) = ConfigKey::parse(k.trim()) else {
-            continue;
-        };
+        let raw_key = k.trim();
         let val = v.trim();
         let target = match section {
             PyprojectSection::ToolPytest => &mut toml_cfg,
             PyprojectSection::IniOptions => &mut ini_cfg,
             PyprojectSection::None => unreachable!(),
+        };
+        if raw_key == "cache_dir" {
+            if let Some(parsed) = parse_toml_string_value(val) {
+                let trimmed = parsed.trim();
+                if !trimmed.is_empty() {
+                    target.cache_dir = Some(trimmed.to_string());
+                }
+            }
+            continue;
+        }
+        let Some(key) = ConfigKey::parse(raw_key) else {
+            continue;
         };
         if val.starts_with('[') {
             if contains_unquoted_close_bracket(val) {
@@ -453,7 +464,15 @@ pub fn parse_ini_pytest_config(content: &str, section_name: &str) -> PytestConfi
         let Some((k, v)) = trimmed.split_once('=') else {
             continue;
         };
-        if let Some(key) = ConfigKey::parse(k.trim()) {
+        let raw_key = k.trim();
+        if raw_key == "cache_dir" {
+            let value = v.trim();
+            if !value.is_empty() {
+                cfg.cache_dir = Some(value.to_string());
+            }
+            continue;
+        }
+        if let Some(key) = ConfigKey::parse(raw_key) {
             *cfg.list_mut(key) = v.split_whitespace().map(String::from).collect();
             active_key = Some(key);
         }
@@ -756,5 +775,23 @@ jobs = 2
         let err = parse_fast_pytest_config(unclosed_array)
             .expect_err("unclosed multiline serial_patterns should error");
         assert!(err.contains("unclosed"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn parse_pytest_config_should_extract_cache_dir_from_toml_and_ini() {
+        let toml = r#"
+[tool.pytest.ini_options]
+cache_dir = ".cache/pytest"
+"#;
+        assert_eq!(
+            parse_pyproject_pytest_config(toml).cache_dir.as_deref(),
+            Some(".cache/pytest")
+        );
+
+        let ini = "[pytest]\ncache_dir = .my cache/pytest\n";
+        assert_eq!(
+            parse_ini_pytest_config(ini, "pytest").cache_dir.as_deref(),
+            Some(".my cache/pytest")
+        );
     }
 }
