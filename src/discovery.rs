@@ -213,7 +213,7 @@ pub fn discover_test_files(
     search_paths: &[PathBuf],
     serial_patterns: &[String],
 ) -> Result<Vec<TestFile>, String> {
-    discover_test_files_with_cached_pyproject(root, search_paths, serial_patterns, None)
+    discover_test_files_with_cached_pyproject(root, search_paths, serial_patterns, None, None)
 }
 
 /// Discover test files under `root`, reusing `cached_pyproject` when `pyproject.toml`
@@ -223,8 +223,12 @@ pub fn discover_test_files_with_cached_pyproject(
     search_paths: &[PathBuf],
     serial_patterns: &[String],
     cached_pyproject: Option<&str>,
+    cli_norecursedirs: Option<&[String]>,
 ) -> Result<Vec<TestFile>, String> {
-    let pytest_cfg = load_pytest_config_with_cached_pyproject(root, cached_pyproject);
+    let mut pytest_cfg = load_pytest_config_with_cached_pyproject(root, cached_pyproject);
+    if let Some(cli) = cli_norecursedirs {
+        pytest_cfg.norecursedirs = Some(cli.to_vec());
+    }
     discover_test_files_with_config(root, search_paths, serial_patterns, &pytest_cfg)
 }
 
@@ -239,6 +243,7 @@ pub fn discover_test_files_with_config(
     let mut conftest_files: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut discovered: BTreeMap<String, PathBuf> = BTreeMap::new();
     let roots_to_walk = resolve_walk_roots(root, search_paths, pytest_cfg)?;
+    let norecursedirs = pytest_cfg.effective_norecursedirs();
 
     for walk_root in &roots_to_walk {
         if walk_root.is_file() {
@@ -247,7 +252,7 @@ pub fn discover_test_files_with_config(
             discovered.entry(key).or_insert_with(|| walk_root.clone());
             continue;
         }
-        walk_files(walk_root, &pytest_cfg.norecursedirs, &mut |path, name| {
+        walk_files(walk_root, &norecursedirs, &mut |path, name| {
             if name == "conftest.py" {
                 if let Some(dir) = path.parent() {
                     if let Ok(rel_dir) = dir.strip_prefix(root) {
@@ -334,7 +339,7 @@ pub fn discover_test_files_with_config(
         },
     );
 
-    let mut resolver = LocalModuleResolver::new(root, &pytest_cfg.norecursedirs);
+    let mut resolver = LocalModuleResolver::new(root, &norecursedirs);
     let mut results = Vec::with_capacity(file_results.len());
     let mut analyzed_entries: Vec<(TestFile, BTreeSet<String>)> =
         Vec::with_capacity(file_results.len());
@@ -2355,5 +2360,97 @@ def test_two():
         assert!(!meta.is_serial);
         assert!(meta.split_safe);
         assert_eq!(meta.test_nodes.len(), 2);
+    }
+
+    #[test]
+    fn discover_test_files_should_skip_dot_dirs_by_default_and_allow_explicit_targeting() {
+        let guard = crate::process::TempDir::create().expect("create temp dir");
+        let root = guard.path();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::create_dir_all(root.join(".claude/worktrees/feat")).unwrap();
+        fs::create_dir_all(root.join(".worktrees/other")).unwrap();
+        fs::write(root.join("tests/test_main.py"), "def test_ok(): pass\n").unwrap();
+        fs::write(
+            root.join(".claude/worktrees/feat/test_stale.py"),
+            "def test_stale(): pass\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join(".worktrees/other/test_other.py"),
+            "def test_other(): pass\n",
+        )
+        .unwrap();
+
+        let keys: Vec<String> = discover_test_files(root, &[], &[])
+            .expect("discover from root")
+            .into_iter()
+            .map(|t| t.key)
+            .collect();
+        assert_eq!(keys, vec!["tests/test_main.py".to_string()]);
+
+        // Explicitly targeting a hidden worktree directory still works.
+        let targeted: Vec<String> =
+            discover_test_files(root, &[PathBuf::from(".claude/worktrees/feat")], &[])
+                .expect("discover explicit hidden worktree")
+                .into_iter()
+                .map(|t| t.key)
+                .collect();
+        assert_eq!(
+            targeted,
+            vec![".claude/worktrees/feat/test_stale.py".to_string()]
+        );
+    }
+
+    #[test]
+    fn discover_test_files_should_honor_config_and_cli_norecursedirs_overrides() {
+        let guard = crate::process::TempDir::create().expect("create temp dir");
+        let root = guard.path();
+        fs::write(
+            root.join("pytest.ini"),
+            "[pytest]\nnorecursedirs = custom_skip\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join(".hidden")).unwrap();
+        fs::create_dir_all(root.join("worktrees/feat")).unwrap();
+        fs::create_dir_all(root.join("custom_skip")).unwrap();
+        fs::write(root.join("test_root.py"), "def test_r(): pass\n").unwrap();
+        fs::write(root.join(".hidden/test_h.py"), "def test_h(): pass\n").unwrap();
+        fs::write(
+            root.join("worktrees/feat/test_wt.py"),
+            "def test_wt(): pass\n",
+        )
+        .unwrap();
+        fs::write(root.join("custom_skip/test_cs.py"), "def test_cs(): pass\n").unwrap();
+
+        // Explicit pytest.ini norecursedirs without `.*` replaces defaults, matching pytest.
+        let from_ini: Vec<String> = discover_test_files(root, &[], &[])
+            .expect("discover with pytest.ini override")
+            .into_iter()
+            .map(|t| t.key)
+            .collect();
+        assert_eq!(
+            from_ini,
+            vec![
+                ".hidden/test_h.py".to_string(),
+                "test_root.py".to_string(),
+                "worktrees/feat/test_wt.py".to_string(),
+            ]
+        );
+
+        // CLI override replaces pytest.ini norecursedirs.
+        let cli = vec![".*".to_string(), "worktrees".to_string()];
+        let from_cli: Vec<String> =
+            discover_test_files_with_cached_pyproject(root, &[], &[], None, Some(&cli))
+                .expect("discover with CLI override")
+                .into_iter()
+                .map(|t| t.key)
+                .collect();
+        assert_eq!(
+            from_cli,
+            vec![
+                "custom_skip/test_cs.py".to_string(),
+                "test_root.py".to_string(),
+            ]
+        );
     }
 }

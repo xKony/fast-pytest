@@ -1,13 +1,28 @@
 use std::fs;
 use std::path::Path;
 
+use crate::cache::scan_pytest_short_flags;
 use crate::scheduler::SchedulerMode;
+
+/// Pytest's default `norecursedirs` patterns (from `_pytest.python`).
+pub const DEFAULT_NORECURSEDIRS: &[&str] = &[
+    "*.egg",
+    ".*",
+    "_darcs",
+    "build",
+    "CVS",
+    "dist",
+    "node_modules",
+    "venv",
+    "{arch}",
+];
 
 /// Pytest configuration values read from `pytest.ini`, `pyproject.toml`, `tox.ini`, or `setup.cfg`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PytestConfig {
     pub testpaths: Vec<String>,
-    pub norecursedirs: Vec<String>,
+    /// `None` when unset (so pytest defaults apply); `Some(list)` when explicitly configured.
+    pub norecursedirs: Option<Vec<String>>,
     pub cache_dir: Option<String>,
 }
 
@@ -252,15 +267,75 @@ fn parse_toml_string_value(raw: &str) -> Option<String> {
 
 impl PytestConfig {
     pub fn is_empty(&self) -> bool {
-        self.testpaths.is_empty() && self.norecursedirs.is_empty() && self.cache_dir.is_none()
+        self.testpaths.is_empty() && self.norecursedirs.is_none() && self.cache_dir.is_none()
+    }
+
+    /// Return the effective `norecursedirs` patterns, using pytest defaults when unset.
+    pub fn effective_norecursedirs(&self) -> Vec<String> {
+        match &self.norecursedirs {
+            Some(configured) => configured.clone(),
+            None => DEFAULT_NORECURSEDIRS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        }
+    }
+
+    fn set_list(&mut self, key: ConfigKey, values: Vec<String>) {
+        match key {
+            ConfigKey::Testpaths => self.testpaths = values,
+            ConfigKey::Norecursedirs => self.norecursedirs = Some(values),
+        }
     }
 
     fn list_mut(&mut self, key: ConfigKey) -> &mut Vec<String> {
         match key {
             ConfigKey::Testpaths => &mut self.testpaths,
-            ConfigKey::Norecursedirs => &mut self.norecursedirs,
+            ConfigKey::Norecursedirs => self.norecursedirs.get_or_insert_with(Vec::new),
         }
     }
+}
+
+/// Extract the last CLI `-o <key>=<value>` / `--override-ini=<key>=<value>` override before `--`.
+///
+/// Preserves empty values (e.g. `-o norecursedirs=`) so callers can distinguish an explicit
+/// clearing override from the key being absent.
+pub fn extract_cli_ini_override(extra_args: &[String], key: &str) -> Option<String> {
+    let mut result = None;
+    let mut iter = extra_args.iter();
+    while let Some(arg) = iter.next() {
+        let s = arg.as_str();
+        if s == "--" {
+            break;
+        }
+        let override_val = if s == "-o" || s == "--override-ini" {
+            iter.next().map(String::as_str)
+        } else if let Some(rest) = s.strip_prefix("--override-ini=") {
+            Some(rest)
+        } else if let Some(rest) = s.strip_prefix("-o") {
+            (!rest.is_empty()).then_some(rest)
+        } else {
+            None
+        };
+        if let Some(ov) = override_val {
+            if let Some((ov_key, ov_val)) = ov.split_once('=') {
+                if ov_key.trim() == key {
+                    result = Some(ov_val.to_string());
+                }
+            }
+            continue;
+        }
+        if scan_pytest_short_flags(s).consumes_next {
+            iter.next();
+        }
+    }
+    result
+}
+
+/// Extract the last CLI `-o norecursedirs=...` / `--override-ini=norecursedirs=...` override.
+pub fn extract_cli_norecursedirs(extra_args: &[String]) -> Option<Vec<String>> {
+    extract_cli_ini_override(extra_args, "norecursedirs")
+        .map(|val| val.split_whitespace().map(String::from).collect())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -365,7 +440,7 @@ pub fn parse_pyproject_pytest_config(content: &str) -> PytestConfig {
                     PyprojectSection::IniOptions => &mut ini_cfg,
                     PyprojectSection::None => unreachable!(),
                 };
-                *target.list_mut(key) = parse_toml_string_list(&array_buf);
+                target.set_list(key, parse_toml_string_list(&array_buf));
                 active_array_key = None;
                 array_buf.clear();
             }
@@ -410,7 +485,7 @@ pub fn parse_pyproject_pytest_config(content: &str) -> PytestConfig {
         };
         if val.starts_with('[') {
             if contains_unquoted_close_bracket(val) {
-                *target.list_mut(key) = parse_toml_string_list(val);
+                target.set_list(key, parse_toml_string_list(val));
             } else {
                 active_array_key = Some((section, key));
                 array_buf.clear();
@@ -418,7 +493,7 @@ pub fn parse_pyproject_pytest_config(content: &str) -> PytestConfig {
             }
         } else {
             let unquoted = val.trim_matches(|c| c == '"' || c == '\'');
-            *target.list_mut(key) = unquoted.split_whitespace().map(String::from).collect();
+            target.set_list(key, unquoted.split_whitespace().map(String::from).collect());
         }
     }
 
@@ -473,7 +548,7 @@ pub fn parse_ini_pytest_config(content: &str, section_name: &str) -> PytestConfi
             continue;
         }
         if let Some(key) = ConfigKey::parse(raw_key) {
-            *cfg.list_mut(key) = v.split_whitespace().map(String::from).collect();
+            cfg.set_list(key, v.split_whitespace().map(String::from).collect());
             active_key = Some(key);
         }
     }
@@ -567,7 +642,10 @@ norecursedirs = ["examples", "build*"]
 "#;
         let cfg = parse_pyproject_pytest_config(toml);
         assert_eq!(cfg.testpaths, vec!["tests", "integration_tests"]);
-        assert_eq!(cfg.norecursedirs, vec!["examples", "build*"]);
+        assert_eq!(
+            cfg.norecursedirs.as_deref(),
+            Some(&["examples".to_string(), "build*".to_string()][..])
+        );
     }
 
     #[test]
@@ -584,7 +662,10 @@ addopts = ["-ra", "--import-mode=importlib"]
 "#;
         let cfg = parse_pyproject_pytest_config(toml);
         assert_eq!(cfg.testpaths, vec!["tests", "unit_tests"]);
-        assert_eq!(cfg.norecursedirs, vec!["benchmarks", "dist*"]);
+        assert_eq!(
+            cfg.norecursedirs.as_deref(),
+            Some(&["benchmarks".to_string(), "dist*".to_string()][..])
+        );
     }
 
     #[test]
@@ -599,7 +680,7 @@ testpaths = ["tests"]
 "#;
         let cfg = parse_pyproject_pytest_config(toml);
         assert_eq!(cfg.testpaths, vec!["tests"]);
-        assert!(cfg.norecursedirs.is_empty());
+        assert!(cfg.norecursedirs.is_none());
 
         // When [tool.pytest] has no testpaths/norecursedirs, fall back to [tool.pytest.ini_options].
         let fallback_toml = r#"
@@ -624,7 +705,10 @@ norecursedirs = examples dist
 "#;
         let cfg = parse_ini_pytest_config(ini, "pytest");
         assert_eq!(cfg.testpaths, vec!["tests", "extra_tests"]);
-        assert_eq!(cfg.norecursedirs, vec!["examples", "dist"]);
+        assert_eq!(
+            cfg.norecursedirs.as_deref(),
+            Some(&["examples".to_string(), "dist".to_string()][..])
+        );
     }
 
     #[test]
@@ -632,7 +716,10 @@ norecursedirs = examples dist
         let bom_ini = "\u{feff}[pytest]\ntestpaths = tests\nnorecursedirs = dist\n";
         let ini_cfg = parse_ini_pytest_config(bom_ini, "pytest");
         assert_eq!(ini_cfg.testpaths, vec!["tests"]);
-        assert_eq!(ini_cfg.norecursedirs, vec!["dist"]);
+        assert_eq!(
+            ini_cfg.norecursedirs.as_deref(),
+            Some(&["dist".to_string()][..])
+        );
 
         let bom_toml = "\u{feff}[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n";
         let toml_cfg = parse_pyproject_pytest_config(bom_toml);
@@ -650,7 +737,16 @@ testpaths = [
 ]
 "#;
         let cfg = parse_pyproject_pytest_config(toml);
-        assert_eq!(cfg.norecursedirs, vec!["[cache]", "dist", "[tmp]"]);
+        assert_eq!(
+            cfg.norecursedirs.as_deref(),
+            Some(
+                &[
+                    "[cache]".to_string(),
+                    "dist".to_string(),
+                    "[tmp]".to_string()
+                ][..]
+            )
+        );
         assert_eq!(cfg.testpaths, vec!["[unit]", "integration"]);
     }
 
@@ -792,6 +888,75 @@ cache_dir = ".cache/pytest"
         assert_eq!(
             parse_ini_pytest_config(ini, "pytest").cache_dir.as_deref(),
             Some(".my cache/pytest")
+        );
+    }
+
+    #[test]
+    fn effective_norecursedirs_should_use_pytest_defaults_only_when_unset() {
+        let unset = PytestConfig::default();
+        let expected_defaults: Vec<String> = DEFAULT_NORECURSEDIRS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(unset.effective_norecursedirs(), expected_defaults);
+
+        let toml_empty = parse_pyproject_pytest_config("[tool.pytest]\nnorecursedirs = []\n");
+        assert!(!toml_empty.is_empty());
+        assert_eq!(toml_empty.norecursedirs, Some(Vec::new()));
+        assert!(toml_empty.effective_norecursedirs().is_empty());
+
+        let ini_empty = parse_ini_pytest_config("[pytest]\nnorecursedirs =\n", "pytest");
+        assert!(!ini_empty.is_empty());
+        assert_eq!(ini_empty.norecursedirs, Some(Vec::new()));
+        assert!(ini_empty.effective_norecursedirs().is_empty());
+
+        let custom = parse_ini_pytest_config("[pytest]\nnorecursedirs = custom_skip\n", "pytest");
+        assert_eq!(custom.effective_norecursedirs(), vec!["custom_skip"]);
+
+        // Explicit [tool.pytest] norecursedirs = [] wins over [tool.pytest.ini_options].
+        let override_empty = parse_pyproject_pytest_config(
+            "[tool.pytest.ini_options]\nnorecursedirs = [\"legacy\"]\n\n[tool.pytest]\nnorecursedirs = []\n",
+        );
+        assert_eq!(override_empty.norecursedirs, Some(Vec::new()));
+
+        let ini_multiline =
+            parse_ini_pytest_config("[pytest]\nnorecursedirs =\n    foo\n    bar\n", "pytest");
+        assert_eq!(ini_multiline.effective_norecursedirs(), vec!["foo", "bar"]);
+    }
+
+    #[test]
+    fn extract_cli_ini_override_and_norecursedirs_should_match_pytest_precedence() {
+        let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        assert_eq!(extract_cli_norecursedirs(&to_vec(&["-q"])), None);
+        assert_eq!(
+            extract_cli_norecursedirs(&to_vec(&["-k", "norecursedirs=foo"])),
+            None
+        );
+        assert_eq!(
+            extract_cli_norecursedirs(&to_vec(&["--", "-o", "norecursedirs=ignored"])),
+            None
+        );
+        assert_eq!(
+            extract_cli_norecursedirs(&to_vec(&[
+                "-o",
+                "norecursedirs=first",
+                "--override-ini=norecursedirs = .* worktrees",
+            ])),
+            Some(to_vec(&[".*", "worktrees"]))
+        );
+        assert_eq!(
+            extract_cli_norecursedirs(&to_vec(&["-onorecursedirs="])),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            extract_cli_norecursedirs(&to_vec(&["--override-ini", "norecursedirs=a b"])),
+            Some(to_vec(&["a", "b"]))
+        );
+        assert_eq!(
+            extract_cli_ini_override(&to_vec(&["-o", "cache_dir = .custom "]), "cache_dir")
+                .as_deref(),
+            Some(" .custom ")
         );
     }
 }

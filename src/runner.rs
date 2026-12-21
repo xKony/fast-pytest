@@ -15,7 +15,7 @@ use crate::process::{
     append_output, cancel_flag, install_signal_handler, run_child_cancellable, TempDir,
 };
 use crate::progress::{LiveCounts, ProgressReporter};
-use crate::pytest_config::load_pytest_config_with_cached_pyproject;
+use crate::pytest_config::{extract_cli_ini_override, load_pytest_config_with_cached_pyproject};
 use crate::reports::{
     finalize_coverage, parse_pytest_summary_counts, write_merged_junit_xml, CoverageConfig,
     TestCounts,
@@ -829,36 +829,9 @@ fn has_cacheprovider_disabled(extra_args: &[String]) -> bool {
 
 /// Extract the last CLI `-o cache_dir=...` / `--override-ini=cache_dir=...` override.
 fn extract_cli_cache_dir(extra_args: &[String]) -> Option<String> {
-    let mut result = None;
-    let mut iter = extra_args.iter();
-    while let Some(arg) = iter.next() {
-        let s = arg.as_str();
-        if s == "--" {
-            break;
-        }
-        let override_val = if s == "-o" || s == "--override-ini" {
-            iter.next().map(String::as_str)
-        } else if let Some(rest) = s.strip_prefix("--override-ini=") {
-            Some(rest)
-        } else if let Some(rest) = s.strip_prefix("-o") {
-            (!rest.is_empty()).then_some(rest)
-        } else {
-            None
-        };
-        if let Some(ov) = override_val {
-            if let Some(val) = ov.strip_prefix("cache_dir=") {
-                let trimmed = val.trim();
-                if !trimmed.is_empty() {
-                    result = Some(trimmed.to_string());
-                }
-            }
-            continue;
-        }
-        if scan_pytest_short_flags(s).consumes_next {
-            iter.next();
-        }
-    }
-    result
+    extract_cli_ini_override(extra_args, "cache_dir")
+        .map(|val| val.trim().to_string())
+        .filter(|val| !val.is_empty())
 }
 
 /// Remove `--cache-clear` (before `--`) so the coordinator can clear the cache once

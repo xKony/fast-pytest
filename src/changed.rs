@@ -65,6 +65,7 @@ pub fn discover_changed_tests(
         base_ref,
         cache_file,
         None,
+        None,
     )
 }
 
@@ -77,6 +78,7 @@ pub fn discover_changed_tests_with_cached_pyproject(
     base_ref: Option<&str>,
     cache_file: &Path,
     cached_pyproject: Option<&str>,
+    cli_norecursedirs: Option<&[String]>,
 ) -> Result<Vec<TestFile>, String> {
     let ignored_cache_key = cache_file
         .strip_prefix(root)
@@ -89,7 +91,10 @@ pub fn discover_changed_tests_with_cached_pyproject(
         return Ok(Vec::new());
     }
 
-    let pytest_cfg = load_pytest_config_with_cached_pyproject(root, cached_pyproject);
+    let mut pytest_cfg = load_pytest_config_with_cached_pyproject(root, cached_pyproject);
+    if let Some(cli) = cli_norecursedirs {
+        pytest_cfg.norecursedirs = Some(cli.to_vec());
+    }
 
     if changed_files
         .iter()
@@ -137,7 +142,8 @@ pub fn discover_changed_tests_with_cached_pyproject(
     let mut data_direct_matches: Vec<Vec<usize>> = vec![Vec::new(); data_matcher.len()];
     let mut data_dir_matches: Vec<Vec<usize>> = vec![Vec::new(); data_matcher.len()];
 
-    walk_files(root, &pytest_cfg.norecursedirs, &mut |path, name| {
+    let norecursedirs = pytest_cfg.effective_norecursedirs();
+    walk_files(root, &norecursedirs, &mut |path, name| {
         let mut conftest_dir = None;
         if name == "conftest.py" {
             if let Some(dir) = path.parent() {
@@ -2029,5 +2035,78 @@ mod tests {
         let tests = discover_changed_tests(&repo_root, &[], &[], None, &cache).unwrap();
         let keys: Vec<String> = tests.into_iter().map(|t| t.key).collect();
         assert_eq!(keys, vec!["tests/suite/test_kept.py".to_string()]);
+    }
+
+    #[test]
+    fn discover_changed_tests_should_skip_default_and_cli_norecursedirs() {
+        let repo = crate::process::TempDir::create().expect("create temp repo");
+        let repo_root = repo.path().to_path_buf();
+
+        run_test_git(&repo_root, &["init", "-q"]);
+        run_test_git(&repo_root, &["config", "user.name", "Test User"]);
+        run_test_git(&repo_root, &["config", "user.email", "test@example.com"]);
+
+        fs::create_dir_all(repo_root.join("tests")).unwrap();
+        fs::create_dir_all(repo_root.join(".worktrees/feat")).unwrap();
+        fs::create_dir_all(repo_root.join("worktrees/feat")).unwrap();
+        fs::write(repo_root.join("tests/test_real.py"), "def test_r(): pass\n").unwrap();
+        fs::write(
+            repo_root.join(".worktrees/feat/test_hidden.py"),
+            "def test_h(): pass\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_root.join("worktrees/feat/test_plain.py"),
+            "def test_p(): pass\n",
+        )
+        .unwrap();
+        run_test_git(&repo_root, &["add", "."]);
+        run_test_git(&repo_root, &["commit", "-q", "-m", "init"]);
+
+        fs::write(
+            repo_root.join("tests/test_real.py"),
+            "def test_r(): pass\n# changed\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_root.join(".worktrees/feat/test_hidden.py"),
+            "def test_h(): pass\n# changed\n",
+        )
+        .unwrap();
+        fs::write(
+            repo_root.join("worktrees/feat/test_plain.py"),
+            "def test_p(): pass\n# changed\n",
+        )
+        .unwrap();
+
+        let cache = repo_root.join(".fast-pytest-cache.json");
+        let default_keys: Vec<String> = discover_changed_tests(&repo_root, &[], &[], None, &cache)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.key)
+            .collect();
+        assert_eq!(
+            default_keys,
+            vec![
+                "tests/test_real.py".to_string(),
+                "worktrees/feat/test_plain.py".to_string(),
+            ]
+        );
+
+        let cli = vec![".*".to_string(), "worktrees".to_string()];
+        let cli_keys: Vec<String> = discover_changed_tests_with_cached_pyproject(
+            &repo_root,
+            &[],
+            &[],
+            None,
+            &cache,
+            None,
+            Some(&cli),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|t| t.key)
+        .collect();
+        assert_eq!(cli_keys, vec!["tests/test_real.py".to_string()]);
     }
 }
