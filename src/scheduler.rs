@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 
 use crate::cache::{target_file_key, TimingCache};
 use crate::discovery::TestFile;
@@ -286,6 +286,12 @@ const MAX_COLD_EST_SCALE: f64 = 10.0;
 /// EMA smoothing factor when updating cold-estimate calibration multipliers.
 const COLD_EST_EMA_ALPHA: f64 = 0.3;
 
+/// Upper bound on pure conftest bonus relative to `max_est` (`0.25 * AFFINITY_BONUS_WEIGHT`).
+const PURE_CONFTEST_BONUS_FACTOR: f64 = 0.25 * AFFINITY_BONUS_WEIGHT;
+
+/// Relative floating-point slack when comparing upper-bound scores against `best_score`.
+const BONUS_BOUND_EPS: f64 = 1e-12;
+
 /// Interned pending work unit inside [`WorkQueue`] so affinity scoring uses dense
 /// array indexing instead of repeated string hashing.
 #[derive(Debug)]
@@ -297,6 +303,65 @@ struct PendingEntry {
     conftest_id: Option<usize>,
 }
 
+/// Pending slots sharing identical affinity metadata so `score_entry` and
+/// `is_batch_compatible` agree on every member and the lowest `slot` always wins.
+#[derive(Debug)]
+struct AffinityGroup {
+    /// Positive-weight interned import IDs shared by all members (empty iff `is_pure`).
+    pos_import_ids: Vec<usize>,
+    total_import_weight: f64,
+    conftest_id: Option<usize>,
+    is_pure: bool,
+    /// Live slots ordered by ascending `slot` (exact immutable LPT rank).
+    slots: BTreeSet<usize>,
+    /// Cached minimum element of `slots` for O(1) head reads.
+    head_slot: Option<usize>,
+}
+
+impl AffinityGroup {
+    fn first_slot_from(&self, min_slot: usize) -> Option<usize> {
+        let head = self.head_slot?;
+        if head >= min_slot {
+            Some(head)
+        } else {
+            self.slots.range(min_slot..).next().copied()
+        }
+    }
+}
+
+/// Max-heap entry for `pop_batch` matching [`is_better_candidate`] ordering exactly.
+#[derive(Debug, Clone, Copy)]
+struct HeapCandidate {
+    score: f64,
+    est: f64,
+    slot: usize,
+    group_id: usize,
+}
+
+impl PartialEq for HeapCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for HeapCandidate {}
+
+impl PartialOrd for HeapCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for HeapCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.score
+            .total_cmp(&other.score)
+            .then_with(|| self.est.total_cmp(&other.est))
+            // Lower `slot` means higher `affinity_imports.len()` or earlier `target`.
+            .then_with(|| other.slot.cmp(&self.slot))
+    }
+}
+
 /// A batch of affinity-compatible work units dispatched from [`WorkQueue`], carrying
 /// the queue's own IDF-based purity classification so cold-duration calibration matches
 /// the bucket used for remaining-work accounting.
@@ -306,24 +371,51 @@ pub struct DispatchedBatch {
     pub is_pure: bool,
 }
 
+#[derive(Clone, Copy)]
+struct SeedBest {
+    slot: usize,
+    est: f64,
+    score: f64,
+    own_imp: f64,
+    own_conf: f64,
+    other_overlap: f64,
+    is_import: bool,
+}
+
+struct BatchState {
+    seed_imports: Vec<usize>,
+    seed_pos_imports: Vec<usize>,
+    seed_weight: f64,
+    seed_conftest: Option<usize>,
+    groups: Option<Vec<usize>>,
+    heap: BinaryHeap<HeapCandidate>,
+}
+
 /// Central LPT + import-affinity work-stealing queue shared across persistent workers.
 ///
-/// Import names and `conftest.py` directories are interned once at construction time so
-/// each dispatch scores pending items with dense `bool` lookups and removes the chosen
-/// entry with `Vec::swap_remove`, avoiding `O(N)` element shifts and string hashing in
-/// the hot loop. An inverted index (`import_to_slots` / `zero_weight_by_conftest`) lets
-/// `pop_batch` scan only compatible candidates instead of every pending entry.
+/// Import names and `conftest.py` directories are interned once at construction time, and
+/// pending slots are grouped by identical affinity metadata (`AffinityGroup`) with live
+/// slots ordered by immutable LPT rank (`slot`). Duration-ordered group-head indices
+/// (`pure_by_slot`, `import_by_slot`, `import_to_group_heads`,
+/// `conftest_to_import_group_heads`) allow exact `current_max_est()` in `O(1)`,
+/// upper-bounded seed selection in `pop_next_entry`, and cursor/heap-based micro-batch
+/// packing in `pop_batch` without `O(K^2)` rescans or `O(N)` full-queue scans.
 /// Deterministic LPT tie-breaking is preserved explicitly.
 #[derive(Debug)]
 pub struct WorkQueue {
     pending: Vec<PendingEntry>,
     slot_to_pending: Vec<Option<usize>>,
-    import_to_slots: Vec<Vec<usize>>,
-    zero_weight_by_conftest: Vec<Vec<usize>>,
-    slot_seen: Vec<u32>,
+    slot_raw_est_desc: Vec<f64>,
+    slot_group: Vec<usize>,
+    groups: Vec<AffinityGroup>,
+    pure_group_by_conftest: Vec<Option<usize>>,
+    pure_by_slot: BTreeSet<(usize, usize)>,
+    import_by_slot: BTreeSet<(usize, usize)>,
+    import_to_group_heads: Vec<BTreeSet<(usize, usize)>>,
+    import_min_group_weight: Vec<f64>,
+    conftest_to_import_group_heads: Vec<BTreeSet<(usize, usize)>>,
+    group_seen: Vec<u32>,
     seen_epoch: u32,
-    cached_max_est: Option<f64>,
-    max_est_count: usize,
     pure_remaining_secs: f64,
     import_remaining_secs: f64,
     cold_calibration_enabled: bool,
@@ -339,6 +431,8 @@ pub struct WorkQueue {
     worker_started: Vec<bool>,
     worker_imports: Vec<Vec<bool>>,
     worker_conftests: Vec<Vec<bool>>,
+    worker_warm_imports: Vec<Vec<usize>>,
+    worker_warm_conftests: Vec<Vec<usize>>,
     claimed_imports: Vec<bool>,
     batch_overhead_secs: f64,
     batch_overhead_samples: usize,
@@ -371,20 +465,14 @@ impl WorkQueue {
                 .then_with(|| a.target.cmp(&b.target))
         });
 
-        let (cached_max_est, max_est_count) = match units.first() {
-            Some(first) => {
-                let clamped = first.estimated_secs.max(0.05);
-                let count = units.iter().filter(|u| u.estimated_secs >= clamped).count();
-                (Some(clamped), count)
-            }
-            None => (None, 0),
-        };
         let total_units = units.len();
         let mut import_intern: HashMap<String, usize> = HashMap::new();
         let mut conftest_intern: HashMap<String, usize> = HashMap::new();
         let mut pending = Vec::with_capacity(total_units);
+        let mut slot_raw_est_desc = Vec::with_capacity(total_units);
 
         for (slot, unit) in units.into_iter().enumerate() {
+            slot_raw_est_desc.push(unit.estimated_secs);
             let mut import_ids: Vec<usize> = unit
                 .affinity_imports
                 .iter()
@@ -432,8 +520,6 @@ impl WorkQueue {
             .map(|df| import_idf_weight(df, total_docs))
             .collect();
 
-        let mut import_to_slots: Vec<Vec<usize>> = vec![Vec::new(); num_imports];
-        let mut zero_weight_by_conftest: Vec<Vec<usize>> = vec![Vec::new(); num_conftests + 1];
         let mut pure_remaining_secs = 0.0_f64;
         let mut import_remaining_secs = 0.0_f64;
         let slot_to_pending: Vec<Option<usize>> = (0..total_units).map(Some).collect();
@@ -442,18 +528,93 @@ impl WorkQueue {
             entry.total_import_weight = entry.import_ids.iter().map(|&id| import_weights[id]).sum();
             if entry.total_import_weight <= 0.0 {
                 pure_remaining_secs += entry.unit.estimated_secs;
-                let bucket_idx = entry.conftest_id.unwrap_or(num_conftests);
-                zero_weight_by_conftest[bucket_idx].push(entry.slot);
             } else {
                 import_remaining_secs += entry.unit.estimated_secs;
-                for &id in &entry.import_ids {
-                    if import_weights[id] > 0.0 {
-                        import_to_slots[id].push(entry.slot);
-                    }
+            }
+        }
+
+        let mut pure_group_by_conftest: Vec<Option<usize>> = vec![None; num_conftests + 1];
+        let mut import_group_intern: HashMap<(&[usize], Option<usize>), usize> = HashMap::new();
+        let mut groups: Vec<AffinityGroup> = Vec::new();
+        let mut slot_group: Vec<usize> = Vec::with_capacity(total_units);
+
+        for entry in &pending {
+            let gid = if entry.total_import_weight <= 0.0 {
+                let bucket_idx = entry.conftest_id.unwrap_or(num_conftests);
+                if let Some(gid) = pure_group_by_conftest[bucket_idx] {
+                    gid
+                } else {
+                    let gid = groups.len();
+                    pure_group_by_conftest[bucket_idx] = Some(gid);
+                    groups.push(AffinityGroup {
+                        pos_import_ids: Vec::new(),
+                        total_import_weight: 0.0,
+                        conftest_id: entry.conftest_id,
+                        is_pure: true,
+                        slots: BTreeSet::new(),
+                        head_slot: None,
+                    });
+                    gid
+                }
+            } else {
+                let key = (entry.import_ids.as_slice(), entry.conftest_id);
+                if let Some(&gid) = import_group_intern.get(&key) {
+                    gid
+                } else {
+                    let gid = groups.len();
+                    import_group_intern.insert(key, gid);
+                    let pos_import_ids = entry
+                        .import_ids
+                        .iter()
+                        .copied()
+                        .filter(|&id| import_weights[id] > 0.0)
+                        .collect();
+                    groups.push(AffinityGroup {
+                        pos_import_ids,
+                        total_import_weight: entry.total_import_weight,
+                        conftest_id: entry.conftest_id,
+                        is_pure: false,
+                        slots: BTreeSet::new(),
+                        head_slot: None,
+                    });
+                    gid
+                }
+            };
+            groups[gid].slots.insert(entry.slot);
+            slot_group.push(gid);
+        }
+        drop(import_group_intern);
+
+        let mut pure_by_slot: BTreeSet<(usize, usize)> = BTreeSet::new();
+        let mut import_by_slot: BTreeSet<(usize, usize)> = BTreeSet::new();
+        let mut import_to_group_heads: Vec<BTreeSet<(usize, usize)>> =
+            vec![BTreeSet::new(); num_imports];
+        let mut import_min_group_weight: Vec<f64> = vec![f64::INFINITY; num_imports];
+        let mut conftest_to_import_group_heads: Vec<BTreeSet<(usize, usize)>> =
+            vec![BTreeSet::new(); num_conftests];
+
+        for (gid, group) in groups.iter_mut().enumerate() {
+            let head = group.slots.first().copied();
+            group.head_slot = head;
+            let Some(head_slot) = head else {
+                continue;
+            };
+            if group.is_pure {
+                pure_by_slot.insert((head_slot, gid));
+            } else {
+                import_by_slot.insert((head_slot, gid));
+                for &imp in &group.pos_import_ids {
+                    import_to_group_heads[imp].insert((head_slot, gid));
+                    import_min_group_weight[imp] =
+                        import_min_group_weight[imp].min(group.total_import_weight);
+                }
+                if let Some(cid) = group.conftest_id {
+                    conftest_to_import_group_heads[cid].insert((head_slot, gid));
                 }
             }
         }
 
+        let group_seen = vec![0; groups.len()];
         let serial_enabled = serial_imports.is_some();
         let mut serial_import_ids: Vec<usize> = serial_imports
             .into_iter()
@@ -466,12 +627,17 @@ impl WorkQueue {
         Self {
             pending,
             slot_to_pending,
-            import_to_slots,
-            zero_weight_by_conftest,
-            slot_seen: vec![0; total_units],
+            slot_raw_est_desc,
+            slot_group,
+            groups,
+            pure_group_by_conftest,
+            pure_by_slot,
+            import_by_slot,
+            import_to_group_heads,
+            import_min_group_weight,
+            conftest_to_import_group_heads,
+            group_seen,
             seen_epoch: 0,
-            cached_max_est,
-            max_est_count,
             pure_remaining_secs,
             import_remaining_secs,
             cold_calibration_enabled: false,
@@ -487,6 +653,8 @@ impl WorkQueue {
             worker_started: vec![false; slots],
             worker_imports: vec![vec![false; num_imports]; slots],
             worker_conftests: vec![vec![false; num_conftests]; slots],
+            worker_warm_imports: vec![Vec::new(); slots],
+            worker_warm_conftests: vec![Vec::new(); slots],
             claimed_imports: vec![false; num_imports],
             batch_overhead_secs: DEFAULT_BATCH_OVERHEAD_SECS,
             batch_overhead_samples: 0,
@@ -532,8 +700,6 @@ impl WorkQueue {
                 .clamp(MIN_COLD_EST_SCALE, MAX_COLD_EST_SCALE);
         }
         *samples += 1;
-        self.cached_max_est = None;
-        self.max_est_count = 0;
     }
 
     fn effective_remaining_secs(&self) -> f64 {
@@ -543,7 +709,7 @@ impl WorkQueue {
 
     fn next_seen_epoch(&mut self) -> u32 {
         if self.seen_epoch == u32::MAX {
-            self.slot_seen.fill(0);
+            self.group_seen.fill(0);
             self.seen_epoch = 1;
         } else {
             self.seen_epoch += 1;
@@ -639,29 +805,67 @@ impl WorkQueue {
                 .resize_with(worker_id + 1, || vec![false; num_imports]);
             self.worker_conftests
                 .resize_with(worker_id + 1, || vec![false; num_conftests]);
+            self.worker_warm_imports
+                .resize_with(worker_id + 1, Vec::new);
+            self.worker_warm_conftests
+                .resize_with(worker_id + 1, Vec::new);
         }
     }
 
-    fn current_max_est(&mut self) -> f64 {
-        if let Some(max_est) = self.cached_max_est {
-            return max_est;
+    fn current_max_est(&self) -> f64 {
+        let pure_max = self.pure_by_slot.first().map_or(0.0, |&(slot, _)| {
+            self.slot_raw_est_desc[slot] * self.pure_cold_scale
+        });
+        let import_max = self.import_by_slot.first().map_or(0.0, |&(slot, _)| {
+            self.slot_raw_est_desc[slot] * self.import_cold_scale
+        });
+        pure_max.max(import_max).max(0.05)
+    }
+
+    fn advance_min_slot(&self, current_min_slot: usize, room: f64, scale: f64) -> usize {
+        let max_est = room + BATCH_ROOM_EPS;
+        if current_min_slot >= self.slot_raw_est_desc.len()
+            || self.slot_raw_est_desc[current_min_slot] * scale <= max_est
+        {
+            return current_min_slot;
         }
-        let pure_scale = self.pure_cold_scale;
-        let import_scale = self.import_cold_scale;
-        let max_est = self
-            .pending
-            .iter()
-            .map(|e| entry_effective_est(e, pure_scale, import_scale))
-            .fold(0.0_f64, f64::max)
-            .max(0.05);
-        let count = self
-            .pending
-            .iter()
-            .filter(|e| entry_effective_est(e, pure_scale, import_scale) >= max_est)
-            .count();
-        self.cached_max_est = Some(max_est);
-        self.max_est_count = count;
-        max_est
+        current_min_slot
+            + self.slot_raw_est_desc[current_min_slot..]
+                .partition_point(|&raw| raw * scale > max_est)
+    }
+
+    fn remove_slot_from_group(&mut self, slot: usize) {
+        let gid = self.slot_group[slot];
+        let group = &mut self.groups[gid];
+        group.slots.remove(&slot);
+        if group.head_slot == Some(slot) {
+            let old_head = slot;
+            let new_head = group.slots.first().copied();
+            group.head_slot = new_head;
+            if group.is_pure {
+                self.pure_by_slot.remove(&(old_head, gid));
+                if let Some(nh) = new_head {
+                    self.pure_by_slot.insert((nh, gid));
+                }
+            } else {
+                self.import_by_slot.remove(&(old_head, gid));
+                if let Some(nh) = new_head {
+                    self.import_by_slot.insert((nh, gid));
+                }
+                for &imp in &group.pos_import_ids {
+                    self.import_to_group_heads[imp].remove(&(old_head, gid));
+                    if let Some(nh) = new_head {
+                        self.import_to_group_heads[imp].insert((nh, gid));
+                    }
+                }
+                if let Some(cid) = group.conftest_id {
+                    self.conftest_to_import_group_heads[cid].remove(&(old_head, gid));
+                    if let Some(nh) = new_head {
+                        self.conftest_to_import_group_heads[cid].insert((nh, gid));
+                    }
+                }
+            }
+        }
     }
 
     fn remove_pending(&mut self, idx: usize) -> PendingEntry {
@@ -670,33 +874,68 @@ impl WorkQueue {
         if idx < self.pending.len() {
             self.slot_to_pending[self.pending[idx].slot] = Some(idx);
         }
-        let entry_eff_est =
-            entry_effective_est(&entry, self.pure_cold_scale, self.import_cold_scale);
+        self.remove_slot_from_group(entry.slot);
         if self.pending.is_empty() {
             self.pure_remaining_secs = 0.0;
             self.import_remaining_secs = 0.0;
-            self.cached_max_est = None;
-            self.max_est_count = 0;
+        } else if entry.total_import_weight <= 0.0 {
+            self.pure_remaining_secs =
+                (self.pure_remaining_secs - entry.unit.estimated_secs).max(0.0);
         } else {
-            if entry.total_import_weight <= 0.0 {
-                self.pure_remaining_secs =
-                    (self.pure_remaining_secs - entry.unit.estimated_secs).max(0.0);
-            } else {
-                self.import_remaining_secs =
-                    (self.import_remaining_secs - entry.unit.estimated_secs).max(0.0);
-            }
-            if let Some(max_est) = self.cached_max_est {
-                if entry_eff_est >= max_est {
-                    if self.max_est_count > 1 {
-                        self.max_est_count -= 1;
-                    } else {
-                        self.cached_max_est = None;
-                        self.max_est_count = 0;
-                    }
-                }
-            }
+            self.import_remaining_secs =
+                (self.import_remaining_secs - entry.unit.estimated_secs).max(0.0);
         }
         entry
+    }
+
+    fn consider_seed_slot(
+        &self,
+        slot: usize,
+        worker_id: usize,
+        max_est: f64,
+        best: &mut Option<SeedBest>,
+    ) {
+        let Some(idx) = self.slot_to_pending[slot] else {
+            return;
+        };
+        let entry = &self.pending[idx];
+        let est = entry_effective_est(entry, self.pure_cold_scale, self.import_cold_scale);
+        let (score, own_imp, own_conf, other_overlap) = score_entry_parts(
+            entry,
+            est,
+            max_est,
+            &self.import_weights,
+            &self.worker_imports[worker_id],
+            &self.worker_conftests[worker_id],
+            &self.claimed_imports,
+        );
+        let replace = match *best {
+            None => true,
+            Some(prev) => {
+                let Some(best_idx) = self.slot_to_pending[prev.slot] else {
+                    return;
+                };
+                is_better_candidate(
+                    &entry.unit,
+                    est,
+                    score,
+                    &self.pending[best_idx].unit,
+                    prev.est,
+                    prev.score,
+                )
+            }
+        };
+        if replace {
+            *best = Some(SeedBest {
+                slot,
+                est,
+                score,
+                own_imp,
+                own_conf,
+                other_overlap,
+                is_import: entry.total_import_weight > 0.0,
+            });
+        }
     }
 
     fn pop_next_entry(&mut self, worker_id: usize) -> Option<PendingEntry> {
@@ -706,50 +945,128 @@ impl WorkQueue {
         self.ensure_worker_slot(worker_id);
 
         let max_est = self.current_max_est();
-        let pure_scale = self.pure_cold_scale;
         let import_scale = self.import_cold_scale;
-        let my_imports = &self.worker_imports[worker_id];
-        let my_conftests = &self.worker_conftests[worker_id];
+        let epoch = self.next_seen_epoch();
+        let mut best: Option<SeedBest> = None;
 
-        let mut best_idx = 0usize;
-        let mut best_est = entry_effective_est(&self.pending[0], pure_scale, import_scale);
-        let mut best_score = score_entry(
-            &self.pending[0],
-            best_est,
-            max_est,
-            &self.import_weights,
-            my_imports,
-            my_conftests,
-            &self.claimed_imports,
-        );
-
-        for (idx, entry) in self.pending.iter().enumerate().skip(1) {
-            let est = entry_effective_est(entry, pure_scale, import_scale);
-            let score = score_entry(
-                entry,
-                est,
-                max_est,
-                &self.import_weights,
-                my_imports,
-                my_conftests,
-                &self.claimed_imports,
-            );
-            if is_better_candidate(
-                &entry.unit,
-                est,
-                score,
-                &self.pending[best_idx].unit,
-                best_est,
-                best_score,
-            ) {
-                best_score = score;
-                best_est = est;
-                best_idx = idx;
+        // 1. Pure candidates: the global pure head dominates all cold pure groups;
+        //    warm pure groups get a constant conftest bonus so check each warm conftest.
+        if let Some(&(slot, _)) = self.pure_by_slot.first() {
+            self.consider_seed_slot(slot, worker_id, max_est, &mut best);
+        }
+        for i in 0..self.worker_warm_conftests[worker_id].len() {
+            let cid = self.worker_warm_conftests[worker_id][i];
+            if let Some(gid) = self.pure_group_by_conftest[cid] {
+                if let Some(slot) = self.groups[gid].head_slot {
+                    self.consider_seed_slot(slot, worker_id, max_est, &mut best);
+                }
             }
         }
 
+        // 2a. Warm import-bearing groups sharing at least one warm positive-weight import.
+        //     `worker_warm_imports[worker_id]` is kept sorted by descending IDF weight so
+        //     high-weight matches tighten `best.score` before low-IDF shared imports are
+        //     inspected, and `rem_warm_weight / import_min_group_weight[imp]` bounds every
+        //     unseen group's import overlap strictly.
+        let own_conf_upper = if self.worker_warm_conftests[worker_id].is_empty() {
+            0.0
+        } else {
+            0.25
+        };
+        let num_warm_imps = self.worker_warm_imports[worker_id].len();
+        for i in 0..num_warm_imps {
+            let imp = self.worker_warm_imports[worker_id][i];
+            let list = &self.import_to_group_heads[imp];
+            if list.is_empty() {
+                continue;
+            }
+            let rem_warm_weight: f64 = self.worker_warm_imports[worker_id][i..]
+                .iter()
+                .map(|&id| self.import_weights[id])
+                .sum();
+            let min_group_weight = self.import_min_group_weight[imp];
+            let own_imp_upper = if min_group_weight > 0.0 && min_group_weight.is_finite() {
+                (rem_warm_weight / min_group_weight).min(1.0)
+            } else {
+                1.0
+            };
+            let max_bonus_slack =
+                (own_imp_upper + own_conf_upper) * max_est * AFFINITY_BONUS_WEIGHT
+                    + max_est * BONUS_BOUND_EPS;
+            for &(slot, gid) in list {
+                let est = self.slot_raw_est_desc[slot] * import_scale;
+                if let Some(prev) = best {
+                    if est + max_bonus_slack < prev.score
+                        || (prev.is_import
+                            && prev.other_overlap == 0.0
+                            && prev.own_conf >= own_conf_upper
+                            && prev.own_imp >= own_imp_upper
+                            && prev.est == est
+                            && prev.slot < slot)
+                    {
+                        break;
+                    }
+                }
+                if self.group_seen[gid] == epoch {
+                    continue;
+                }
+                self.group_seen[gid] = epoch;
+                self.consider_seed_slot(slot, worker_id, max_est, &mut best);
+            }
+        }
+
+        // 2b. Unseen import-bearing groups sharing a warm conftest have zero import
+        //     overlap with `worker_id`, so their bonus is strictly bounded by 0.125 * max_est.
+        let conf_bonus_slack = max_est * (PURE_CONFTEST_BONUS_FACTOR + BONUS_BOUND_EPS);
+        for i in 0..self.worker_warm_conftests[worker_id].len() {
+            let cid = self.worker_warm_conftests[worker_id][i];
+            let list = &self.conftest_to_import_group_heads[cid];
+            for &(slot, gid) in list {
+                let est = self.slot_raw_est_desc[slot] * import_scale;
+                if let Some(prev) = best {
+                    if est + conf_bonus_slack < prev.score
+                        || (prev.is_import
+                            && prev.other_overlap == 0.0
+                            && prev.own_conf >= 0.25
+                            && prev.est == est
+                            && prev.slot < slot)
+                    {
+                        break;
+                    }
+                }
+                if self.group_seen[gid] == epoch {
+                    continue;
+                }
+                self.group_seen[gid] = epoch;
+                self.consider_seed_slot(slot, worker_id, max_est, &mut best);
+            }
+        }
+
+        // 3. Remaining import-bearing groups have zero own_overlap (score <= est),
+        //    so break as soon as `est` can no longer match or beat `best`.
+        for &(slot, gid) in &self.import_by_slot {
+            let est = self.slot_raw_est_desc[slot] * import_scale;
+            if let Some(prev) = best {
+                if est < prev.score
+                    || (prev.score <= prev.est
+                        && est == prev.score
+                        && (prev.est > est
+                            || (prev.is_import && prev.est == est && prev.slot < slot)))
+                {
+                    break;
+                }
+            }
+            if self.group_seen[gid] == epoch {
+                continue;
+            }
+            self.group_seen[gid] = epoch;
+            self.consider_seed_slot(slot, worker_id, max_est, &mut best);
+        }
+
+        let best = best?;
+        let best_idx = self.slot_to_pending[best.slot]?;
         let entry = self.remove_pending(best_idx);
-        self.record_worker_warmth(worker_id, &entry);
+        let _ = self.record_worker_warmth(worker_id, &entry);
 
         Some(entry)
     }
@@ -787,25 +1104,97 @@ impl WorkQueue {
         let seed_imports = seed.import_ids;
         let seed_weight = seed.total_import_weight;
         let seed_conftest = seed.conftest_id;
-        // `find_best_batch_candidate` never mixes zero-weight and positive-weight units,
-        // so the seed's classification applies to the entire batch.
+        // Never mix zero-weight and positive-weight units, so the seed's classification
+        // applies to the entire batch.
         let is_pure = seed_weight <= 0.0;
+
+        if is_pure {
+            let bucket_idx = seed_conftest.unwrap_or(self.num_conftests);
+            if let Some(gid) = self.pure_group_by_conftest[bucket_idx] {
+                let scale = self.pure_cold_scale;
+                let mut min_slot = 0usize;
+                while batch_est < budget && !self.groups[gid].slots.is_empty() {
+                    let room = budget - batch_est;
+                    min_slot = self.advance_min_slot(min_slot, room, scale);
+                    let Some(slot) = self.groups[gid].first_slot_from(min_slot) else {
+                        break;
+                    };
+                    let Some(idx) = self.slot_to_pending[slot] else {
+                        break;
+                    };
+                    let entry = self.remove_pending(idx);
+                    batch_est +=
+                        entry_effective_est(&entry, self.pure_cold_scale, self.import_cold_scale);
+                    let _ = self.record_worker_warmth(worker_id, &entry);
+                    batch.push(entry.unit);
+                }
+            }
+            return Some(DispatchedBatch {
+                units: batch,
+                is_pure,
+            });
+        }
+
+        let mut seed_pos_imports: Vec<usize> = seed_imports
+            .iter()
+            .copied()
+            .filter(|&imp| self.import_weights[imp] > 0.0)
+            .collect();
+        // Sort descending by IDF weight so `rebuild_batch_heap` can stop once the
+        // remaining unscanned seed imports cannot meet MIN_BATCH_IMPORT_JACCARD.
+        seed_pos_imports.sort_by(|&a, &b| {
+            self.import_weights[b]
+                .total_cmp(&self.import_weights[a])
+                .then_with(|| a.cmp(&b))
+        });
+        let mut state = BatchState {
+            seed_imports,
+            seed_pos_imports,
+            seed_weight,
+            seed_conftest,
+            groups: None,
+            heap: BinaryHeap::new(),
+        };
+        let scale = self.import_cold_scale;
+        let mut min_slot = 0usize;
+        let mut heap_valid = false;
+        let mut heap_max_est = 0.0_f64;
 
         while batch_est < budget && !self.pending.is_empty() {
             let room = budget - batch_est;
-            let Some(next_idx) = self.find_best_batch_candidate(
-                worker_id,
-                &seed_imports,
-                seed_weight,
-                seed_conftest,
-                room,
-            ) else {
+            let max_est = self.current_max_est();
+            min_slot = self.advance_min_slot(min_slot, room, scale);
+
+            if !heap_valid || heap_max_est != max_est {
+                self.rebuild_batch_heap(worker_id, min_slot, max_est, &mut state);
+                heap_valid = true;
+                heap_max_est = max_est;
+            }
+
+            let Some(chosen) =
+                self.pop_next_heap_candidate(worker_id, min_slot, max_est, &mut state.heap)
+            else {
                 break;
             };
-            let entry = self.remove_pending(next_idx);
+            let Some(idx) = self.slot_to_pending[chosen.slot] else {
+                continue;
+            };
+            let entry = self.remove_pending(idx);
             batch_est += entry_effective_est(&entry, self.pure_cold_scale, self.import_cold_scale);
-            self.record_worker_warmth(worker_id, &entry);
+            let warmth_changed = self.record_worker_warmth(worker_id, &entry);
             batch.push(entry.unit);
+
+            if warmth_changed {
+                heap_valid = false;
+            } else if batch_est < budget {
+                if let Some(next_slot) = self.groups[chosen.group_id].first_slot_from(min_slot) {
+                    if let Some(cand) =
+                        self.make_heap_candidate(worker_id, chosen.group_id, next_slot, max_est)
+                    {
+                        state.heap.push(cand);
+                    }
+                }
+            }
         }
 
         Some(DispatchedBatch {
@@ -814,153 +1203,185 @@ impl WorkQueue {
         })
     }
 
-    fn record_worker_warmth(&mut self, worker_id: usize, entry: &PendingEntry) {
+    fn rebuild_batch_heap(
+        &mut self,
+        worker_id: usize,
+        min_slot: usize,
+        max_est: f64,
+        state: &mut BatchState,
+    ) {
+        state.heap.clear();
+        if state.groups.is_none() {
+            let epoch = self.next_seen_epoch();
+            let mut collected = Vec::new();
+            let min_shared = state.seed_weight * MIN_BATCH_IMPORT_JACCARD;
+            for (k, &imp) in state.seed_pos_imports.iter().enumerate() {
+                let rem_seed_weight: f64 = state.seed_pos_imports[k..]
+                    .iter()
+                    .map(|&id| self.import_weights[id])
+                    .sum();
+                if rem_seed_weight + 1e-12 < min_shared {
+                    break;
+                }
+                for &(_, gid) in &self.import_to_group_heads[imp] {
+                    if self.group_seen[gid] == epoch {
+                        continue;
+                    }
+                    self.group_seen[gid] = epoch;
+                    let group = &self.groups[gid];
+                    if group.first_slot_from(min_slot).is_none() {
+                        continue;
+                    }
+                    // Worker-independent IDF-weighted Jaccard upper bound.
+                    let max_shared = state.seed_weight.min(group.total_import_weight);
+                    if max_shared + 1e-12 < min_shared {
+                        continue;
+                    }
+                    collected.push(gid);
+                }
+            }
+            state.groups = Some(collected);
+        }
+
+        let Some(groups_vec) = state.groups.as_mut() else {
+            return;
+        };
+        let mut i = 0usize;
+        while i < groups_vec.len() {
+            let gid = groups_vec[i];
+            let Some(slot) = self.groups[gid].first_slot_from(min_slot) else {
+                groups_vec.swap_remove(i);
+                continue;
+            };
+            i += 1;
+            let Some(idx) = self.slot_to_pending[slot] else {
+                continue;
+            };
+            let entry = &self.pending[idx];
+            if !is_batch_compatible(
+                &state.seed_imports,
+                state.seed_weight,
+                state.seed_conftest,
+                entry,
+                &self.import_weights,
+                Some(&self.worker_imports[worker_id]),
+            ) {
+                continue;
+            }
+            let est = entry_effective_est(entry, self.pure_cold_scale, self.import_cold_scale);
+            let score = score_entry(
+                entry,
+                est,
+                max_est,
+                &self.import_weights,
+                &self.worker_imports[worker_id],
+                &self.worker_conftests[worker_id],
+                &self.claimed_imports,
+            );
+            state.heap.push(HeapCandidate {
+                score,
+                est,
+                slot,
+                group_id: gid,
+            });
+        }
+    }
+
+    fn make_heap_candidate(
+        &self,
+        worker_id: usize,
+        group_id: usize,
+        slot: usize,
+        max_est: f64,
+    ) -> Option<HeapCandidate> {
+        let idx = self.slot_to_pending[slot]?;
+        let entry = &self.pending[idx];
+        let est = entry_effective_est(entry, self.pure_cold_scale, self.import_cold_scale);
+        let score = score_entry(
+            entry,
+            est,
+            max_est,
+            &self.import_weights,
+            &self.worker_imports[worker_id],
+            &self.worker_conftests[worker_id],
+            &self.claimed_imports,
+        );
+        Some(HeapCandidate {
+            score,
+            est,
+            slot,
+            group_id,
+        })
+    }
+
+    fn pop_next_heap_candidate(
+        &self,
+        worker_id: usize,
+        min_slot: usize,
+        max_est: f64,
+        heap: &mut BinaryHeap<HeapCandidate>,
+    ) -> Option<HeapCandidate> {
+        while let Some(cand) = heap.pop() {
+            if cand.slot < min_slot {
+                if let Some(new_slot) = self.groups[cand.group_id].first_slot_from(min_slot) {
+                    if let Some(replacement) =
+                        self.make_heap_candidate(worker_id, cand.group_id, new_slot, max_est)
+                    {
+                        heap.push(replacement);
+                    }
+                }
+                continue;
+            }
+            if self.slot_to_pending[cand.slot].is_none() {
+                continue;
+            }
+            return Some(cand);
+        }
+        None
+    }
+
+    /// Record `entry`'s imports and `conftest.py` directory as warm on `worker_id`.
+    /// Returns `true` if any state read by `score_entry` or `is_batch_compatible` changed
+    /// (i.e. a positive-weight import or `conftest_id` flipped from cold to warm).
+    fn record_worker_warmth(&mut self, worker_id: usize, entry: &PendingEntry) -> bool {
         if !self.worker_started[worker_id] {
             self.worker_started[worker_id] = true;
             self.warm_worker_count += 1;
         }
+        let mut changed = false;
+        let mut added_warm_import = false;
         let my_imports = &mut self.worker_imports[worker_id];
+        let warm_imports = &mut self.worker_warm_imports[worker_id];
         for &imp in &entry.import_ids {
-            my_imports[imp] = true;
-            self.claimed_imports[imp] = true;
+            let is_positive = self.import_weights[imp] > 0.0;
+            if !my_imports[imp] {
+                my_imports[imp] = true;
+                if is_positive {
+                    warm_imports.push(imp);
+                    added_warm_import = true;
+                    changed = true;
+                }
+            }
+            if !self.claimed_imports[imp] {
+                self.claimed_imports[imp] = true;
+                if is_positive {
+                    changed = true;
+                }
+            }
+        }
+        if added_warm_import && warm_imports.len() > 1 {
+            let weights = &self.import_weights;
+            warm_imports
+                .sort_by(|&a, &b| weights[b].total_cmp(&weights[a]).then_with(|| a.cmp(&b)));
         }
         if let Some(cid) = entry.conftest_id {
-            self.worker_conftests[worker_id][cid] = true;
-        }
-    }
-
-    fn find_best_batch_candidate(
-        &mut self,
-        worker_id: usize,
-        seed_imports: &[usize],
-        seed_weight: f64,
-        seed_conftest: Option<usize>,
-        room: f64,
-    ) -> Option<usize> {
-        let max_est = self.current_max_est();
-        let pure_scale = self.pure_cold_scale;
-        let import_scale = self.import_cold_scale;
-        let num_conftests = self.num_conftests;
-        let mut best: Option<(usize, f64, f64)> = None;
-
-        if seed_weight <= 0.0 {
-            let bucket_idx = seed_conftest.unwrap_or(num_conftests);
-            let list = &mut self.zero_weight_by_conftest[bucket_idx];
-            let pending = &self.pending;
-            let slot_to_pending = &self.slot_to_pending;
-            let import_weights = &self.import_weights;
-            let my_imports = &self.worker_imports[worker_id];
-            let my_conftests = &self.worker_conftests[worker_id];
-            let claimed_imports = &self.claimed_imports;
-
-            let mut i = 0usize;
-            while i < list.len() {
-                let slot = list[i];
-                let Some(idx) = slot_to_pending[slot] else {
-                    list.swap_remove(i);
-                    continue;
-                };
-                i += 1;
-                let entry = &pending[idx];
-                let est = entry_effective_est(entry, pure_scale, import_scale);
-                if est > room + BATCH_ROOM_EPS {
-                    continue;
-                }
-                let score = score_entry(
-                    entry,
-                    est,
-                    max_est,
-                    import_weights,
-                    my_imports,
-                    my_conftests,
-                    claimed_imports,
-                );
-                let replace = match best {
-                    None => true,
-                    Some((best_idx, best_est, best_score)) => is_better_candidate(
-                        &entry.unit,
-                        est,
-                        score,
-                        &pending[best_idx].unit,
-                        best_est,
-                        best_score,
-                    ),
-                };
-                if replace {
-                    best = Some((idx, est, score));
-                }
-            }
-            return best.map(|(idx, _, _)| idx);
-        }
-
-        let epoch = self.next_seen_epoch();
-        let lists = &mut self.import_to_slots;
-        let pending = &self.pending;
-        let slot_to_pending = &self.slot_to_pending;
-        let slot_seen = &mut self.slot_seen;
-        let import_weights = &self.import_weights;
-        let my_imports = &self.worker_imports[worker_id];
-        let my_conftests = &self.worker_conftests[worker_id];
-        let claimed_imports = &self.claimed_imports;
-
-        for &imp in seed_imports {
-            if import_weights[imp] <= 0.0 {
-                continue;
-            }
-            let list = &mut lists[imp];
-            let mut i = 0usize;
-            while i < list.len() {
-                let slot = list[i];
-                let Some(idx) = slot_to_pending[slot] else {
-                    list.swap_remove(i);
-                    continue;
-                };
-                i += 1;
-                if slot_seen[slot] == epoch {
-                    continue;
-                }
-                slot_seen[slot] = epoch;
-                let entry = &pending[idx];
-                let est = entry_effective_est(entry, pure_scale, import_scale);
-                if est > room + BATCH_ROOM_EPS
-                    || !is_batch_compatible(
-                        seed_imports,
-                        seed_weight,
-                        seed_conftest,
-                        entry,
-                        import_weights,
-                        Some(my_imports),
-                    )
-                {
-                    continue;
-                }
-                let score = score_entry(
-                    entry,
-                    est,
-                    max_est,
-                    import_weights,
-                    my_imports,
-                    my_conftests,
-                    claimed_imports,
-                );
-                let replace = match best {
-                    None => true,
-                    Some((best_idx, best_est, best_score)) => is_better_candidate(
-                        &entry.unit,
-                        est,
-                        score,
-                        &pending[best_idx].unit,
-                        best_est,
-                        best_score,
-                    ),
-                };
-                if replace {
-                    best = Some((idx, est, score));
-                }
+            if !self.worker_conftests[worker_id][cid] {
+                self.worker_conftests[worker_id][cid] = true;
+                self.worker_warm_conftests[worker_id].push(cid);
+                changed = true;
             }
         }
-
-        best.map(|(idx, _, _)| idx)
+        changed
     }
 }
 
@@ -1141,7 +1562,7 @@ fn is_batch_compatible(
     union_weight > 0.0 && (shared_seed_weight / union_weight) >= MIN_BATCH_IMPORT_JACCARD
 }
 
-fn score_entry(
+fn score_entry_parts(
     entry: &PendingEntry,
     effective_est: f64,
     max_est: f64,
@@ -1149,8 +1570,9 @@ fn score_entry(
     my_imports: &[bool],
     my_conftests: &[bool],
     claimed_imports: &[bool],
-) -> f64 {
-    let mut own_overlap = 0.0_f64;
+) -> (f64, f64, f64, f64) {
+    let mut own_imp = 0.0_f64;
+    let mut own_conf = 0.0_f64;
     let mut other_overlap = 0.0_f64;
 
     if entry.total_import_weight > 0.0 {
@@ -1168,18 +1590,41 @@ fn score_entry(
                 claimed_other += weight;
             }
         }
-        own_overlap += shared_mine / entry.total_import_weight;
-        other_overlap += claimed_other / entry.total_import_weight;
+        own_imp = shared_mine / entry.total_import_weight;
+        other_overlap = claimed_other / entry.total_import_weight;
     }
 
     if let Some(cid) = entry.conftest_id {
         if my_conftests[cid] {
-            own_overlap += 0.25;
+            own_conf = 0.25;
         }
     }
 
-    effective_est + own_overlap * max_est * AFFINITY_BONUS_WEIGHT
-        - other_overlap * max_est * OTHER_CLAIM_PENALTY
+    let own_overlap = own_imp + own_conf;
+    let score = effective_est + own_overlap * max_est * AFFINITY_BONUS_WEIGHT
+        - other_overlap * max_est * OTHER_CLAIM_PENALTY;
+    (score, own_imp, own_conf, other_overlap)
+}
+
+fn score_entry(
+    entry: &PendingEntry,
+    effective_est: f64,
+    max_est: f64,
+    import_weights: &[f64],
+    my_imports: &[bool],
+    my_conftests: &[bool],
+    claimed_imports: &[bool],
+) -> f64 {
+    score_entry_parts(
+        entry,
+        effective_est,
+        max_est,
+        import_weights,
+        my_imports,
+        my_conftests,
+        claimed_imports,
+    )
+    .0
 }
 
 #[cfg(test)]
@@ -1582,7 +2027,7 @@ mod tests {
     }
 
     #[test]
-    fn work_queue_should_preserve_tie_breaking_and_recompute_max_est_after_swap_remove() {
+    fn work_queue_should_preserve_tie_breaking_and_update_max_est_after_removal() {
         let units = vec![
             unit("tests/c.py", 1.0, &["pkg"], ""),
             unit("tests/a.py", 1.0, &["pkg"], ""),
@@ -1594,39 +2039,32 @@ mod tests {
         let first = queue.pop_next(0).expect("largest item");
         assert_eq!(first.target, "tests/z_big.py");
         assert_eq!(queue.current_max_est(), 1.0);
-        assert_eq!(queue.max_est_count, 3);
 
         let second = queue.pop_next(1).expect("lexicographically first tie");
         assert_eq!(second.target, "tests/a.py");
-        // Equal-max pop must decrement the count instead of invalidating the cache.
-        assert_eq!(queue.cached_max_est, Some(1.0));
-        assert_eq!(queue.max_est_count, 2);
+        assert_eq!(queue.current_max_est(), 1.0);
 
         let third = queue.pop_next(1).expect("lexicographically second tie");
         assert_eq!(third.target, "tests/b.py");
-        assert_eq!(queue.cached_max_est, Some(1.0));
-        assert_eq!(queue.max_est_count, 1);
+        assert_eq!(queue.current_max_est(), 1.0);
 
         let fourth = queue.pop_next(1).expect("last item");
         assert_eq!(fourth.target, "tests/c.py");
         assert_eq!(queue.remaining(), 0);
-        assert_eq!(queue.cached_max_est, None);
-        assert_eq!(queue.max_est_count, 0);
+        assert_eq!(queue.current_max_est(), 0.05);
     }
 
     #[test]
-    fn work_queue_should_keep_clamped_floor_cached_without_rescans() {
+    fn work_queue_should_clamp_max_est_floor_for_small_units() {
         let units = vec![
             unit("tests/a.py", 0.02, &[], ""),
             unit("tests/b.py", 0.01, &[], ""),
         ];
         let mut queue = WorkQueue::new(units, 2);
-        assert_eq!(queue.cached_max_est, Some(0.05));
-        assert_eq!(queue.max_est_count, 0);
+        assert_eq!(queue.current_max_est(), 0.05);
 
         let _ = queue.pop_next(0).expect("first small unit");
-        assert_eq!(queue.cached_max_est, Some(0.05));
-        assert_eq!(queue.max_est_count, 0);
+        assert_eq!(queue.current_max_est(), 0.05);
     }
 
     #[test]
@@ -2250,5 +2688,307 @@ mod tests {
         }
         assert_eq!(seen.len(), 60);
         assert!(queue.pop_batch(0).is_none());
+    }
+
+    #[test]
+    fn work_queue_should_match_linear_scan_oracle_across_randomized_scenarios() {
+        // Minimal brute-force oracle matching the pre-indexed linear-scan semantics.
+        struct LinearOracle {
+            pending: Vec<PendingEntry>,
+            import_weights: Vec<f64>,
+            worker_count: usize,
+            warm_worker_count: usize,
+            worker_started: Vec<bool>,
+            worker_imports: Vec<Vec<bool>>,
+            worker_conftests: Vec<Vec<bool>>,
+            claimed_imports: Vec<bool>,
+            pure_cold_scale: f64,
+            import_cold_scale: f64,
+            batch_overhead_secs: f64,
+        }
+
+        impl LinearOracle {
+            fn from_queue(q: &WorkQueue) -> Self {
+                let pending = q
+                    .pending
+                    .iter()
+                    .map(|e| PendingEntry {
+                        slot: e.slot,
+                        unit: e.unit.clone(),
+                        import_ids: e.import_ids.clone(),
+                        total_import_weight: e.total_import_weight,
+                        conftest_id: e.conftest_id,
+                    })
+                    .collect();
+                Self {
+                    pending,
+                    import_weights: q.import_weights.clone(),
+                    worker_count: q.worker_count,
+                    warm_worker_count: 0,
+                    worker_started: vec![false; q.worker_count],
+                    worker_imports: vec![vec![false; q.num_imports]; q.worker_count],
+                    worker_conftests: vec![vec![false; q.num_conftests]; q.worker_count],
+                    claimed_imports: vec![false; q.num_imports],
+                    pure_cold_scale: 1.0,
+                    import_cold_scale: 1.0,
+                    batch_overhead_secs: DEFAULT_BATCH_OVERHEAD_SECS,
+                }
+            }
+
+            fn max_est(&self) -> f64 {
+                self.pending
+                    .iter()
+                    .map(|e| entry_effective_est(e, self.pure_cold_scale, self.import_cold_scale))
+                    .fold(0.0_f64, f64::max)
+                    .max(0.05)
+            }
+
+            fn remaining_secs(&self) -> f64 {
+                self.pending
+                    .iter()
+                    .map(|e| entry_effective_est(e, self.pure_cold_scale, self.import_cold_scale))
+                    .sum()
+            }
+
+            fn record_warmth(&mut self, worker_id: usize, entry: &PendingEntry) {
+                if !self.worker_started[worker_id] {
+                    self.worker_started[worker_id] = true;
+                    self.warm_worker_count += 1;
+                }
+                for &imp in &entry.import_ids {
+                    self.worker_imports[worker_id][imp] = true;
+                    self.claimed_imports[imp] = true;
+                }
+                if let Some(cid) = entry.conftest_id {
+                    self.worker_conftests[worker_id][cid] = true;
+                }
+            }
+
+            fn pop_next(&mut self, worker_id: usize) -> Option<PendingEntry> {
+                if self.pending.is_empty() {
+                    return None;
+                }
+                let max_est = self.max_est();
+                let mut best_idx = 0usize;
+                let mut best_est = entry_effective_est(
+                    &self.pending[0],
+                    self.pure_cold_scale,
+                    self.import_cold_scale,
+                );
+                let mut best_score = score_entry(
+                    &self.pending[0],
+                    best_est,
+                    max_est,
+                    &self.import_weights,
+                    &self.worker_imports[worker_id],
+                    &self.worker_conftests[worker_id],
+                    &self.claimed_imports,
+                );
+                for (idx, entry) in self.pending.iter().enumerate().skip(1) {
+                    let est =
+                        entry_effective_est(entry, self.pure_cold_scale, self.import_cold_scale);
+                    let score = score_entry(
+                        entry,
+                        est,
+                        max_est,
+                        &self.import_weights,
+                        &self.worker_imports[worker_id],
+                        &self.worker_conftests[worker_id],
+                        &self.claimed_imports,
+                    );
+                    if is_better_candidate(
+                        &entry.unit,
+                        est,
+                        score,
+                        &self.pending[best_idx].unit,
+                        best_est,
+                        best_score,
+                    ) {
+                        best_idx = idx;
+                        best_est = est;
+                        best_score = score;
+                    }
+                }
+                let entry = self.pending.swap_remove(best_idx);
+                self.record_warmth(worker_id, &entry);
+                Some(entry)
+            }
+
+            fn pop_batch(&mut self, worker_id: usize) -> Option<DispatchedBatch> {
+                if self.pending.is_empty() {
+                    return None;
+                }
+                let remaining_secs = self.remaining_secs();
+                let factoring_budget = remaining_secs / (self.worker_count as f64 * BATCH_FACTOR);
+                let floor = if self.warm_worker_count > 1 {
+                    if remaining_secs <= self.batch_overhead_secs * 2.0 + BATCH_ROOM_EPS {
+                        MIN_BATCH_SECS.min(remaining_secs)
+                    } else {
+                        let fair_share = remaining_secs / self.warm_worker_count as f64;
+                        MIN_BATCH_SECS.min(fair_share.max(self.batch_overhead_secs))
+                    }
+                } else {
+                    MIN_BATCH_SECS
+                };
+                let budget = factoring_budget.max(floor);
+                let seed = self.pop_next(worker_id)?;
+                let mut batch_est =
+                    entry_effective_est(&seed, self.pure_cold_scale, self.import_cold_scale);
+                let mut batch = vec![seed.unit];
+                let seed_imports = seed.import_ids;
+                let seed_weight = seed.total_import_weight;
+                let seed_conftest = seed.conftest_id;
+                let is_pure = seed_weight <= 0.0;
+
+                while batch_est < budget && !self.pending.is_empty() {
+                    let room = budget - batch_est;
+                    let max_est = self.max_est();
+                    let mut best: Option<(usize, f64, f64)> = None;
+                    for (idx, entry) in self.pending.iter().enumerate() {
+                        let est = entry_effective_est(
+                            entry,
+                            self.pure_cold_scale,
+                            self.import_cold_scale,
+                        );
+                        if est > room + BATCH_ROOM_EPS
+                            || !is_batch_compatible(
+                                &seed_imports,
+                                seed_weight,
+                                seed_conftest,
+                                entry,
+                                &self.import_weights,
+                                Some(&self.worker_imports[worker_id]),
+                            )
+                        {
+                            continue;
+                        }
+                        let score = score_entry(
+                            entry,
+                            est,
+                            max_est,
+                            &self.import_weights,
+                            &self.worker_imports[worker_id],
+                            &self.worker_conftests[worker_id],
+                            &self.claimed_imports,
+                        );
+                        let replace = match best {
+                            None => true,
+                            Some((bi, be, bs)) => is_better_candidate(
+                                &entry.unit,
+                                est,
+                                score,
+                                &self.pending[bi].unit,
+                                be,
+                                bs,
+                            ),
+                        };
+                        if replace {
+                            best = Some((idx, est, score));
+                        }
+                    }
+                    let Some((next_idx, _, _)) = best else {
+                        break;
+                    };
+                    let entry = self.pending.swap_remove(next_idx);
+                    batch_est +=
+                        entry_effective_est(&entry, self.pure_cold_scale, self.import_cold_scale);
+                    self.record_warmth(worker_id, &entry);
+                    batch.push(entry.unit);
+                }
+
+                Some(DispatchedBatch {
+                    units: batch,
+                    is_pure,
+                })
+            }
+        }
+
+        let libs = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"];
+        let conftests = ["", "tests", "tests/a", "tests/b", "tests/c"];
+
+        for seed in 0..20u64 {
+            let mut rng = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let mut next_u64 = || {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                rng
+            };
+
+            let count = 80 + (next_u64() as usize % 60);
+            let workers = 1 + (next_u64() as usize % 5);
+            let mut units = Vec::with_capacity(count);
+            for i in 0..count {
+                let r = next_u64();
+                let est = match r % 5 {
+                    0 => 0.005,
+                    1 => 0.02,
+                    2 => 0.1,
+                    3 => 0.25,
+                    _ => 0.5,
+                };
+                let conftest = conftests[(next_u64() as usize) % conftests.len()];
+                let imp_mode = next_u64() % 6;
+                let mut imps: Vec<&str> = Vec::new();
+                if imp_mode >= 2 {
+                    // Make "common" appear in most files with small nonzero IDF weight.
+                    if i != 0 {
+                        imps.push("common");
+                    }
+                    let n_libs = 1 + (next_u64() as usize % 2);
+                    for _ in 0..n_libs {
+                        imps.push(libs[(next_u64() as usize) % libs.len()]);
+                    }
+                } else if imp_mode == 1 && i != 0 {
+                    imps.push("common");
+                }
+                let target = if i % 7 == 0 {
+                    format!("tests/split.py::test_{i:03}")
+                } else {
+                    format!("tests/t_{i:03}.py")
+                };
+                units.push(unit(&target, est, &imps, conftest));
+            }
+
+            let mut queue = WorkQueue::new(units, workers);
+            queue.enable_cold_calibration();
+            let mut oracle = LinearOracle::from_queue(&queue);
+
+            // Exercise asymmetric cold scales and custom batch overhead.
+            let pure_est = 0.20;
+            let pure_obs = if seed % 2 == 0 { 0.08 } else { 0.35 };
+            let imp_est = 0.40;
+            let imp_obs = if seed % 3 == 0 { 0.90 } else { 0.22 };
+            queue.record_cold_duration_sample(true, pure_est, pure_obs);
+            queue.record_cold_duration_sample(false, imp_est, imp_obs);
+            oracle.pure_cold_scale = queue.pure_cold_scale;
+            oracle.import_cold_scale = queue.import_cold_scale;
+            queue.record_batch_overhead(0.18);
+            oracle.batch_overhead_secs = queue.batch_overhead_secs;
+
+            let mut step = 0usize;
+            loop {
+                let w = ((next_u64() as usize) + step) % workers;
+                let actual = queue.pop_batch(w);
+                let expected = oracle.pop_batch(w);
+                match (actual, expected) {
+                    (Some(a), Some(e)) => {
+                        assert_eq!(a.is_pure, e.is_pure, "seed={seed} step={step} w={w}");
+                        let at: Vec<&str> = a.units.iter().map(|u| u.target.as_str()).collect();
+                        let et: Vec<&str> = e.units.iter().map(|u| u.target.as_str()).collect();
+                        assert_eq!(at, et, "seed={seed} step={step} w={w}");
+                    }
+                    (None, None) => break,
+                    (a, e) => panic!(
+                        "seed={seed} step={step} w={w} mismatch: actual={:?} expected={:?}",
+                        a.map(|b| b.units.len()),
+                        e.map(|b| b.units.len())
+                    ),
+                }
+                step += 1;
+            }
+        }
     }
 }
