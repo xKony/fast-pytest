@@ -1100,6 +1100,214 @@ collect_ignore_glob = ["test_glob_*.py"]
         assert b"\r" not in raw_fail.stderr, repr(raw_fail.stderr[:400])
         assert b"PROG " not in raw_fail.stdout, repr(raw_fail.stdout[:400])
 
+        # Verify invalid UTF-8 bytes written directly to OS fd 1/2 do not drop batch output
+        # in either dynamic workers or the warm serial lane.
+        bad_utf8_repo = tmp_dir / "bad-utf8-repo"
+        write_file(
+            bad_utf8_repo / "pyproject.toml",
+            '[tool.pytest.ini_options]\nmarkers = ["serial: serial lane"]\n',
+        )
+        write_file(
+            bad_utf8_repo / "tests" / "test_bad_dyn.py",
+            (
+                "import os\n"
+                "def test_bad_dyn():\n"
+                "    os.write(1, b'DYN_OUT_BEFORE\\xff\\xfeDYN_OUT_AFTER\\n')\n"
+                "    os.write(2, b'DYN_ERR_BEFORE\\xff\\xfeDYN_ERR_AFTER\\n')\n"
+                "    assert False, 'dyn_boom_marker'\n"
+            ),
+        )
+        for idx in range(2):
+            write_file(
+                bad_utf8_repo / "tests" / f"test_ok_{idx}.py",
+                f"def test_ok_{idx}():\n    assert True\n",
+            )
+        res_bad_dyn = run_cmd(
+            [
+                str(binary),
+                "-j",
+                "2",
+                "--scheduler=dynamic",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+                "--",
+                "-s",
+            ],
+            bad_utf8_repo,
+            check=False,
+        )
+        assert res_bad_dyn.returncode == 1, res_bad_dyn.stdout
+        assert "DYN_OUT_BEFORE" in res_bad_dyn.stdout, res_bad_dyn.stdout
+        assert "DYN_OUT_AFTER" in res_bad_dyn.stdout, res_bad_dyn.stdout
+        assert "dyn_boom_marker" in res_bad_dyn.stdout, res_bad_dyn.stdout
+        assert "DYN_ERR_BEFORE" in res_bad_dyn.stderr, res_bad_dyn.stderr
+        assert "DYN_ERR_AFTER" in res_bad_dyn.stderr, res_bad_dyn.stderr
+
+        bad_utf8_serial_repo = tmp_dir / "bad-utf8-serial-repo"
+        write_file(
+            bad_utf8_serial_repo / "pyproject.toml",
+            '[tool.pytest.ini_options]\nmarkers = ["serial: serial lane"]\n',
+        )
+        write_file(
+            bad_utf8_serial_repo / "tests" / "test_bad_serial.py",
+            (
+                "import os, pytest\n"
+                "@pytest.mark.serial\n"
+                "def test_bad_serial():\n"
+                "    os.write(1, b'SER_OUT_BEFORE\\xff\\xfeSER_OUT_AFTER\\n')\n"
+                "    os.write(2, b'SER_ERR_BEFORE\\xff\\xfeSER_ERR_AFTER\\n')\n"
+                "    assert False, 'ser_boom_marker'\n"
+            ),
+        )
+        for idx in range(3):
+            write_file(
+                bad_utf8_serial_repo / "tests" / f"test_ok_{idx}.py",
+                f"def test_ok_{idx}():\n    assert True\n",
+            )
+        res_bad_serial = run_cmd(
+            [
+                str(binary),
+                "-j",
+                "2",
+                "--scheduler=dynamic",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+                "--",
+                "-s",
+            ],
+            bad_utf8_serial_repo,
+            check=False,
+        )
+        assert res_bad_serial.returncode == 1, res_bad_serial.stdout
+        assert "SER_OUT_BEFORE" in res_bad_serial.stdout, res_bad_serial.stdout
+        assert "SER_OUT_AFTER" in res_bad_serial.stdout, res_bad_serial.stdout
+        assert "ser_boom_marker" in res_bad_serial.stdout, res_bad_serial.stdout
+        assert "SER_ERR_BEFORE" in res_bad_serial.stderr, res_bad_serial.stderr
+        assert "SER_ERR_AFTER" in res_bad_serial.stderr, res_bad_serial.stderr
+
+        # On Windows, verify global `<pyroot>/Scripts/pytest.exe` resolves parent `<pyroot>/python.exe`.
+        if os.name == "nt":
+            win_pyroot = tmp_dir / "win-global-py"
+            write_file(win_pyroot / "python.exe", "")
+            write_file(win_pyroot / "Scripts" / "pytest.exe", "")
+            res_win_global = run_cmd(
+                [
+                    str(binary),
+                    "-j",
+                    "2",
+                    "--scheduler=dynamic",
+                    "--dry-run",
+                    "--pytest",
+                    str(win_pyroot / "Scripts" / "pytest.exe"),
+                ],
+                bad_utf8_repo,
+            )
+            assert "scheduler: dynamic" in res_win_global.stdout, res_win_global.stdout
+            assert "non-Python pytest command" not in res_win_global.stdout, res_win_global.stdout
+
+        # Verify --setup-only and --setup-plan do not corrupt timing cache (#90).
+        setup_flag_repo = tmp_dir / "setup-flag-repo"
+        write_file(
+            setup_flag_repo / "test_slow_guard.py",
+            "import time\n\ndef test_slow():\n    time.sleep(0.2)\n",
+        )
+        run_cmd(
+            [str(binary), "-j", "1", "--pytest", pytest_override],
+            setup_flag_repo,
+        )
+        cache_before = json.loads(
+            (setup_flag_repo / ".fast-pytest-cache.json").read_text(encoding="utf-8")
+        )
+        for flag in ("--setup-only", "--setup-plan"):
+            run_cmd(
+                [str(binary), "-j", "1", "--pytest", pytest_override, "--", flag],
+                setup_flag_repo,
+            )
+            cache_after = json.loads(
+                (setup_flag_repo / ".fast-pytest-cache.json").read_text(encoding="utf-8")
+            )
+            assert cache_after == cache_before, (
+                f"{flag} mutated timing cache: {cache_before} -> {cache_after}"
+            )
+
+        # Verify Unicode test and class names split across shards (#92).
+        utf8_split_repo = tmp_dir / "utf8-split-repo"
+        write_file(
+            utf8_split_repo / "test_utf8_split.py",
+            (
+                "import time\n\n"
+                "def test_café():\n"
+                "    time.sleep(0.15)\n\n"
+                "class TestCafé:\n"
+                "    def test_über(self):\n"
+                "        time.sleep(0.15)\n"
+            ),
+        )
+        write_file(
+            utf8_split_repo / "test_tiny.py",
+            "def test_tiny():\n    assert True\n",
+        )
+        run_cmd(
+            [str(binary), "-j", "2", "--pytest", pytest_override],
+            utf8_split_repo,
+        )
+        res_utf8_dry = run_cmd(
+            [str(binary), "-j", "2", "--dry-run", "--pytest", pytest_override],
+            utf8_split_repo,
+        )
+        assert "test_utf8_split.py::test_café" in res_utf8_dry.stdout, res_utf8_dry.stdout
+        assert (
+            "test_utf8_split.py::TestCafé::test_über" in res_utf8_dry.stdout
+        ), res_utf8_dry.stdout
+
+        # Verify conftest.py collect_ignore files do not keep auto stuck in dynamic mode (#93).
+        ignore_auto_repo = tmp_dir / "ignore-auto-repo"
+        write_file(
+            ignore_auto_repo / "tests" / "conftest.py",
+            'collect_ignore = ["test_ig_1.py", "test_ig_2.py"]\n',
+        )
+        for idx in (1, 2):
+            write_file(
+                ignore_auto_repo / "tests" / f"test_ig_{idx}.py",
+                "def test_should_not_run():\n    assert False\n",
+            )
+        for idx in range(1, 5):
+            write_file(
+                ignore_auto_repo / "tests" / f"test_real_{idx}.py",
+                "def test_ok():\n    assert True\n",
+            )
+        run_cmd(
+            [str(binary), "-j", "2", "--pytest", pytest_override],
+            ignore_auto_repo,
+        )
+        res_ignore_dry = run_cmd(
+            [str(binary), "-j", "2", "--dry-run", "--pytest", pytest_override],
+            ignore_auto_repo,
+        )
+        assert "scheduler: static" in res_ignore_dry.stdout, res_ignore_dry.stdout
+        assert "test_ig_" not in res_ignore_dry.stdout, res_ignore_dry.stdout
+
+        # Verify cold concurrent runs without .pytest_cache never race on pytest-cache-files-* (#104).
+        for attempt in range(5):
+            cold_cache_repo = tmp_dir / f"cold-cache-race-{attempt}"
+            for idx in range(4):
+                write_file(
+                    cold_cache_repo / f"test_c_{idx}.py",
+                    f"def test_c_{idx}():\n    assert True\n",
+                )
+            res_cold_race = run_cmd(
+                [str(binary), "-j", "4", "--no-cache", "--pytest", pytest_override],
+                cold_cache_repo,
+                check=False,
+            )
+            assert res_cold_race.returncode == 0, (
+                f"cold concurrent run {attempt} failed:\n{res_cold_race.stdout}\n{res_cold_race.stderr}"
+            )
+            assert "pytest-cache-files-" not in res_cold_race.stdout, res_cold_race.stdout
+            assert (cold_cache_repo / ".pytest_cache").is_dir()
+
         print("All E2E tests passed!")
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

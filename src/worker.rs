@@ -530,14 +530,14 @@ pub fn resolve_python_worker_cmd(pytest_cmd: &PytestCmd) -> Option<PythonWorkerC
         return None;
     }
 
-    // 3. Direct pytest executable (`<venv>/Scripts/pytest.exe` or `<venv>/bin/pytest`).
+    // 3. Direct pytest executable (`<venv>/Scripts/pytest.exe`, `<pyroot>/Scripts/pytest.exe`, or `<venv>/bin/pytest`).
     if is_pytest_binary_name(&prog_name) {
         if let Some(dir) = pytest_cmd
             .program
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
         {
-            if let Some(py) = find_sibling_python(dir) {
+            if let Some(py) = find_python_for_pytest_dir(dir) {
                 return Some(PythonWorkerCmd {
                     program: py,
                     prefix_args: Vec::new(),
@@ -572,6 +572,32 @@ fn find_sibling_python(dir: &Path) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+fn find_python_for_pytest_dir(dir: &Path) -> Option<PathBuf> {
+    if let Some(py) = find_sibling_python(dir) {
+        return Some(py);
+    }
+    // Standard python.org / global Windows installs place `pytest.exe` under
+    // `<pyroot>\Scripts\pytest.exe` while `python.exe` lives in `<pyroot>\python.exe`.
+    if cfg!(windows)
+        && dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("scripts"))
+    {
+        if let Some(parent) = dir.parent() {
+            let parent_dir = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            if !parent_dir.join("pyvenv.cfg").is_file() {
+                return find_sibling_python(parent_dir);
+            }
+        }
+    }
+    None
+}
+
 fn find_python_for_path_pytest(pytest_name: &str) -> Option<PathBuf> {
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {
@@ -583,7 +609,7 @@ fn find_python_for_path_pytest(pytest_name: &str) -> Option<PathBuf> {
         };
         let found = candidate.is_file() || alt_exe.as_ref().is_some_and(|p| p.is_file());
         if found {
-            if let Some(py) = find_sibling_python(&dir) {
+            if let Some(py) = find_python_for_pytest_dir(&dir) {
                 return Some(py);
             }
         }
@@ -1400,16 +1426,16 @@ fn run_persistent_worker(
             break;
         }
 
-        let (batch, keep_for_serial) = {
+        let (dispatched, keep_for_serial) = {
             let mut guard = queue
                 .lock()
                 .map_err(|_| format!("{worker_label}: work queue lock poisoned"))?;
-            let batch = guard.pop_batch(worker_id);
+            let dispatched = guard.pop_batch(worker_id);
             let keep_for_serial =
-                batch.is_empty() && completed_units > 0 && guard.claim_serial_role(worker_id);
-            (batch, keep_for_serial)
+                dispatched.is_none() && completed_units > 0 && guard.claim_serial_role(worker_id);
+            (dispatched, keep_for_serial)
         };
-        if batch.is_empty() {
+        let Some(dispatched) = dispatched else {
             if keep_for_serial {
                 serial_worker = Some(WarmWorker {
                     worker_id,
@@ -1432,7 +1458,9 @@ fn run_persistent_worker(
                 }
             }
             break;
-        }
+        };
+        let batch_is_pure = dispatched.is_pure;
+        let batch = dispatched.units;
 
         let mut batch_new_imports: Vec<String> = Vec::new();
         for unit in &batch {
@@ -1445,7 +1473,6 @@ fn run_persistent_worker(
         batch_new_imports.sort_unstable();
         batch_new_imports.dedup();
         let batch_estimated_sum: f64 = batch.iter().map(|u| u.estimated_secs).sum();
-        let batch_is_pure = batch.iter().all(|u| u.affinity_imports.is_empty());
         let batch_targets: Vec<String> = batch.into_iter().map(|u| u.target).collect();
         let current_seq = batch_seq;
         batch_seq += 1;
@@ -1798,7 +1825,12 @@ fn read_worker_output(path: &Path, known_bytes: Option<u64>) -> Option<String> {
     if known_bytes == Some(0) {
         return None;
     }
-    fs::read_to_string(path).ok().map(normalize_worker_newlines)
+    let bytes = fs::read(path).ok()?;
+    let decoded = match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    };
+    Some(normalize_worker_newlines(decoded))
 }
 
 /// Parsed response from a persistent worker's `DONE` protocol line.
@@ -2117,6 +2149,27 @@ mod tests {
         assert!(resolve_python_worker_cmd(&custom).is_none());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn resolve_python_worker_cmd_should_find_parent_python_for_windows_scripts_dir() {
+        let tmp = crate::process::TempDir::create().expect("create temp dir");
+        let scripts_dir = tmp.path().join("Scripts");
+        fs::create_dir_all(&scripts_dir).unwrap();
+        let pytest_bin = scripts_dir.join("pytest.exe");
+        let parent_python = tmp.path().join("python.exe");
+        fs::write(&pytest_bin, "").unwrap();
+        fs::write(&parent_python, "").unwrap();
+
+        let global_cmd = PytestCmd::new(&pytest_bin, vec!["-q".into()]);
+        let resolved = resolve_python_worker_cmd(&global_cmd).expect("global Scripts/pytest.exe");
+        assert_eq!(resolved.program, parent_python);
+        assert_eq!(resolved.extra_pytest_args, vec!["-q"]);
+
+        // A venv root (`pyvenv.cfg` present) must not fall back to a stray parent python.exe.
+        fs::write(tmp.path().join("pyvenv.cfg"), "").unwrap();
+        assert!(resolve_python_worker_cmd(&global_cmd).is_none());
+    }
+
     #[test]
     fn encode_run_request_should_escape_windows_paths_and_quotes() {
         let req = encode_run_request(
@@ -2219,6 +2272,13 @@ mod tests {
         assert_eq!(
             read_worker_output(&crlf_file, None).as_deref(),
             Some("line1\nline2\nline3\n")
+        );
+
+        let non_utf8_file = tmp.path().join("non_utf8.txt");
+        fs::write(&non_utf8_file, b"BEFORE\xff\xfeAFTER\r\nLINE2\n").expect("write non_utf8.txt");
+        assert_eq!(
+            read_worker_output(&non_utf8_file, Some(22)).as_deref(),
+            Some("BEFORE\u{FFFD}\u{FFFD}AFTER\nLINE2\n")
         );
     }
 

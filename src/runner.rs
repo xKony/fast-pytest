@@ -15,6 +15,7 @@ use crate::process::{
     append_output, cancel_flag, install_signal_handler, run_child_cancellable, TempDir,
 };
 use crate::progress::{LiveCounts, ProgressReporter};
+use crate::pytest_config::load_pytest_config_with_cached_pyproject;
 use crate::reports::{
     finalize_coverage, parse_pytest_summary_counts, write_merged_junit_xml, CoverageConfig,
     TestCounts,
@@ -368,6 +369,28 @@ where
     let lane_count = parallel_count + usize::from(has_gui_lane);
     let total_shards = lane_count + usize::from(!plan.serial_files.is_empty());
     let mut acc = RunAccumulator::with_capacity(total_shards);
+
+    // When multiple pytest processes run concurrently against a fresh rootdir,
+    // pytest's _make_cachedir creates temporary `pytest-cache-files-*` directories
+    // that sibling workers can enumerate and fail to lstat() once renamed away (#104).
+    // Pre-create the cache directory before launching concurrent workers, and execute
+    // `--cache-clear` once here instead of letting workers race removing it.
+    let adjusted_config;
+    let config = if lane_count > 1 && !has_cacheprovider_disabled(&config.extra_args) {
+        let (clear_cache, filtered_args) = strip_cache_clear_flag(&config.extra_args);
+        prepare_pytest_cache_dir(&config.root, &filtered_args, clear_cache);
+        if clear_cache {
+            adjusted_config = RunConfig {
+                extra_args: filtered_args,
+                ..config.clone()
+            };
+            &adjusted_config
+        } else {
+            config
+        }
+    } else {
+        config
+    };
 
     let python_cmd = match pre_resolved_python {
         Some(resolved) => resolved,
@@ -738,14 +761,16 @@ pub fn has_junitxml_arg(extra_args: &[String]) -> bool {
 }
 
 /// Returns true if pytest `extra_args` request fail-fast behavior (`-x`, bundled short
-/// flags such as `-qx`, `--exitfirst`, or `--maxfail=1` / `--maxfail 1`).
+/// flags such as `-qx`, `--exitfirst`, `--maxfail=1` / `--maxfail 1`, or stepwise
+/// modes `--sw` / `--stepwise` / `--sw-reset` / `--stepwise-reset`).
 pub fn has_fail_fast_flag(extra_args: &[String]) -> bool {
     let mut iter = extra_args.iter();
     while let Some(arg) = iter.next() {
         let s = arg.as_str();
         match s {
             "--" => break,
-            "-x" | "--exitfirst" | "--maxfail=1" => return true,
+            "-x" | "--exitfirst" | "--maxfail=1" | "--sw" | "--stepwise" | "--sw-reset"
+            | "--stepwise-reset" => return true,
             "--maxfail" => {
                 if iter.next().map(String::as_str) == Some("1") {
                     return true;
@@ -763,6 +788,171 @@ pub fn has_fail_fast_flag(extra_args: &[String]) -> bool {
         }
     }
     false
+}
+
+/// Supporting files written inside `.pytest_cache` matching `_pytest.cacheprovider.CACHEDIR_FILES`.
+const PYTEST_CACHEDIR_FILES: &[(&str, &[u8])] = &[
+    (".gitignore", b"# Created by pytest automatically.\n*\n"),
+    (
+        "CACHEDIR.TAG",
+        b"Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by pytest.\n# For information about cache directory tags, see:\n#\thttps://bford.io/cachedir/spec.html\n",
+    ),
+    (
+        "README.md",
+        b"# pytest cache directory #\n\nThis directory contains data from the pytest's cache plugin,\nwhich provides the `--lf` and `--ff` options, as well as the `cache` fixture.\n\n**Do not** commit this to version control.\n\nSee [the docs](https://docs.pytest.org/en/stable/how-to/cache.html) for more information.\n",
+    ),
+];
+
+/// Returns true if pytest `extra_args` disable the built-in `cacheprovider` plugin.
+fn has_cacheprovider_disabled(extra_args: &[String]) -> bool {
+    let mut iter = extra_args.iter();
+    while let Some(arg) = iter.next() {
+        let s = arg.as_str();
+        if s == "--" {
+            break;
+        }
+        if s == "-p" {
+            if iter.next().map(String::as_str) == Some("no:cacheprovider") {
+                return true;
+            }
+            continue;
+        }
+        if s == "-pno:cacheprovider" {
+            return true;
+        }
+        if scan_pytest_short_flags(s).consumes_next {
+            iter.next();
+        }
+    }
+    false
+}
+
+/// Extract the last CLI `-o cache_dir=...` / `--override-ini=cache_dir=...` override.
+fn extract_cli_cache_dir(extra_args: &[String]) -> Option<String> {
+    let mut result = None;
+    let mut iter = extra_args.iter();
+    while let Some(arg) = iter.next() {
+        let s = arg.as_str();
+        if s == "--" {
+            break;
+        }
+        let override_val = if s == "-o" || s == "--override-ini" {
+            iter.next().map(String::as_str)
+        } else if let Some(rest) = s.strip_prefix("--override-ini=") {
+            Some(rest)
+        } else if let Some(rest) = s.strip_prefix("-o") {
+            (!rest.is_empty()).then_some(rest)
+        } else {
+            None
+        };
+        if let Some(ov) = override_val {
+            if let Some(val) = ov.strip_prefix("cache_dir=") {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    result = Some(trimmed.to_string());
+                }
+            }
+            continue;
+        }
+        if scan_pytest_short_flags(s).consumes_next {
+            iter.next();
+        }
+    }
+    result
+}
+
+/// Remove `--cache-clear` (before `--`) so the coordinator can clear the cache once
+/// before concurrent workers start.
+fn strip_cache_clear_flag(extra_args: &[String]) -> (bool, Vec<String>) {
+    let mut found = false;
+    let mut filtered = Vec::with_capacity(extra_args.len());
+    let mut iter = extra_args.iter();
+    let mut after_double_dash = false;
+    while let Some(arg) = iter.next() {
+        if after_double_dash {
+            filtered.push(arg.clone());
+            continue;
+        }
+        let s = arg.as_str();
+        if s == "--" {
+            after_double_dash = true;
+            filtered.push(arg.clone());
+            continue;
+        }
+        if s == "--cache-clear" {
+            found = true;
+            continue;
+        }
+        let consumes_next = scan_pytest_short_flags(s).consumes_next;
+        filtered.push(arg.clone());
+        if consumes_next {
+            if let Some(val) = iter.next() {
+                filtered.push(val.clone());
+            }
+        }
+    }
+    (found, filtered)
+}
+
+/// Resolve the effective pytest cache directory matching `_pytest.cacheprovider.Cache`.
+fn resolve_pytest_cache_dir(
+    root: &Path,
+    extra_args: &[String],
+    configured_cache_dir: Option<&str>,
+    tox_env_dir: Option<&Path>,
+) -> PathBuf {
+    let cli_override = extract_cli_cache_dir(extra_args);
+    let raw = cli_override.as_deref().or(configured_cache_dir);
+    if let Some(raw_path) = raw {
+        let p = Path::new(raw_path);
+        return if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            root.join(p)
+        };
+    }
+    if let Some(tox_dir) = tox_env_dir {
+        tox_dir.join(".pytest_cache")
+    } else {
+        root.join(".pytest_cache")
+    }
+}
+
+/// Best-effort pre-creation (and optional clearing) of pytest's cache directory before
+/// spawning concurrent workers. Never creates a sibling temp dir in `root`.
+fn prepare_pytest_cache_dir(root: &Path, extra_args: &[String], clear_cache: bool) {
+    let configured = if extract_cli_cache_dir(extra_args).is_none() {
+        load_pytest_config_with_cached_pyproject(root, None).cache_dir
+    } else {
+        None
+    };
+    let tox_env_dir = std::env::var_os("TOX_ENV_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let cache_dir = resolve_pytest_cache_dir(
+        root,
+        extra_args,
+        configured.as_deref(),
+        tox_env_dir.as_deref(),
+    );
+
+    if !cache_dir.is_dir() {
+        if fs::create_dir_all(&cache_dir).is_ok() {
+            for (name, content) in PYTEST_CACHEDIR_FILES {
+                let file_path = cache_dir.join(name);
+                if !file_path.exists() {
+                    let _ = fs::write(file_path, content);
+                }
+            }
+        }
+    } else if clear_cache {
+        for sub in ["d", "v"] {
+            let sub_dir = cache_dir.join(sub);
+            if sub_dir.is_dir() {
+                let _ = fs::remove_dir_all(sub_dir);
+            }
+        }
+    }
 }
 
 /// Conservative command-line length budget so invocations stay safely below Windows'
@@ -1465,6 +1655,12 @@ exit "$EXIT_CODE"
         assert!(has_fail_fast_flag(&to_vec(&["--exitfirst"])));
         assert!(has_fail_fast_flag(&to_vec(&["--maxfail=1"])));
         assert!(has_fail_fast_flag(&to_vec(&["--maxfail", "1"])));
+        assert!(has_fail_fast_flag(&to_vec(&["--sw"])));
+        assert!(has_fail_fast_flag(&to_vec(&["--stepwise"])));
+        assert!(has_fail_fast_flag(&to_vec(&["--sw-reset"])));
+        assert!(has_fail_fast_flag(&to_vec(&["--stepwise-reset"])));
+        assert!(!has_fail_fast_flag(&to_vec(&["--sw-skip"])));
+        assert!(!has_fail_fast_flag(&to_vec(&["--stepwise-skip"])));
         assert!(!has_fail_fast_flag(&to_vec(&["--maxfail=2"])));
         assert!(!has_fail_fast_flag(&to_vec(&["-q", "--tb=short"])));
         assert!(!has_fail_fast_flag(&to_vec(&["-rx"])));
@@ -1475,6 +1671,64 @@ exit "$EXIT_CODE"
         assert!(!has_fail_fast_flag(&to_vec(&["-pno:xdist"])));
         assert!(!has_fail_fast_flag(&to_vec(&["-ctox.ini"])));
         assert!(!has_fail_fast_flag(&to_vec(&["--", "-x"])));
+    }
+
+    #[test]
+    fn pytest_cache_dir_helpers_should_respect_overrides_and_cache_clear() {
+        let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let tmp = TempDir::create().expect("create test temp dir");
+        let root = tmp.path();
+
+        assert!(has_cacheprovider_disabled(&to_vec(&[
+            "-p",
+            "no:cacheprovider"
+        ])));
+        assert!(has_cacheprovider_disabled(&to_vec(&["-pno:cacheprovider"])));
+        assert!(!has_cacheprovider_disabled(&to_vec(&[
+            "-p",
+            "no:xdist",
+            "--",
+            "-p",
+            "no:cacheprovider"
+        ])));
+
+        assert_eq!(
+            resolve_pytest_cache_dir(root, &[], None, None),
+            root.join(".pytest_cache")
+        );
+        assert_eq!(
+            resolve_pytest_cache_dir(root, &[], Some(".custom_cache"), None),
+            root.join(".custom_cache")
+        );
+        assert_eq!(
+            resolve_pytest_cache_dir(
+                root,
+                &to_vec(&["-o", "cache_dir=.cli_a", "--override-ini=cache_dir=.cli_b"]),
+                Some(".custom_cache"),
+                None,
+            ),
+            root.join(".cli_b")
+        );
+        assert_eq!(
+            resolve_pytest_cache_dir(root, &[], None, Some(Path::new("/tox/env"))),
+            PathBuf::from("/tox/env/.pytest_cache")
+        );
+
+        let (cleared, remaining) =
+            strip_cache_clear_flag(&to_vec(&["-q", "--cache-clear", "--", "--cache-clear"]));
+        assert!(cleared);
+        assert_eq!(remaining, to_vec(&["-q", "--", "--cache-clear"]));
+
+        // prepare_pytest_cache_dir creates supporting files and clears d/v on clear_cache.
+        prepare_pytest_cache_dir(root, &[], false);
+        assert!(root.join(".pytest_cache/.gitignore").is_file());
+        assert!(root.join(".pytest_cache/CACHEDIR.TAG").is_file());
+        assert!(root.join(".pytest_cache/README.md").is_file());
+        fs::create_dir_all(root.join(".pytest_cache/v/cache")).unwrap();
+        fs::write(root.join(".pytest_cache/v/cache/lastfailed"), "{}").unwrap();
+        prepare_pytest_cache_dir(root, &[], true);
+        assert!(!root.join(".pytest_cache/v").exists());
+        assert!(root.join(".pytest_cache/.gitignore").is_file());
     }
 
     #[test]

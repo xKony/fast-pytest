@@ -6,6 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-21
+
+### Performance
+- Eliminated `O(K^2)` batch candidate rescans and linear seed scans in `WorkQueue` by grouping identical affinity metadata, indexing duration-ordered group heads with exact upper-bound cutoffs, and maintaining a reusable per-batch max-heap (8x–385x faster queue draining on 2k–10k unit suites in release benchmarks) (#97).
+- Indexed changed data-file matching and fused Phase 1 metadata in `--changed` mode to avoid `O(py_files * changed_data_files)` scanning and redundant Phase 2 re-reads (#98).
+
+### Fixed
+- Preserved non-UTF-8 stdout/stderr output from dynamic workers and warm serial lanes instead of silently dropping it (#89).
+- Guarded the timing cache against `--setup-only`, `--setup-plan`, `--sw-reset`, and `--stepwise-reset` flags (#90).
+- Fixed cold-duration calibration so ubiquitous-import batches are not misclassified as import-bearing (#91).
+- Supported non-ASCII Unicode Python test and class identifiers during splitting and JUnit fallback (#92).
+- Filtered `conftest.py` `collect_ignore` entries so the auto scheduler does not stay stuck in dynamic mode (#93).
+- Resolved parent `python.exe` for Windows `Scripts/pytest.exe` layouts in `resolve_python_worker_cmd` (#94).
+- Isolated Git config in `collect_git_changed_files_should_diff_against_valid_base_ref` test (#95).
+- Pre-created `.pytest_cache` before spawning concurrent workers to avoid `pytest-cache-files-*` races (#104).
+
+### Security
+- No security vulnerabilities fixed in this release.
+
 ## [0.2.4] - 2026-12-20
 
 ### Added
@@ -130,7 +149,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Security
 - Initial release; no security vulnerabilities fixed in this release.
 
-[Unreleased]: https://github.com/xKony/fast-pytest/compare/v0.2.4...HEAD
+[Unreleased]: https://github.com/xKony/fast-pytest/compare/v0.2.5...HEAD
+[0.2.5]: https://github.com/xKony/fast-pytest/compare/v0.2.4...v0.2.5
 [0.2.4]: https://github.com/xKony/fast-pytest/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/xKony/fast-pytest/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/xKony/fast-pytest/compare/v0.2.1...v0.2.2

@@ -290,23 +290,24 @@ pub fn discover_test_files_with_config(
         &conftest_entries,
         PARALLEL_READ_THRESHOLD,
         |(norm_dir, conftest_path)| {
-            read_python_source(conftest_path).map(|source| {
-                (
-                    norm_dir.as_str(),
-                    has_conftest_split_blocking_scope(&source),
-                )
-            })
+            read_python_source(conftest_path)
+                .map(|source| (norm_dir.as_str(), analyze_conftest(&source)))
         },
     );
     let mut blocked_conftest_dirs = BTreeSet::new();
+    let mut ignore_rules = ConftestIgnoreRules::default();
     for check in conftest_checks {
-        let (norm_dir, blocks) = check?;
-        if blocks {
+        let (norm_dir, meta) = check?;
+        if meta.blocks_splitting {
             blocked_conftest_dirs.insert(norm_dir.to_string());
         }
+        ignore_rules.push(norm_dir, &meta.collect_ignore, &meta.collect_ignore_glob);
     }
 
-    let discovered_entries: Vec<(String, PathBuf)> = discovered.into_iter().collect();
+    let discovered_entries: Vec<(String, PathBuf)> = discovered
+        .into_iter()
+        .filter(|(key, _)| !ignore_rules.is_ignored(key))
+        .collect();
     let file_results = map_maybe_parallel(
         &discovered_entries,
         PARALLEL_READ_THRESHOLD,
@@ -662,8 +663,9 @@ pub(crate) fn analyze_python_source(
     analyze_python_source_inner(source, file_key, serial_pattern_matched, true)
 }
 
-/// Analyze serial marker, fixture scopes, and split-safe test nodes without re-extracting
-/// import targets (used by `--changed` Phase 2 when imports were already extracted in Phase 1).
+/// Analyze serial marker, fixture scopes, and split-safe test nodes without extracting
+/// import targets.
+#[cfg(test)]
 pub(crate) fn analyze_python_test_metadata(
     source: &str,
     file_key: &str,
@@ -934,9 +936,9 @@ fn leading_indent_width(line: &str) -> usize {
 fn parse_python_ident(s: &str) -> Option<&str> {
     let s = s.trim_start();
     let end = s
-        .bytes()
-        .position(|b| !(b.is_ascii_alphanumeric() || b == b'_'))
-        .unwrap_or(s.len());
+        .char_indices()
+        .find(|&(_, c)| !(c.is_alphanumeric() || c == '_'))
+        .map_or(s.len(), |(idx, _)| idx);
     if end == 0 {
         None
     } else {
@@ -1006,6 +1008,545 @@ enum FixtureScopeCheck {
     /// Match `module`, `class`, and `package` (used for ancestor `conftest.py` files;
     /// `session` fixtures already execute once per worker shard).
     ConftestNonSession,
+}
+
+/// Statically extracted metadata from a `conftest.py` file.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ConftestMetadata {
+    pub(crate) blocks_splitting: bool,
+    pub(crate) collect_ignore: Vec<String>,
+    pub(crate) collect_ignore_glob: Vec<String>,
+}
+
+/// Normalized `collect_ignore` and `collect_ignore_glob` rules collected from `conftest.py` files.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ConftestIgnoreRules {
+    paths: Vec<String>,
+    globs: Vec<String>,
+}
+
+impl ConftestIgnoreRules {
+    pub(crate) fn push(
+        &mut self,
+        conftest_dir: &str,
+        collect_ignore: &[String],
+        collect_ignore_glob: &[String],
+    ) {
+        for raw in collect_ignore {
+            let norm = normalize_conftest_entry(conftest_dir, raw);
+            if !norm.is_empty() {
+                self.paths.push(norm);
+            }
+        }
+        for raw in collect_ignore_glob {
+            let norm = normalize_conftest_entry(conftest_dir, raw);
+            if !norm.is_empty() {
+                self.globs.push(norm);
+            }
+        }
+    }
+
+    pub(crate) fn is_ignored(&self, file_key: &str) -> bool {
+        if self.paths.is_empty() && self.globs.is_empty() {
+            return false;
+        }
+        for ignore in &self.paths {
+            if file_key == ignore
+                || file_key
+                    .strip_prefix(ignore.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+            {
+                return true;
+            }
+        }
+        for glob in &self.globs {
+            if wildcard_match(glob, file_key) {
+                return true;
+            }
+            let mut cursor = file_key;
+            while let Some(slash) = cursor.rfind('/') {
+                let dir = &cursor[..slash];
+                if wildcard_match(glob, dir) {
+                    return true;
+                }
+                cursor = dir;
+            }
+        }
+        false
+    }
+}
+
+fn normalize_conftest_entry(conftest_dir: &str, entry: &str) -> String {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let normalized_entry = trimmed.replace('\\', "/");
+    let joined = if conftest_dir.is_empty() {
+        PathBuf::from(normalized_entry)
+    } else {
+        Path::new(conftest_dir).join(normalized_entry)
+    };
+    normalize_rel_path(&joined)
+}
+
+/// Extract split-blocking fixture scope and top-level literal `collect_ignore` /
+/// `collect_ignore_glob` entries from a `conftest.py` source file.
+pub(crate) fn analyze_conftest(source: &str) -> ConftestMetadata {
+    let (collect_ignore, collect_ignore_glob) = parse_conftest_collect_ignores(source);
+    ConftestMetadata {
+        blocks_splitting: has_conftest_split_blocking_scope(source),
+        collect_ignore,
+        collect_ignore_glob,
+    }
+}
+
+/// Statically parse top-level literal `collect_ignore` and `collect_ignore_glob`
+/// definitions from `conftest.py`.
+///
+/// Only column-0 assignments whose right-hand side is a pure list/tuple/set of plain or
+/// raw string literals (and top-level `+=` / `.append(...)` literal updates) are kept.
+/// Conditional assignments, dynamic expressions, or any mutating call such as
+/// `.remove(...)` / `.clear(...)` / `.pop(...)` / `del` conservatively disable static
+/// filtering for that variable so pytest's runtime hook remains authoritative.
+pub(crate) fn parse_conftest_collect_ignores(source: &str) -> (Vec<String>, Vec<String>) {
+    if !source.contains("collect_ignore") {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut ignore = Vec::new();
+    let mut ignore_glob = Vec::new();
+    let mut ignore_tainted = false;
+    let mut glob_tainted = false;
+
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i < len {
+        // Skip leading blank lines and comments while tracking line-start column.
+        let line_start = i;
+        while i < len && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        let indent = i - line_start;
+        if i >= len {
+            break;
+        }
+        if bytes[i] == b'\r' || bytes[i] == b'\n' {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'#' {
+            i = skip_to_eol(bytes, i);
+            continue;
+        }
+        // Skip triple-quoted docstrings / multiline strings cleanly.
+        if let Some(end) = try_skip_triple_string(bytes, i) {
+            i = end;
+            continue;
+        }
+
+        // Check for column-0 assignments / updates to `collect_ignore` or `collect_ignore_glob`.
+        if indent == 0 {
+            if let Some((is_glob, after_name)) = match_collect_ignore_var(source, i) {
+                let target = if is_glob {
+                    &mut ignore_glob
+                } else {
+                    &mut ignore
+                };
+                let tainted = if is_glob {
+                    &mut glob_tainted
+                } else {
+                    &mut ignore_tainted
+                };
+                let mut p = skip_inline_ws(bytes, after_name);
+
+                // Optional simple type annotation, e.g. `collect_ignore: list[str] = [...]`.
+                if p < len && bytes[p] == b':' {
+                    p = skip_type_annotation_to_eq(bytes, p + 1);
+                }
+
+                if p < len && bytes[p] == b'=' && bytes.get(p + 1) != Some(&b'=') {
+                    p += 1;
+                    if let Some((items, end_pos)) = parse_py_string_sequence(source, p) {
+                        if !*tainted {
+                            *target = items;
+                        }
+                        i = end_pos;
+                        continue;
+                    }
+                    // Dynamic top-level reassignment replaces any earlier static list.
+                    target.clear();
+                    *tainted = true;
+                    i = skip_to_eol(bytes, p);
+                    continue;
+                } else if p + 1 < len && bytes[p] == b'+' && bytes[p + 1] == b'=' {
+                    p += 2;
+                    if let Some((items, end_pos)) = parse_py_string_sequence(source, p) {
+                        if !*tainted {
+                            target.extend(items);
+                        }
+                        i = end_pos;
+                        continue;
+                    }
+                    i = skip_to_eol(bytes, p);
+                    continue;
+                } else if source[p..].starts_with(".append(") {
+                    let arg_start = p + ".append(".len();
+                    if let Some((item, end_pos)) = parse_single_append_string(source, arg_start) {
+                        if !*tainted {
+                            target.push(item);
+                        }
+                        i = end_pos;
+                        continue;
+                    }
+                } else if has_mutating_collect_ignore_op(&source[p..]) {
+                    target.clear();
+                    *tainted = true;
+                }
+            }
+        } else {
+            // Indented mutation or conditional overwrite invalidates static knowledge.
+            let line_end = find_eol(bytes, i);
+            let line = &source[i..line_end];
+            if line.contains("collect_ignore_glob") && line_mutates_collect_ignore(line, true) {
+                ignore_glob.clear();
+                glob_tainted = true;
+            }
+            if contains_plain_collect_ignore(line) && line_mutates_collect_ignore(line, false) {
+                ignore.clear();
+                ignore_tainted = true;
+            }
+            i = skip_statement_lines(bytes, i);
+            continue;
+        }
+
+        i = skip_statement_lines(bytes, i);
+    }
+
+    (ignore, ignore_glob)
+}
+
+fn match_collect_ignore_var(source: &str, start: usize) -> Option<(bool, usize)> {
+    let rest = &source[start..];
+    for (name, is_glob) in [("collect_ignore_glob", true), ("collect_ignore", false)] {
+        if let Some(after) = rest.strip_prefix(name) {
+            if !after
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_')
+            {
+                return Some((is_glob, start + name.len()));
+            }
+        }
+    }
+    None
+}
+
+fn find_ident_boundary(line: &str, name: &str) -> Option<usize> {
+    let mut offset = 0;
+    while let Some(rel) = line[offset..].find(name) {
+        let idx = offset + rel;
+        let after = &line[idx + name.len()..];
+        let before = line[..idx].chars().next_back();
+        let before_ok = !before.is_some_and(|c| c.is_alphanumeric() || c == '_');
+        let after_ok = !after
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_');
+        if before_ok && after_ok {
+            return Some(idx);
+        }
+        offset = idx + name.len();
+    }
+    None
+}
+
+fn contains_plain_collect_ignore(line: &str) -> bool {
+    find_ident_boundary(line, "collect_ignore").is_some()
+}
+
+fn line_mutates_collect_ignore(line: &str, is_glob: bool) -> bool {
+    let name = if is_glob {
+        "collect_ignore_glob"
+    } else {
+        "collect_ignore"
+    };
+    let Some(rel) = find_ident_boundary(line, name) else {
+        return false;
+    };
+    let code_before = line[..rel].trim_end();
+    if code_before.ends_with("del")
+        && code_before
+            .strip_suffix("del")
+            .and_then(|s| s.chars().next_back())
+            .is_none_or(|c| !c.is_alphanumeric() && c != '_')
+    {
+        return true;
+    }
+    let after = line[rel + name.len()..].trim_start();
+    if after.starts_with("=") && !after.starts_with("==") {
+        return true;
+    }
+    has_mutating_collect_ignore_op(after)
+}
+
+fn has_mutating_collect_ignore_op(after: &str) -> bool {
+    after.starts_with(".remove(")
+        || after.starts_with(".clear(")
+        || after.starts_with(".pop(")
+        || after.starts_with(".discard(")
+}
+
+fn find_eol(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+        i += 1;
+    }
+    i
+}
+
+fn skip_to_eol(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i] != b'\n' {
+        i += 1;
+    }
+    if i < bytes.len() {
+        i + 1
+    } else {
+        i
+    }
+}
+
+fn skip_inline_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    i
+}
+
+fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+            b'#' => i = skip_to_eol(bytes, i),
+            _ => break,
+        }
+    }
+    i
+}
+
+fn try_skip_triple_string(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    // Allow optional string prefix like `r"""` or `u"""`.
+    while i < bytes.len() && matches!(bytes[i], b'r' | b'R' | b'u' | b'U') {
+        i += 1;
+    }
+    if i + 2 >= bytes.len() {
+        return None;
+    }
+    let q = bytes[i];
+    if !matches!(q, b'"' | b'\'') || bytes[i + 1] != q || bytes[i + 2] != q {
+        return None;
+    }
+    i += 3;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if i + 2 < bytes.len() && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+            return Some(i + 3);
+        }
+        i += 1;
+    }
+    Some(bytes.len())
+}
+
+fn skip_statement_lines(bytes: &[u8], mut i: usize) -> usize {
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'#' => {
+                i = skip_to_eol(bytes, i);
+                if depth == 0 {
+                    return i;
+                }
+            }
+            b'"' | b'\'' => {
+                if let Some(end) = try_skip_triple_string(bytes, i) {
+                    i = end;
+                } else {
+                    let q = bytes[i];
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        if bytes[i] == b'\\' {
+                            i = (i + 2).min(bytes.len());
+                            continue;
+                        }
+                        if bytes[i] == q {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'\n' => {
+                i += 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    i
+}
+
+fn skip_type_annotation_to_eq(bytes: &[u8], mut i: usize) -> usize {
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' | b'\r' | b'#' if depth == 0 => return i,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'=' if depth == 0 => return i,
+            _ => {}
+        }
+        i += 1;
+    }
+    i
+}
+
+fn parse_py_string_literal(source: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = source.as_bytes();
+    let mut i = start;
+    let mut is_raw = false;
+    while i < bytes.len() && matches!(bytes[i], b'r' | b'R' | b'u' | b'U') {
+        if matches!(bytes[i], b'r' | b'R') {
+            is_raw = true;
+        }
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    let q = bytes[i];
+    if !matches!(q, b'"' | b'\'') {
+        return None;
+    }
+    // Reject triple-quoted strings here so only simple single-line literal entries match.
+    if i + 2 < bytes.len() && bytes[i + 1] == q && bytes[i + 2] == q {
+        return None;
+    }
+    i += 1;
+    let mut out = String::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' || b == b'\r' {
+            return None;
+        }
+        if b == b'\\' {
+            if is_raw {
+                let next = bytes.get(i + 1)?;
+                if *next == q || *next == b'\\' {
+                    out.push('\\');
+                    out.push(*next as char);
+                    i += 2;
+                    continue;
+                }
+                out.push('\\');
+                i += 1;
+                continue;
+            }
+            let next = source[i + 1..].chars().next()?;
+            match next {
+                '\\' => out.push('\\'),
+                '"' => out.push('"'),
+                '\'' => out.push('\''),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                _ => return None,
+            }
+            i += 1 + next.len_utf8();
+            continue;
+        }
+        if b == q {
+            return Some((out, i + 1));
+        }
+        let ch = source[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    None
+}
+
+fn parse_py_string_sequence(source: &str, start: usize) -> Option<(Vec<String>, usize)> {
+    let bytes = source.as_bytes();
+    let mut i = skip_inline_ws(bytes, start);
+    let close = match bytes.get(i)? {
+        b'[' => b']',
+        b'(' => b')',
+        b'{' => b'}',
+        _ => return None,
+    };
+    i += 1;
+    let mut items = Vec::new();
+    loop {
+        i = skip_ws_and_comments(bytes, i);
+        if i >= bytes.len() {
+            return None;
+        }
+        if bytes[i] == close {
+            i += 1;
+            break;
+        }
+        let (item, next_i) = parse_py_string_literal(source, i)?;
+        items.push(item);
+        i = skip_ws_and_comments(bytes, next_i);
+        if i >= bytes.len() {
+            return None;
+        }
+        if bytes[i] == b',' {
+            i += 1;
+        } else if bytes[i] == close {
+            i += 1;
+            break;
+        } else {
+            // Reject implicit concatenation, inline `if`, comprehensions, or `+` expressions.
+            return None;
+        }
+    }
+    // Require only whitespace or a trailing comment after the closing delimiter.
+    let tail = skip_inline_ws(bytes, i);
+    if tail < bytes.len() && !matches!(bytes[tail], b'\r' | b'\n' | b'#') {
+        return None;
+    }
+    Some((items, skip_to_eol(bytes, tail)))
+}
+
+fn parse_single_append_string(source: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = source.as_bytes();
+    let i = skip_ws_and_comments(bytes, start);
+    let (item, next_i) = parse_py_string_literal(source, i)?;
+    let mut p = skip_ws_and_comments(bytes, next_i);
+    if bytes.get(p) != Some(&b')') {
+        return None;
+    }
+    p = skip_inline_ws(bytes, p + 1);
+    if p < bytes.len() && !matches!(bytes[p], b'\r' | b'\n' | b'#') {
+        return None;
+    }
+    Some((item, skip_to_eol(bytes, p)))
 }
 
 /// Returns true if an ancestor `conftest.py` defines a `module`, `class`, or `package`
@@ -1525,6 +2066,132 @@ def test_café(shared_café):
         assert!(!has_conftest_split_blocking_scope(
             "# scope='module'\n\"\"\"scope='package'\"\"\"\n"
         ));
+    }
+
+    #[test]
+    fn parse_python_ident_and_class_header_should_preserve_unicode_names_and_bases() {
+        assert_eq!(parse_python_ident("test_café():"), Some("test_café"));
+        assert_eq!(
+            parse_class_header("TestCafé(CustomMixin):"),
+            Some(("TestCafé", "CustomMixin"))
+        );
+
+        let src = r#"
+def test_café():
+    pass
+
+class TestCafé(CustomMixin):
+    def test_über(self):
+        pass
+"#;
+        let (nodes, split_safe) = analyze_test_file_for_splitting(src, "test_utf8.py", false);
+        assert!(!split_safe, "custom base class must block splitting");
+        assert!(nodes.contains("test_utf8.py::test_café"));
+        assert!(nodes.contains("test_utf8.py::TestCafé::test_über"));
+    }
+
+    #[test]
+    fn parse_conftest_collect_ignores_should_handle_literals_and_skip_dynamic_cases() {
+        let src = r#"
+"""Docstring mentioning collect_ignore = ['not_real.py']"""
+# collect_ignore = ["commented.py"]
+collect_ignore: list[str] = [
+    "test_ig_1.py",  # ignored file
+    'sub/test_ig_2.py',
+]
+collect_ignore += ["ignored_dir"]
+collect_ignore.append("test_extra.py")
+collect_ignore_glob = ["*_slow.py", r"legacy/*"]
+"#;
+        let (ignore, ignore_glob) = parse_conftest_collect_ignores(src);
+        assert_eq!(
+            ignore,
+            vec![
+                "test_ig_1.py",
+                "sub/test_ig_2.py",
+                "ignored_dir",
+                "test_extra.py"
+            ]
+        );
+        assert_eq!(ignore_glob, vec!["*_slow.py", "legacy/*"]);
+
+        // Conditional assignment (with or without prior top-level assignment) is conservative.
+        let conditional_only = r#"
+if sys.platform == "win32":
+    collect_ignore = ["test_posix.py"]
+"#;
+        assert!(parse_conftest_collect_ignores(conditional_only)
+            .0
+            .is_empty());
+
+        let conditional_overwrite = r#"
+collect_ignore = ["test_ig_1.py"]
+if sys.platform == "win32":
+    collect_ignore = ["test_posix.py"]
+"#;
+        assert!(parse_conftest_collect_ignores(conditional_overwrite)
+            .0
+            .is_empty());
+
+        // Dynamic/tainted assignment must not produce stale static exclusions.
+        let dynamic_src = r#"
+collect_ignore = ["test_a.py"]
+collect_ignore = [get_ignored()]
+"#;
+        assert!(parse_conftest_collect_ignores(dynamic_src).0.is_empty());
+
+        let conditional_remove = r#"
+collect_ignore = ["test_a.py"]
+if keep_a:
+    collect_ignore.remove("test_a.py")
+"#;
+        assert!(parse_conftest_collect_ignores(conditional_remove)
+            .0
+            .is_empty());
+
+        let mut rules = ConftestIgnoreRules::default();
+        rules.push("tests", &ignore, &ignore_glob);
+        assert!(rules.is_ignored("tests/test_ig_1.py"));
+        assert!(rules.is_ignored("tests/sub/test_ig_2.py"));
+        assert!(rules.is_ignored("tests/ignored_dir/nested/test_x.py"));
+        assert!(rules.is_ignored("tests/test_extra.py"));
+        assert!(rules.is_ignored("tests/unit/test_db_slow.py"));
+        assert!(rules.is_ignored("tests/legacy/test_old.py"));
+        assert!(!rules.is_ignored("tests/test_real.py"));
+        assert!(!rules.is_ignored("other/test_ig_1.py"));
+    }
+
+    #[test]
+    fn discover_test_files_should_exclude_conftest_collect_ignore_files() {
+        let tmp = crate::process::TempDir::create().expect("create temp dir");
+        let root = tmp.path();
+        fs::create_dir_all(root.join("tests/ignored_sub")).unwrap();
+        fs::write(
+            root.join("tests/conftest.py"),
+            "collect_ignore = [\"test_ig.py\", \"ignored_sub\"]\ncollect_ignore_glob = [\"*_skip.py\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/test_ig.py"),
+            "def test_a(): assert False\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/ignored_sub/test_nested.py"),
+            "def test_b(): assert False\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/test_auto_skip.py"),
+            "def test_c(): assert False\n",
+        )
+        .unwrap();
+        fs::write(root.join("tests/test_real.py"), "def test_ok(): pass\n").unwrap();
+
+        let tests = discover_test_files_with_config(root, &[], &[], &PytestConfig::default())
+            .expect("discover tests");
+        let keys: Vec<&str> = tests.iter().map(|t| t.key.as_str()).collect();
+        assert_eq!(keys, vec!["tests/test_real.py"]);
     }
 
     #[test]

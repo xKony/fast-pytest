@@ -570,7 +570,8 @@ pub fn has_partial_run_flags(extra_args: &[String]) -> bool {
             "--" => break,
             "-k" | "-m" | "-x" | "--exitfirst" | "--lf" | "--last-failed" | "--ff"
             | "--failed-first" | "--collect-only" | "--co" | "--deselect" | "--ignore"
-            | "--ignore-glob" | "--sw" | "--stepwise" | "--sw-skip" | "--stepwise-skip" => {
+            | "--ignore-glob" | "--setup-only" | "--setup-plan" | "--sw" | "--stepwise"
+            | "--sw-skip" | "--stepwise-skip" | "--sw-reset" | "--stepwise-reset" => {
                 return true;
             }
             "--maxfail" => {
@@ -1008,11 +1009,7 @@ fn skip_xml_element<'a>(rest: &'a str, tag_name: &str) -> &'a str {
 fn build_base_node_id(file_key: &str, class_suffix: &str, raw_name: &str) -> Option<String> {
     // Group parametrized variants like `test_add[1-2]` under their base node ID `test_add`.
     let base_name = raw_name.split('[').next()?.trim();
-    if base_name.is_empty()
-        || !base_name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
+    if base_name.is_empty() || !base_name.chars().all(|c| c.is_alphanumeric() || c == '_') {
         return None;
     }
 
@@ -1331,10 +1328,15 @@ mod tests {
             "*_slow.py"
         ])));
         assert!(has_partial_run_flags(&to_vec(&["--ignore-glob=*_slow.py"])));
+        assert!(has_partial_run_flags(&to_vec(&["--setup-only"])));
+        assert!(has_partial_run_flags(&to_vec(&["--setup-plan"])));
         assert!(has_partial_run_flags(&to_vec(&["--sw"])));
         assert!(has_partial_run_flags(&to_vec(&["--stepwise"])));
         assert!(has_partial_run_flags(&to_vec(&["--sw-skip"])));
         assert!(has_partial_run_flags(&to_vec(&["--stepwise-skip"])));
+        assert!(has_partial_run_flags(&to_vec(&["--sw-reset"])));
+        assert!(has_partial_run_flags(&to_vec(&["--stepwise-reset"])));
+        assert!(!has_partial_run_flags(&to_vec(&["--setup-show"])));
         assert!(has_partial_run_flags(&to_vec(&["--maxfail"])));
         assert!(has_partial_run_flags(&to_vec(&[
             "--maxfail=0",
@@ -1357,6 +1359,25 @@ mod tests {
         assert!(!has_partial_run_flags(&to_vec(&["-n", "auto"])));
         assert!(!has_partial_run_flags(&to_vec(&["--", "-x"])));
         assert!(!has_partial_run_flags(&[]));
+    }
+
+    #[test]
+    fn parse_junit_durations_should_preserve_unicode_test_and_class_names() {
+        let xml = r#"
+<testsuites>
+  <testsuite name="pytest" tests="2">
+    <testcase file="tests/test_utf8.py" classname="tests.test_utf8" name="test_café[param]" time="0.250" />
+    <testcase file="tests/test_utf8.py" classname="tests.test_utf8.TestCafé" name="test_über" time="0.500" />
+  </testsuite>
+</testsuites>
+"#;
+        let files = vec!["tests/test_utf8.py".to_string()];
+        let parsed = parse_junit_durations(xml, &files);
+        assert!((parsed.file_durations["tests/test_utf8.py"] - 0.75).abs() < 1e-6);
+        assert!((parsed.test_durations["tests/test_utf8.py::test_café"] - 0.25).abs() < 1e-6);
+        assert!(
+            (parsed.test_durations["tests/test_utf8.py::TestCafé::test_über"] - 0.50).abs() < 1e-6
+        );
     }
 
     #[test]
