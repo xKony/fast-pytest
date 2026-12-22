@@ -209,10 +209,10 @@ fn run() -> Result<ExitCode, String> {
     };
 
     let verbose = opts.verbose;
-    let total_workers = plan.parallel_buckets.len() + usize::from(!plan.gui_files.is_empty());
+    let total_workers = plan.parallel_buckets.len() + usize::from(plan.has_gui_lane());
     let (total_units, unit_kind) = if dynamic_enabled {
         (
-            plan.work_units.len() + usize::from(!plan.gui_files.is_empty()),
+            plan.work_units.len() + usize::from(plan.has_gui_lane()),
             UnitKind::Units,
         )
     } else {
@@ -297,15 +297,16 @@ fn format_plan_summary(
     } else {
         String::new()
     };
-    let parallel_note = if plan.parallel_buckets.is_empty() && !plan.gui_files.is_empty() {
-        format!("into 1 gui lane ({} file(s))", plan.gui_files.len())
+    let gui_lane_count = format_gui_lane_count(plan);
+    let parallel_note = if plan.parallel_buckets.is_empty() && plan.has_gui_lane() {
+        format!("into 1 gui lane ({gui_lane_count})")
     } else if dynamic_enabled {
         format!("across {} dynamic worker(s)", plan.parallel_buckets.len())
     } else {
         format!("into {} parallel shard(s)", plan.parallel_buckets.len())
     };
-    let gui_note = if !plan.parallel_buckets.is_empty() && !plan.gui_files.is_empty() {
-        format!(" + 1 gui lane ({} file(s))", plan.gui_files.len())
+    let gui_note = if !plan.parallel_buckets.is_empty() && plan.has_gui_lane() {
+        format!(" + 1 gui lane ({gui_lane_count})")
     } else {
         String::new()
     };
@@ -317,6 +318,18 @@ fn format_plan_summary(
     format!(
         "fast-pytest: planned {file_count} test file(s){split_note} {parallel_note}{gui_note}{serial_note} in {plan_ms:.1} ms"
     )
+}
+
+fn format_gui_lane_count(plan: &ExecutionPlan) -> String {
+    if plan.gui_folded_files.is_empty() {
+        format!("{} file(s)", plan.gui_files.len())
+    } else {
+        format!(
+            "{} gui + {} non-gui file(s)",
+            plan.gui_files.len(),
+            plan.gui_folded_files.len()
+        )
+    }
 }
 
 fn format_plan_details(plan: &ExecutionPlan, dynamic_enabled: bool) -> String {
@@ -369,10 +382,13 @@ fn format_plan_details(plan: &ExecutionPlan, dynamic_enabled: bool) -> String {
             }
         }
     }
-    if !plan.gui_files.is_empty() {
-        let _ = writeln!(out, "  gui ({} files):", plan.gui_files.len());
+    if plan.has_gui_lane() {
+        let _ = writeln!(out, "  gui lane ({}):", format_gui_lane_count(plan));
         for f in &plan.gui_files {
             let _ = writeln!(out, "    - {f}");
+        }
+        for f in &plan.gui_folded_files {
+            let _ = writeln!(out, "    - {f} (folded non-gui)");
         }
     }
     if !plan.serial_files.is_empty() {
@@ -1414,6 +1430,7 @@ pytest = "python -m pytest"
                 },
             ],
             gui_files: Vec::new(),
+            gui_folded_files: Vec::new(),
             serial_files: vec!["tests/test_serial.py".to_string()],
             serial_affinity_imports: Vec::new(),
             split_files: 0,
@@ -1481,5 +1498,56 @@ pytest = "python -m pytest"
         assert!(details.contains("shard-1 (2 files, est 1.50s, affinity: pure-unit):"));
         assert!(details.contains("serial (1 files):"));
         assert!(!details.contains("work queue"));
+    }
+
+    #[test]
+    fn format_plan_summary_and_details_should_label_folded_non_gui_files_separately() {
+        let mut plan = make_sample_plan();
+        plan.parallel_buckets.clear();
+        plan.work_units.clear();
+        plan.gui_files = vec!["tests/test_ui.py".to_string()];
+        plan.gui_folded_files = vec![
+            "tests/test_unit_a.py".to_string(),
+            "tests/test_unit_b.py".to_string(),
+        ];
+
+        let summary = format_plan_summary(4, &plan, false, 1.2);
+        assert_eq!(
+            summary,
+            "fast-pytest: planned 4 test file(s) into 1 gui lane (1 gui + 2 non-gui file(s)) + 1 serial file(s) in 1.2 ms"
+        );
+
+        let details = format_plan_details(&plan, false);
+        assert!(
+            details.contains("gui lane (1 gui + 2 non-gui file(s)):"),
+            "{details}"
+        );
+        assert!(details.contains("- tests/test_ui.py\n"), "{details}");
+        assert!(
+            details.contains("- tests/test_unit_a.py (folded non-gui)\n"),
+            "{details}"
+        );
+        assert!(
+            details.contains("- tests/test_unit_b.py (folded non-gui)\n"),
+            "{details}"
+        );
+    }
+
+    #[test]
+    fn format_plan_summary_should_show_plain_gui_lane_when_nothing_folded() {
+        let mut plan = make_sample_plan();
+        plan.parallel_buckets.clear();
+        plan.work_units.clear();
+        plan.gui_files = vec!["tests/test_ui.py".to_string()];
+
+        let summary = format_plan_summary(4, &plan, false, 1.2);
+        assert_eq!(
+            summary,
+            "fast-pytest: planned 4 test file(s) into 1 gui lane (1 file(s)) + 1 serial file(s) in 1.2 ms"
+        );
+
+        let details = format_plan_details(&plan, false);
+        assert!(details.contains("gui lane (1 file(s)):"), "{details}");
+        assert!(!details.contains("folded non-gui"), "{details}");
     }
 }

@@ -367,7 +367,9 @@ where
     let temp_dir = TempDir::create()?;
     let fail_fast_triggered = AtomicBool::new(false);
     let parallel_count = plan.parallel_buckets.len();
-    let has_gui_lane = !plan.gui_files.is_empty();
+    let has_gui_lane = plan.has_gui_lane();
+    let gui_lane_files = plan.gui_lane_files();
+    let gui_lane_files = gui_lane_files.as_slice();
     let lane_count = parallel_count + usize::from(has_gui_lane);
     let total_shards = lane_count + usize::from(!plan.serial_files.is_empty());
     let mut acc = RunAccumulator::with_capacity(total_shards);
@@ -455,7 +457,7 @@ where
                             "gui".to_string(),
                             "gui",
                             lane_count,
-                            &plan.gui_files,
+                            gui_lane_files,
                             &gui_junit,
                             ctx_ref,
                         );
@@ -501,7 +503,7 @@ where
                 let mut first_err: Option<String> = None;
                 record_lane_result(
                     res,
-                    &plan.gui_files,
+                    gui_lane_files,
                     &mut acc,
                     &ctx,
                     &mut first_err,
@@ -569,7 +571,7 @@ where
                             "gui".to_string(),
                             "gui",
                             lane_count,
-                            &plan.gui_files,
+                            gui_lane_files,
                             &gui_junit,
                             ctx_ref,
                         )
@@ -584,7 +586,7 @@ where
                         LaneId::Bucket(bucket_idx) => {
                             plan.parallel_buckets[bucket_idx].files.as_slice()
                         }
-                        LaneId::Gui => plan.gui_files.as_slice(),
+                        LaneId::Gui => gui_lane_files,
                     };
                     let shard_res = match res {
                         Ok((sr, maybe_worker)) => {
@@ -1455,6 +1457,7 @@ exit "$EXIT_CODE"
             ],
             work_units: vec![],
             gui_files: Vec::new(),
+            gui_folded_files: Vec::new(),
             serial_files: vec!["tests/test_serial.py".to_string()],
             serial_affinity_imports: Vec::new(),
             split_files: 0,
@@ -1594,6 +1597,7 @@ exit "$EXIT_CODE"
             }],
             work_units: vec![],
             gui_files: Vec::new(),
+            gui_folded_files: Vec::new(),
             serial_files: vec!["tests/test_serial.py".to_string()],
             serial_affinity_imports: Vec::new(),
             split_files: 0,
@@ -1732,6 +1736,7 @@ exit "$EXIT_CODE"
             ],
             work_units: vec![],
             gui_files: Vec::new(),
+            gui_folded_files: Vec::new(),
             serial_files: vec!["tests/test_serial.py".to_string()],
             serial_affinity_imports: Vec::new(),
             split_files: 0,
@@ -1886,6 +1891,7 @@ def main(args):
                 work_unit("tests/test_hang_until_aborted.py", 10.0),
             ],
             gui_files: vec![],
+            gui_folded_files: Vec::new(),
             serial_files: vec![],
             serial_affinity_imports: vec![],
             split_files: 0,
@@ -2020,6 +2026,7 @@ def main(args):
                 work_unit("tests/test_never_run.py", 10.0),
             ],
             gui_files: vec![],
+            gui_folded_files: Vec::new(),
             serial_files: vec![],
             serial_affinity_imports: vec![],
             split_files: 0,
@@ -2127,6 +2134,7 @@ def main(args):
             parallel_buckets,
             work_units,
             gui_files: Vec::new(),
+            gui_folded_files: Vec::new(),
             serial_files: Vec::new(),
             serial_affinity_imports: Vec::new(),
             split_files: 0,
@@ -2216,6 +2224,7 @@ def main(args):
             ],
             work_units: vec![],
             gui_files: vec![],
+            gui_folded_files: Vec::new(),
             serial_files: vec![],
             serial_affinity_imports: vec![],
             split_files: 0,
@@ -2304,6 +2313,7 @@ def main(args):
                 work_unit("tests/test_never_run.py", 10.0),
             ],
             gui_files: vec![],
+            gui_folded_files: Vec::new(),
             serial_files: vec![],
             serial_affinity_imports: vec![],
             split_files: 0,
@@ -2379,6 +2389,7 @@ def main(args, plugins=None):
                 conftest_dir: String::new(),
             }],
             gui_files: vec![],
+            gui_folded_files: Vec::new(),
             serial_files: vec![],
             serial_affinity_imports: vec![],
             split_files: 0,
@@ -2511,6 +2522,7 @@ def main(args, plugins=None):
                 },
             ],
             gui_files: Vec::new(),
+            gui_folded_files: Vec::new(),
             serial_files: vec!["tests/test_serial.py".to_string()],
             serial_affinity_imports: vec![
                 "openpyxl".to_string(),
@@ -2644,6 +2656,7 @@ def main(args, plugins=None):
             parallel_buckets: vec![],
             work_units: vec![],
             gui_files: vec![],
+            gui_folded_files: Vec::new(),
             serial_files: vec!["tests/test_serial.py".to_string()],
             serial_affinity_imports: vec!["openpyxl".to_string()],
             split_files: 0,
@@ -2763,6 +2776,7 @@ def main(args, plugins=None):
                 conftest_dir: String::new(),
             }],
             gui_files: vec!["tests/test_gui.py".to_string()],
+            gui_folded_files: Vec::new(),
             serial_files: vec![],
             serial_affinity_imports: vec![],
             split_files: 0,

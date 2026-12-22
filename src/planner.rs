@@ -591,6 +591,9 @@ pub struct ExecutionPlan {
     /// Live-display GUI test files executed sequentially inside a single dedicated
     /// process concurrently with non-GUI parallel shards (never split).
     pub gui_files: Vec<String>,
+    /// Non-GUI test files folded into the GUI lane because running them in a separate
+    /// worker would cost more than their combined cached duration.
+    pub gui_folded_files: Vec<String>,
     pub serial_files: Vec<String>,
     /// Sorted, deduplicated affinity imports across `serial_files` used to elect the
     /// best-matching warm dynamic worker for the serial lane.
@@ -602,6 +605,23 @@ pub struct ExecutionPlan {
     /// True when parallel work units used cold (uncached) duration estimates, enabling
     /// online calibration inside `WorkQueue` as early batches complete.
     pub has_cold_estimates: bool,
+}
+
+impl ExecutionPlan {
+    /// Returns true when any file will execute in the GUI lane (GUI files or folded
+    /// non-GUI files).
+    pub fn has_gui_lane(&self) -> bool {
+        !self.gui_files.is_empty() || !self.gui_folded_files.is_empty()
+    }
+
+    /// Files executed by the GUI lane, GUI files first followed by folded non-GUI files.
+    pub fn gui_lane_files(&self) -> Vec<String> {
+        self.gui_files
+            .iter()
+            .chain(self.gui_folded_files.iter())
+            .cloned()
+            .collect()
+    }
 }
 
 /// Build a balanced, overlap-aware import-affinity execution plan with default splitting options.
@@ -639,6 +659,7 @@ fn build_plan_internal<'a>(
     precomputed_splits: Option<&HashMap<&'a str, Option<SplitCandidate<'a>>>>,
 ) -> ExecutionPlan {
     let mut gui_files = Vec::new();
+    let mut gui_folded_files = Vec::new();
     let mut serial_files = Vec::new();
     let mut serial_import_set: BTreeSet<String> = BTreeSet::new();
     let mut parallel_tests: Vec<(&TestFile, f64)> = Vec::new();
@@ -670,8 +691,8 @@ fn build_plan_internal<'a>(
         let (worker_startup, collection_overhead) = resolve_overhead_model(cache, cfg!(windows));
         let shard_overhead = worker_startup + collection_overhead;
         if cached_parallel * 2 >= parallel_tests.len() && total_non_gui_est <= shard_overhead {
-            gui_files.extend(parallel_tests.drain(..).map(|(t, _)| t.key.clone()));
-            gui_files.sort();
+            gui_folded_files.extend(parallel_tests.drain(..).map(|(t, _)| t.key.clone()));
+            gui_folded_files.sort();
         }
     }
 
@@ -680,6 +701,7 @@ fn build_plan_internal<'a>(
             parallel_buckets: Vec::new(),
             work_units: Vec::new(),
             gui_files,
+            gui_folded_files,
             serial_files,
             serial_affinity_imports,
             split_files: 0,
@@ -746,6 +768,7 @@ fn build_plan_internal<'a>(
         parallel_buckets,
         work_units,
         gui_files,
+        gui_folded_files,
         serial_files,
         serial_affinity_imports,
         split_files,
@@ -2727,8 +2750,13 @@ mod tests {
         let plan = build_plan(&tests, &cache, 4);
         assert!(plan.parallel_buckets.is_empty());
         assert!(plan.work_units.is_empty());
+        assert_eq!(plan.gui_files, vec!["tests/test_ui.py"]);
         assert_eq!(
-            plan.gui_files,
+            plan.gui_folded_files,
+            vec!["tests/test_unit_a.py", "tests/test_unit_b.py"]
+        );
+        assert_eq!(
+            plan.gui_lane_files(),
             vec![
                 "tests/test_ui.py",
                 "tests/test_unit_a.py",

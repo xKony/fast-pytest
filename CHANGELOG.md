@@ -7,6 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Fixed
+- Labeled non-GUI files folded into the GUI lane separately from detected GUI files in the plan summary (`1 gui lane (K gui + M non-gui file(s))`) and details (`gui lane (K gui + M non-gui file(s)):` with `(folded non-gui)` markers), instead of reporting all folded files as `gui` (#107).
 - Rejected missing option values when the next token looks like another option (e.g. `--serial-pattern --dry-run`), instead of swallowing it; inline `--flag=value` forms still accept leading-dash values (#114).
 - Rejected empty or whitespace-only `--pytest` program tokens during CLI parsing while preserving empty later arguments such as `python -c ""` (#117).
 - Reported `missing value for --junitxml` for forwarded `--junitxml`/`--junit-xml` arguments with missing, empty, or option-like values during CLI parsing instead of silently dropping them (#118).

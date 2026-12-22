@@ -927,7 +927,7 @@ def test_popup_two():
         assert "QT_QPA_PLATFORM=offscreen" in res_gui_live_dry.stdout, (
             res_gui_live_dry.stdout
         )
-        assert "gui (2 files):" in res_gui_live_dry.stdout, res_gui_live_dry.stdout
+        assert "gui lane (2 file(s)):" in res_gui_live_dry.stdout, res_gui_live_dry.stdout
 
         res_gui_live = run_cmd(
             [
@@ -962,10 +962,15 @@ def test_popup_two():
             env=live_env,
         )
         assert "split into" not in res_gui_live_warm.stdout, res_gui_live_warm.stdout
-        assert "into 1 gui lane (3 file(s))" in res_gui_live_warm.stdout, (
+        assert "into 1 gui lane (2 gui + 1 non-gui file(s))" in res_gui_live_warm.stdout, (
             res_gui_live_warm.stdout
         )
-        assert "gui (3 files):" in res_gui_live_warm.stdout, res_gui_live_warm.stdout
+        assert "gui lane (2 gui + 1 non-gui file(s)):" in res_gui_live_warm.stdout, (
+            res_gui_live_warm.stdout
+        )
+        assert "- tests/test_unit.py (folded non-gui)" in res_gui_live_warm.stdout, (
+            res_gui_live_warm.stdout
+        )
 
         # With QT_QPA_PLATFORM=offscreen, Qt files run in parallel and outlier splitting works.
         offscreen_env = os.environ.copy()
@@ -985,7 +990,7 @@ def test_popup_two():
             env=offscreen_env,
         )
         assert "grouped" not in res_gui_offscreen.stdout, res_gui_offscreen.stdout
-        assert "gui (" not in res_gui_offscreen.stdout, res_gui_offscreen.stdout
+        assert "gui lane (" not in res_gui_offscreen.stdout, res_gui_offscreen.stdout
 
         print("[11/11] [tool.pytest], conftest collect_ignore, pytest 9 subtests, and worker newlines...")
         compat_repo = tmp_dir / "compat-repo"
