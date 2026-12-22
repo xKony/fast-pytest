@@ -13,6 +13,7 @@ mod scheduler;
 mod worker;
 
 use std::env;
+use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
@@ -114,6 +115,11 @@ fn run() -> Result<ExitCode, String> {
         } else {
             println!("fast-pytest: no matching test files found.");
         }
+        if !opts.dry_run {
+            if let Some(ref junit_output) = opts.junit_output {
+                reports::write_merged_junit_xml(&[], junit_output)?;
+            }
+        }
         return Ok(empty_discovery_exit_code(opts.changed));
     }
 
@@ -182,11 +188,8 @@ fn run() -> Result<ExitCode, String> {
 
     let pytest_cmd = resolved_pytest_cmd.unwrap_or_else(|| detect_pytest_cmd(&opts.root));
 
-    let (forwarded_junit, after_junit_args) = extract_junitxml_arg(&opts.extra_pytest_args);
-    let junit_output = opts
-        .junit_output
-        .or_else(|| forwarded_junit.map(|p| resolve_path(Path::new(&p), &opts.root)));
-    let (coverage, shard_extra_args) = extract_coverage_config(&after_junit_args);
+    let junit_output = opts.junit_output;
+    let (coverage, shard_extra_args) = extract_coverage_config(&opts.extra_pytest_args);
     let fail_fast = has_fail_fast_flag(&shard_extra_args);
     let record_timings = opts.use_cache && !has_partial_run_flags(&shard_extra_args);
 
@@ -505,7 +508,24 @@ fn resolve_root(raw: &Path, cwd: &Path) -> Result<PathBuf, String> {
 
 fn parse_args() -> Result<Option<CliOptions>, String> {
     let cwd = env::current_dir().map_err(|e| format!("failed to get cwd: {e}"))?;
-    parse_args_from(env::args().skip(1), &cwd)
+    parse_args_from_os(env::args_os().skip(1), &cwd)
+}
+
+fn parse_args_from_os<I>(args: I, cwd: &Path) -> Result<Option<CliOptions>, String>
+where
+    I: IntoIterator<Item = OsString>,
+{
+    let mut strings = Vec::new();
+    for arg in args {
+        let arg = arg.into_string().map_err(|bad| {
+            format!(
+                "command-line argument is not valid Unicode: {}",
+                bad.to_string_lossy()
+            )
+        })?;
+        strings.push(arg);
+    }
+    parse_args_from(strings, cwd)
 }
 
 fn parse_args_from<I>(args: I, cwd: &Path) -> Result<Option<CliOptions>, String>
@@ -624,11 +644,12 @@ where
                 ));
             }
             _ => {
-                search_paths.push(PathBuf::from(arg));
+                search_paths.push(resolve_path(Path::new(&arg), cwd));
             }
         }
     }
 
+    let (forwarded_junit, extra_pytest_args) = extract_junitxml_arg(&extra_pytest_args)?;
     let root = resolve_root(&raw_root, cwd)?;
     let (project_cfg, cached_pyproject) = load_fast_pytest_config_with_source(&root)?;
 
@@ -663,9 +684,10 @@ where
 
     let junit_output = match junit_output_override {
         Some(path) => Some(resolve_path(&path, cwd)),
-        None => project_cfg
-            .junitxml
-            .map(|cfg_path| resolve_path(Path::new(&cfg_path), &root)),
+        None => match project_cfg.junitxml {
+            Some(cfg_path) => Some(resolve_path(Path::new(&cfg_path), &root)),
+            None => forwarded_junit.map(|p| resolve_path(Path::new(&p), &root)),
+        },
     };
 
     let split_options = SplitOptions {
@@ -707,9 +729,15 @@ where
 {
     let val = match inline_val {
         Some(v) => v.to_string(),
-        None => args
-            .next()
-            .ok_or_else(|| format!("missing value for {flag}"))?,
+        None => {
+            let next = args
+                .next()
+                .ok_or_else(|| format!("missing value for {flag}"))?;
+            if next.starts_with('-') {
+                return Err(format!("missing value for {flag}"));
+            }
+            next
+        }
     };
     if val.trim().is_empty() {
         return Err(format!("missing value for {flag}"));
@@ -759,6 +787,9 @@ fn parse_pytest_cmd(raw: &str) -> Result<PytestCmd, String> {
     let Some(program) = iter.next() else {
         return Err("--pytest command cannot be empty".to_string());
     };
+    if program.trim().is_empty() {
+        return Err("--pytest command cannot be empty".to_string());
+    }
     Ok(PytestCmd::new(program, iter.collect()))
 }
 
@@ -1156,6 +1187,192 @@ pytest = "python -m pytest"
             err.contains("invalid --scheduler"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn take_flag_value_should_reject_missing_value_before_option_like_tokens() {
+        let tmp = make_temp_dir();
+        let cases = [
+            ("--root", "--dry-run", "--root"),
+            ("--jobs", "--dry-run", "--jobs"),
+            ("-j", "--dry-run", "--jobs"),
+            ("--base", "--dry-run", "--base"),
+            ("--serial-pattern", "--dry-run", "--serial-pattern"),
+            ("--serial-pattern", "--", "--serial-pattern"),
+            ("--pytest", "--dry-run", "--pytest"),
+            ("--cache-file", "--dry-run", "--cache-file"),
+            ("--split-threshold", "--dry-run", "--split-threshold"),
+            ("--scheduler", "-v", "--scheduler"),
+            ("--junitxml", "--dry-run", "--junitxml"),
+            ("--junitxml", "--changed", "--junitxml"),
+            ("--junit-xml", "-v", "--junit-xml"),
+        ];
+        for (flag, next, label) in cases {
+            let err = parse_args_from([flag.to_string(), next.to_string()], tmp.path())
+                .expect_err(&format!("expected error for {flag} {next}"));
+            assert_eq!(
+                err,
+                format!("missing value for {label}"),
+                "unexpected error for {flag} {next}"
+            );
+        }
+    }
+
+    #[test]
+    fn take_flag_value_should_accept_inline_values_starting_with_dash() {
+        let tmp = make_temp_dir();
+        let opts = parse_args_from(["--serial-pattern=-weird".to_string()], tmp.path())
+            .unwrap()
+            .expect("expected CliOptions");
+        assert_eq!(opts.serial_patterns, vec!["-weird".to_string()]);
+
+        let err = parse_args_from(["--scheduler=-weird".to_string()], tmp.path())
+            .expect_err("expected downstream scheduler validation error");
+        assert!(
+            err.contains("invalid --scheduler value: -weird"),
+            "unexpected error: {err}"
+        );
+
+        let err = parse_args_from(["--split-threshold=-1".to_string()], tmp.path())
+            .expect_err("expected downstream split-threshold validation error");
+        assert!(
+            err.contains("--split-threshold must be >= 1.0"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_pytest_cmd_should_reject_empty_program_tokens_but_keep_empty_args() {
+        for raw in [r#""""#, "''", r#""   ""#, "'   '", "\"\" -q"] {
+            let err = parse_pytest_cmd(raw)
+                .expect_err(&format!("expected empty program error for {raw:?}"));
+            assert!(
+                err.contains("--pytest command cannot be empty"),
+                "unexpected error for {raw:?}: {err}"
+            );
+        }
+
+        let cmd = parse_pytest_cmd(r#"python -c """#).expect("empty later argument allowed");
+        assert_eq!(cmd.program, PathBuf::from("python"));
+        assert_eq!(cmd.args, vec!["-c", ""]);
+    }
+
+    #[test]
+    fn parse_args_from_should_reject_empty_pytest_option_values() {
+        let tmp = make_temp_dir();
+        let cases = [
+            vec!["--pytest".to_string(), String::new()],
+            vec!["--pytest=".to_string()],
+            vec!["--pytest".to_string(), r#""""#.to_string()],
+            vec!["--pytest".to_string(), "''".to_string()],
+            vec!["--pytest=\"\"".to_string()],
+        ];
+        for args in cases {
+            let err = parse_args_from(args.clone(), tmp.path())
+                .expect_err(&format!("expected error for {args:?}"));
+            assert!(
+                err.contains("missing value for --pytest")
+                    || err.contains("--pytest command cannot be empty"),
+                "unexpected error for {args:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_args_from_should_validate_forwarded_junitxml_arguments() {
+        let tmp = make_temp_dir();
+        let cases: &[&[&str]] = &[
+            &["--junitxml"],
+            &["--junitxml", ""],
+            &["--junitxml="],
+            &["--junitxml", "--dry-run"],
+            &["--junit-xml"],
+            &["--junit-xml", "   "],
+        ];
+        for extra in cases {
+            let mut args = vec!["--dry-run".to_string(), "--".to_string()];
+            args.extend(extra.iter().map(|s| (*s).to_string()));
+            let err = parse_args_from(args.clone(), tmp.path())
+                .expect_err(&format!("expected error for {args:?}"));
+            assert_eq!(
+                err, "missing value for --junitxml",
+                "unexpected error for {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_args_from_should_resolve_forwarded_junitxml_against_root() {
+        let tmp = make_temp_dir();
+        let proj = tmp.path().join("proj");
+        fs::create_dir_all(&proj).unwrap();
+
+        let opts = parse_args_from(
+            [
+                "--dry-run".to_string(),
+                "--root=proj".to_string(),
+                "--".to_string(),
+                "--junitxml=forwarded.xml".to_string(),
+                "-q".to_string(),
+            ],
+            tmp.path(),
+        )
+        .unwrap()
+        .expect("expected CliOptions");
+        assert_eq!(
+            opts.junit_output,
+            Some(resolve_path(Path::new("forwarded.xml"), &proj))
+        );
+        assert_eq!(opts.extra_pytest_args, vec!["-q".to_string()]);
+    }
+
+    #[test]
+    fn parse_args_from_os_should_return_clean_error_for_non_unicode_argv() {
+        let tmp = make_temp_dir();
+        let bad = non_unicode_arg();
+        let err = parse_args_from_os([bad], tmp.path())
+            .expect_err("expected clean non-Unicode argument error");
+        assert!(
+            err.contains("command-line argument is not valid Unicode"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn non_unicode_arg() -> OsString {
+        use std::os::unix::ffi::OsStringExt;
+        OsString::from_vec(vec![0xff])
+    }
+
+    #[cfg(windows)]
+    fn non_unicode_arg() -> OsString {
+        use std::os::windows::ffi::OsStringExt;
+        OsString::from_wide(&[0xD800])
+    }
+
+    #[test]
+    fn parse_args_from_should_resolve_relative_positional_paths_against_cwd() {
+        let tmp = make_temp_dir();
+        let proj = tmp.path().join("sub");
+        fs::create_dir_all(proj.join("tests")).unwrap();
+        fs::write(proj.join("tests").join("test_a.py"), "def test_a(): pass\n").unwrap();
+
+        let opts = parse_args_from(
+            [
+                "--root".to_string(),
+                "sub".to_string(),
+                "./sub/tests/../tests/test_a.py".to_string(),
+            ],
+            tmp.path(),
+        )
+        .unwrap()
+        .expect("expected CliOptions");
+        assert_eq!(opts.root, resolve_path(Path::new("sub"), tmp.path()));
+        assert_eq!(
+            opts.search_paths,
+            vec![resolve_path(Path::new("sub/tests/test_a.py"), tmp.path())]
+        );
+        assert!(opts.search_paths[0].is_absolute());
     }
 
     fn make_sample_plan() -> ExecutionPlan {

@@ -237,7 +237,9 @@ fn strip_pytest_duration_suffix(trimmed: &str) -> Option<&str> {
 
 /// Extract `--junitxml` / `--junit-xml` from forwarded pytest arguments so `fast-pytest`
 /// can isolate per-shard JUnit XML files and merge them into the requested output path.
-pub fn extract_junitxml_arg(extra_args: &[String]) -> (Option<String>, Vec<String>) {
+pub fn extract_junitxml_arg(
+    extra_args: &[String],
+) -> Result<(Option<String>, Vec<String>), String> {
     let mut extracted = None;
     let mut remaining = Vec::with_capacity(extra_args.len());
     let mut iter = extra_args.iter();
@@ -247,21 +249,24 @@ pub fn extract_junitxml_arg(extra_args: &[String]) -> (Option<String>, Vec<Strin
             .strip_prefix("--junitxml=")
             .or_else(|| arg.strip_prefix("--junit-xml="))
         {
-            if !val.trim().is_empty() {
-                extracted = Some(val.to_string());
+            if val.trim().is_empty() {
+                return Err("missing value for --junitxml".to_string());
             }
+            extracted = Some(val.to_string());
         } else if matches!(arg.as_str(), "--junitxml" | "--junit-xml") {
-            if let Some(val) = iter.next() {
-                if !val.trim().is_empty() {
-                    extracted = Some(val.clone());
-                }
+            let val = iter
+                .next()
+                .ok_or_else(|| "missing value for --junitxml".to_string())?;
+            if val.trim().is_empty() || val.starts_with('-') {
+                return Err("missing value for --junitxml".to_string());
             }
+            extracted = Some(val.clone());
         } else {
             remaining.push(arg.clone());
         }
     }
 
-    (extracted, remaining)
+    Ok((extracted, remaining))
 }
 
 /// Merge multiple shard JUnit XML documents into a single valid `<testsuites>` XML document.
@@ -1166,7 +1171,7 @@ tests/test_b.py .F
             "--junitxml=reports/out.xml".to_string(),
             "--tb=short".to_string(),
         ];
-        let (path, rest) = extract_junitxml_arg(&args);
+        let (path, rest) = extract_junitxml_arg(&args).expect("extract junitxml");
         assert_eq!(path.as_deref(), Some("reports/out.xml"));
         assert_eq!(rest, vec!["-q", "--tb=short"]);
 
@@ -1175,9 +1180,30 @@ tests/test_b.py .F
             "ci.xml".to_string(),
             "-v".to_string(),
         ];
-        let (path2, rest2) = extract_junitxml_arg(&args2);
+        let (path2, rest2) = extract_junitxml_arg(&args2).expect("extract junit-xml");
         assert_eq!(path2.as_deref(), Some("ci.xml"));
         assert_eq!(rest2, vec!["-v"]);
+    }
+
+    #[test]
+    fn extract_junitxml_arg_should_reject_missing_empty_and_option_like_values() {
+        let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        for args in [
+            to_vec(&["--junitxml"]),
+            to_vec(&["--junitxml", ""]),
+            to_vec(&["--junitxml", "   "]),
+            to_vec(&["--junitxml="]),
+            to_vec(&["--junitxml", "--dry-run"]),
+            to_vec(&["--junitxml", "-q"]),
+            to_vec(&["--junit-xml"]),
+            to_vec(&["--junit-xml", ""]),
+            to_vec(&["--junit-xml="]),
+            to_vec(&["--junit-xml", "--tb=short"]),
+        ] {
+            let err =
+                extract_junitxml_arg(&args).expect_err(&format!("expected error for {args:?}"));
+            assert_eq!(err, "missing value for --junitxml", "args: {args:?}");
+        }
     }
 
     #[test]

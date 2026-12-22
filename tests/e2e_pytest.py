@@ -1834,6 +1834,304 @@ collect_ignore_glob = ["test_glob_*.py"]
             res_changed_hidden_dir.stdout
         )
 
+        # 13. CLI argument parsing, path resolution, and empty-discovery JUnit
+        #     handling (#114, #117, #118, #113, #116).
+        print("CLI parsing, path resolution, and empty-discovery JUnit regressions...")
+        cli_repo = tmp_dir / "cli-args-repo"
+        write_file(
+            cli_repo / "tests" / "test_a.py",
+            "def test_a():\n    assert True\n",
+        )
+
+        # #114: missing option value must not swallow the next option token.
+        res_missing_val = run_cmd(
+            [
+                str(binary),
+                "--serial-pattern",
+                "--dry-run",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+            ],
+            cli_repo,
+            check=False,
+        )
+        assert res_missing_val.returncode == 2, (
+            res_missing_val.returncode,
+            res_missing_val.stdout,
+            res_missing_val.stderr,
+        )
+        assert "missing value for --serial-pattern" in res_missing_val.stderr, (
+            res_missing_val.stderr
+        )
+        assert "PASSED" not in res_missing_val.stdout, res_missing_val.stdout
+
+        # Inline leading-dash values remain accepted (validated downstream where relevant).
+        res_inline_dash = run_cmd(
+            [
+                str(binary),
+                "--serial-pattern=-weird",
+                "--dry-run",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+            ],
+            cli_repo,
+        )
+        assert "planned 1 test file(s)" in res_inline_dash.stdout, res_inline_dash.stdout
+        assert "tests/test_a.py" in res_inline_dash.stdout, res_inline_dash.stdout
+
+        # #117: empty quoted --pytest program fails during CLI parsing.
+        res_empty_prog = run_cmd(
+            [
+                str(binary),
+                "--pytest",
+                '""',
+                "--dry-run",
+                "--no-cache",
+            ],
+            cli_repo,
+            check=False,
+        )
+        assert res_empty_prog.returncode == 2, (
+            res_empty_prog.returncode,
+            res_empty_prog.stdout,
+            res_empty_prog.stderr,
+        )
+        assert "--pytest command cannot be empty" in res_empty_prog.stderr, (
+            res_empty_prog.stderr
+        )
+
+        # #118: forwarded --junitxml with missing/empty/option-like value is rejected
+        # before the dry-run early return.
+        for bad_junit_args in (
+            ["--junitxml"],
+            ["--junitxml", ""],
+            ["--junitxml", "--changed"],
+            ["--junit-xml"],
+        ):
+            res_bad_junit = run_cmd(
+                [str(binary), "--dry-run", "--", *bad_junit_args],
+                cli_repo,
+                check=False,
+            )
+            assert res_bad_junit.returncode == 2, (
+                bad_junit_args,
+                res_bad_junit.returncode,
+                res_bad_junit.stdout,
+                res_bad_junit.stderr,
+            )
+            assert "missing value for --junitxml" in res_bad_junit.stderr, (
+                bad_junit_args,
+                res_bad_junit.stderr,
+            )
+
+        # #113: stale JUnit XML is replaced with an empty merged report on empty discovery.
+        empty_proj = tmp_dir / "empty-discovery-junit-repo"
+        write_file(empty_proj / "README.txt", "no tests here\n")
+        stale_xml = empty_proj / "stale.xml"
+        write_file(stale_xml, "STALE\n")
+        res_empty_junit = run_cmd(
+            [
+                str(binary),
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+                "--junitxml",
+                "stale.xml",
+            ],
+            empty_proj,
+            check=False,
+        )
+        assert res_empty_junit.returncode == 5, (
+            res_empty_junit.returncode,
+            res_empty_junit.stdout,
+            res_empty_junit.stderr,
+        )
+        assert "no matching test files found" in res_empty_junit.stdout, (
+            res_empty_junit.stdout
+        )
+        assert str(stale_xml.read_text(encoding="utf-8")).startswith("<?xml"), (
+            stale_xml.read_text(encoding="utf-8")
+        )
+        stale_tree = ET.parse(stale_xml)
+        assert stale_tree.getroot().tag == "testsuites"
+        assert int(stale_tree.getroot().attrib["tests"]) == 0
+
+        # Forwarded -- --junitxml also overwrites stale report on empty discovery.
+        write_file(stale_xml, "STALE2\n")
+        res_empty_fwd_junit = run_cmd(
+            [
+                str(binary),
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+                "--",
+                "--junitxml",
+                "stale.xml",
+            ],
+            empty_proj,
+            check=False,
+        )
+        assert res_empty_fwd_junit.returncode == 5, (
+            res_empty_fwd_junit.returncode,
+            res_empty_fwd_junit.stdout,
+            res_empty_fwd_junit.stderr,
+        )
+        fwd_stale_tree = ET.parse(stale_xml)
+        assert int(fwd_stale_tree.getroot().attrib["tests"]) == 0
+
+        # --dry-run must never write reports, even when discovery is empty.
+        write_file(stale_xml, "STALE3\n")
+        res_empty_dry_junit = run_cmd(
+            [
+                str(binary),
+                "--dry-run",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+                "--junitxml",
+                "stale.xml",
+            ],
+            empty_proj,
+            check=False,
+        )
+        assert res_empty_dry_junit.returncode == 5, res_empty_dry_junit.returncode
+        assert stale_xml.read_text(encoding="utf-8") == "STALE3\n", (
+            stale_xml.read_text(encoding="utf-8")
+        )
+
+        # #113: --changed with no affected tests exits 0 and overwrites stale report.
+        changed_junit_repo = tmp_dir / "changed-empty-junit-repo"
+        write_file(
+            changed_junit_repo / "tests" / "test_only.py",
+            "def test_only():\n    assert True\n",
+        )
+        changed_stale_xml = changed_junit_repo / "stale.xml"
+        write_file(changed_stale_xml, "STALE\n")
+        git_env = isolated_git_env()
+        run_cmd(["git", "init", "-q"], changed_junit_repo, env=git_env)
+        run_cmd(
+            ["git", "config", "user.email", "e2e@example.com"],
+            changed_junit_repo,
+            env=git_env,
+        )
+        run_cmd(
+            ["git", "config", "user.name", "E2E"],
+            changed_junit_repo,
+            env=git_env,
+        )
+        run_cmd(["git", "add", "."], changed_junit_repo, env=git_env)
+        run_cmd(
+            ["git", "commit", "-q", "-m", "initial"],
+            changed_junit_repo,
+            env=git_env,
+        )
+        res_changed_junit = run_cmd(
+            [
+                str(binary),
+                "--changed",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+                "--junitxml",
+                "stale.xml",
+            ],
+            changed_junit_repo,
+            env=git_env,
+            check=False,
+        )
+        assert res_changed_junit.returncode == 0, (
+            res_changed_junit.returncode,
+            res_changed_junit.stdout,
+            res_changed_junit.stderr,
+        )
+        assert "no affected test files to run" in res_changed_junit.stdout, (
+            res_changed_junit.stdout
+        )
+        changed_stale_text = changed_stale_xml.read_text(encoding="utf-8")
+        assert changed_stale_text.startswith("<?xml"), changed_stale_text
+        changed_tree = ET.parse(changed_stale_xml)
+        assert int(changed_tree.getroot().attrib["tests"]) == 0
+
+        # #116: relative positional PATHS resolve against invocation cwd, not --root;
+        # config paths remain root-relative.
+        path_parent = tmp_dir / "path-resolution-parent"
+        sub_proj = path_parent / "sub"
+        write_file(
+            sub_proj / "tests" / "test_a.py",
+            "def test_a():\n    assert True\n",
+        )
+        write_file(
+            sub_proj / "tests" / "test_b.py",
+            "def test_b():\n    assert False, 'test_b should not run'\n",
+        )
+        res_path_dry = run_cmd(
+            [
+                str(binary),
+                "--root",
+                "sub",
+                "sub/tests/test_a.py",
+                "--dry-run",
+                "-v",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+            ],
+            path_parent,
+        )
+        assert "tests/test_a.py" in res_path_dry.stdout, res_path_dry.stdout
+        assert "tests/test_b.py" not in res_path_dry.stdout, res_path_dry.stdout
+
+        res_path_run = run_cmd(
+            [
+                str(binary),
+                "--root",
+                "sub",
+                "sub/tests/test_a.py",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+            ],
+            path_parent,
+        )
+        assert "PASSED (1 passed)" in res_path_run.stdout, res_path_run.stdout
+
+        # --changed with an absolute in-root positional path works from outside root.
+        git_env = isolated_git_env()
+        run_cmd(["git", "init", "-q"], sub_proj, env=git_env)
+        run_cmd(
+            ["git", "config", "user.email", "e2e@example.com"],
+            sub_proj,
+            env=git_env,
+        )
+        run_cmd(["git", "config", "user.name", "E2E"], sub_proj, env=git_env)
+        run_cmd(["git", "add", "."], sub_proj, env=git_env)
+        run_cmd(
+            ["git", "commit", "-q", "-m", "initial"], sub_proj, env=git_env
+        )
+        write_file(
+            sub_proj / "tests" / "test_a.py",
+            "def test_a():\n    assert True\n# touched\n",
+        )
+        res_abs_changed = run_cmd(
+            [
+                str(binary),
+                "--root",
+                "sub",
+                "--changed",
+                str(sub_proj / "tests" / "test_a.py"),
+                "--dry-run",
+                "-v",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+            ],
+            path_parent,
+            env=git_env,
+        )
+        assert "tests/test_a.py" in res_abs_changed.stdout, res_abs_changed.stdout
+
         print("All E2E tests passed!")
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

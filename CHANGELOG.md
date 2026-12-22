@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+- Rejected missing option values when the next token looks like another option (e.g. `--serial-pattern --dry-run`), instead of swallowing it; inline `--flag=value` forms still accept leading-dash values (#114).
+- Rejected empty or whitespace-only `--pytest` program tokens during CLI parsing while preserving empty later arguments such as `python -c ""` (#117).
+- Reported `missing value for --junitxml` for forwarded `--junitxml`/`--junit-xml` arguments with missing, empty, or option-like values during CLI parsing instead of silently dropping them (#118).
+- Returned a clean CLI error instead of panicking on non-Unicode command-line arguments by parsing `env::args_os()` (#119).
+- Wrote an empty merged JUnit XML report (`tests="0"`) when discovery finds no tests (including clean `--changed` runs) so stale reports are overwritten, while skipping report writes on `--dry-run` (#113).
+- Resolved positional `PATHS` and CLI path options relative to the invocation working directory (matching `pytest`), keeping configuration paths root-relative (#116).
+- Terminated the full process tree on benchmark timeouts so sleeping grandchildren cannot hang a step past `--timeout` (#120).
+- Normalized xpassed counts before comparing stdout summaries against JUnit XML in benchmark parity checks, eliminating false `STDOUT_SUMMARY_MISMATCH` reports (#121).
+- Included `--cache-file`, scheduler, serial patterns, and forwarded pytest arguments in benchmark dry-run commands so dry-run reports match measured runs (#124).
+
 ## [0.2.6] - 2026-12-22
 
 ### Fixed
