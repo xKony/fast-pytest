@@ -9,6 +9,7 @@ import os
 import platform
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -320,6 +321,8 @@ def _win_configure_job_api() -> Any:
     k32.SetInformationJobObject.restype = wintypes.BOOL
     k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
     k32.AssignProcessToJobObject.restype = wintypes.BOOL
+    k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    k32.TerminateJobObject.restype = wintypes.BOOL
     k32.QueryInformationJobObject.argtypes = [
         wintypes.HANDLE,
         ctypes.c_int,
@@ -631,7 +634,14 @@ def run_monitored_subprocess(
             except subprocess.TimeoutExpired as exc:
                 timed_out = True
                 exit_code = -1
-                proc.kill()
+                terminated_tree = False
+                if assigned_to_job and job_handle is not None:
+                    try:
+                        terminated_tree = bool(k32.TerminateJobObject(job_handle, 1))
+                    except OSError:
+                        terminated_tree = False
+                if not terminated_tree:
+                    proc.kill()
                 out_rem, err_rem = proc.communicate()
                 stdout = (
                     (exc.stdout if isinstance(exc.stdout, str) else "") + (out_rem or "")
@@ -678,6 +688,7 @@ def run_monitored_subprocess(
         text=True,
         encoding="utf-8",
         errors="replace",
+        start_new_session=True,
     )
     ram_sampler = _PosixTreeRamSampler(proc.pid, interval_secs=0.1)
     ram_sampler.start()
@@ -687,7 +698,10 @@ def run_monitored_subprocess(
     except subprocess.TimeoutExpired as exc:
         timed_out = True
         exit_code = -1
-        proc.kill()
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except OSError:
+            proc.kill()
         out_rem, err_rem = proc.communicate()
         stdout = (exc.stdout if isinstance(exc.stdout, str) else "") + (out_rem or "")
         stderr = (exc.stderr if isinstance(exc.stderr, str) else "") + (err_rem or "")
