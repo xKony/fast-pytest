@@ -681,16 +681,17 @@ fn build_plan_internal<'a>(
 
     // When live-display GUI files are present and all cached non-GUI tests together take
     // no longer than spawning a separate Python worker, run them inside the single GUI
-    // process to avoid extra interpreter startup and double-import overhead.
+    // process to avoid extra interpreter startup and double-import overhead. Uncached
+    // files are excluded: their cold estimates are optimistic, so folding them could
+    // serialize an actually-slow file behind the GUI lane and lose splitting eligibility.
     if !gui_files.is_empty() && !parallel_tests.is_empty() {
-        let cached_parallel = parallel_tests
+        let all_cached = parallel_tests
             .iter()
-            .filter(|(t, _)| cache.contains_key(&t.key))
-            .count();
+            .all(|(t, _)| cache.contains_key(&t.key));
         let total_non_gui_est: f64 = parallel_tests.iter().map(|(_, est)| *est).sum();
         let (worker_startup, collection_overhead) = resolve_overhead_model(cache, cfg!(windows));
         let shard_overhead = worker_startup + collection_overhead;
-        if cached_parallel * 2 >= parallel_tests.len() && total_non_gui_est <= shard_overhead {
+        if all_cached && total_non_gui_est <= shard_overhead {
             gui_folded_files.extend(parallel_tests.drain(..).map(|(t, _)| t.key.clone()));
             gui_folded_files.sort();
         }
@@ -2762,6 +2763,33 @@ mod tests {
                 "tests/test_unit_a.py",
                 "tests/test_unit_b.py",
             ]
+        );
+    }
+
+    #[test]
+    fn build_plan_should_not_fold_uncached_non_gui_tests_into_gui_lane() {
+        let mut gui = make_test("tests/test_ui.py", &["PySide6"], "", false);
+        gui.is_gui_serial = true;
+        let tests = vec![
+            gui,
+            make_test("tests/test_unit_a.py", &[], "", false),
+            make_test("tests/test_new.py", &["pandas"], "", false),
+        ];
+        let mut cache = TimingCache::new();
+        cache.insert("tests/test_ui.py".to_string(), 12.0);
+        cache.insert("tests/test_unit_a.py".to_string(), 0.05);
+        cache.insert(crate::cache::WORKER_STARTUP_KEY.to_string(), 0.55);
+
+        let plan = build_plan(&tests, &cache, 4);
+        assert_eq!(plan.gui_files, vec!["tests/test_ui.py"]);
+        assert!(plan.gui_folded_files.is_empty());
+        assert_eq!(plan.work_units.len(), 2);
+        assert_eq!(
+            plan.work_units
+                .iter()
+                .map(|u| u.target.as_str())
+                .collect::<Vec<_>>(),
+            vec!["tests/test_new.py", "tests/test_unit_a.py"]
         );
     }
 
