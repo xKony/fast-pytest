@@ -22,15 +22,15 @@ use cache::{
     has_partial_run_flags, load_cache, merge_run_timings, save_cache, update_import_costs,
     update_startup_overhead, update_worker_startup,
 };
-use changed::discover_changed_tests_with_cached_pyproject;
-use discovery::{available_cores, discover_test_files_with_cached_pyproject};
+use changed::discover_changed_tests_with_overrides;
+use discovery::{available_cores, discover_test_files_with_overrides};
 use gui::{apply_live_display_gui_guard, DisplayEnv};
 use planner::{
     choose_workers_and_build_plan, ExecutionPlan, JobsSource, SplitOptions, DEFAULT_SPLIT_THRESHOLD,
 };
 use process::is_cancelled;
 use progress::{ProgressReporter, UnitKind};
-use pytest_config::{extract_cli_norecursedirs, load_fast_pytest_config_with_source};
+use pytest_config::{load_fast_pytest_config_with_source, PytestOverrides};
 use reports::{extract_coverage_config, extract_junitxml_arg};
 use runner::{
     dynamic_plan_fallback, has_fail_fast_flag, resolve_dynamic_dispatch, run_plan, DynamicDispatch,
@@ -87,24 +87,24 @@ fn run() -> Result<ExitCode, String> {
     };
 
     let plan_start = Instant::now();
-    let cli_norecursedirs = extract_cli_norecursedirs(&opts.extra_pytest_args);
+    let pytest_overrides = PytestOverrides::from_cli_args(&opts.extra_pytest_args);
     let mut tests = if opts.changed {
-        discover_changed_tests_with_cached_pyproject(
+        discover_changed_tests_with_overrides(
             &opts.root,
             &opts.search_paths,
             &opts.serial_patterns,
             opts.base_ref.as_deref(),
             &opts.cache_file,
             opts.cached_pyproject.as_deref(),
-            cli_norecursedirs.as_deref(),
+            &pytest_overrides,
         )?
     } else {
-        discover_test_files_with_cached_pyproject(
+        discover_test_files_with_overrides(
             &opts.root,
             &opts.search_paths,
             &opts.serial_patterns,
             opts.cached_pyproject.as_deref(),
-            cli_norecursedirs.as_deref(),
+            &pytest_overrides,
         )?
     };
 

@@ -67,6 +67,27 @@ def write_file(path: Path, content: str) -> None:
     path.write_text(content, encoding="utf-8")
 
 
+def run_dry_plan(
+    binary: Path,
+    pytest_override: str,
+    repo: Path,
+    extra_args: list[str] | None = None,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    cmd = [str(binary), "--dry-run", "-v", "--no-cache", "--pytest", pytest_override]
+    if extra_args:
+        cmd += ["--", *extra_args]
+    return run_cmd(cmd, repo, env=env)
+
+
+def isolated_git_env() -> dict[str, str]:
+    env = os.environ.copy()
+    if os.name == "nt":
+        env["GIT_CONFIG_GLOBAL"] = "NUL"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    return env
+
+
 def setup_sample_repo(repo: Path) -> None:
     write_file(
         repo / "pyproject.toml",
@@ -1359,6 +1380,459 @@ collect_ignore_glob = ["test_glob_*.py"]
         )
         assert "1 test file(s)" in res_wt_cli.stdout, res_wt_cli.stdout
         assert "test_wt_plain" not in res_wt_cli.stdout, res_wt_cli.stdout
+
+        # 12. Pytest config/discovery parity regressions (#129, #130, #127, #111,
+        #     #112, #110, #131).
+        print("Pytest config/discovery parity regressions (#129, #130, #127, #111, #112, #110, #131)...")
+
+        # #129: INI parsing edge cases (quoted value, colon delimiter, trailing
+        # comment on section header).
+        ini_cases = [
+            ("ini-quoted-testpaths", 'testpaths = "my tests"\n', "my tests/test_u.py"),
+            ("ini-colon-delimiter", "testpaths: unit\n", "unit/test_u.py"),
+            (
+                "ini-section-header-comment",
+                "testpaths = unit\n",
+                "unit/test_u.py",
+            ),
+        ]
+        for repo_name, body, expected in ini_cases:
+            ini_repo = tmp_dir / repo_name
+            header = (
+                "[pytest] # comment\n"
+                if repo_name == "ini-section-header-comment"
+                else "[pytest]\n"
+            )
+            write_file(ini_repo / "pytest.ini", header + body)
+            target_dir = expected.rsplit("/", 1)[0]
+            write_file(
+                ini_repo / target_dir / "test_u.py",
+                "def test_u():\n    assert True\n",
+            )
+            write_file(
+                ini_repo / "other" / "test_decoy.py",
+                "def test_decoy():\n    assert True\n",
+            )
+            res_ini = run_dry_plan(binary, pytest_override, ini_repo)
+            assert expected in res_ini.stdout, (repo_name, res_ini.stdout)
+            assert "other/test_decoy.py" not in res_ini.stdout, (repo_name, res_ini.stdout)
+
+        # #130: forwarded pytest config overrides after `--`.
+        fwd_c_repo = tmp_dir / "fwd-config-custom-ini"
+        write_file(fwd_c_repo / "custom.ini", "[pytest]\ntestpaths = unit\n")
+        write_file(fwd_c_repo / "unit" / "test_u.py", "def test_u():\n    assert True\n")
+        write_file(fwd_c_repo / "other" / "test_o.py", "def test_o():\n    assert False\n")
+        res_fwd_c = run_dry_plan(
+            binary, pytest_override, fwd_c_repo, ["-c", "custom.ini"]
+        )
+        assert "unit/test_u.py" in res_fwd_c.stdout, res_fwd_c.stdout
+        assert "other/test_o.py" not in res_fwd_c.stdout, res_fwd_c.stdout
+
+        fwd_o_repo = tmp_dir / "fwd-config-o-testpaths"
+        write_file(fwd_o_repo / "unit" / "test_u.py", "def test_u():\n    assert True\n")
+        write_file(
+            fwd_o_repo / "other" / "test_o.py",
+            "def test_o():\n    assert False, 'decoy should not run'\n",
+        )
+        res_fwd_o_dry = run_dry_plan(
+            binary, pytest_override, fwd_o_repo, ["-o", "testpaths=unit"]
+        )
+        assert "unit/test_u.py" in res_fwd_o_dry.stdout, res_fwd_o_dry.stdout
+        assert "other/test_o.py" not in res_fwd_o_dry.stdout, res_fwd_o_dry.stdout
+
+        res_fwd_o_run = run_cmd(
+            [
+                str(binary),
+                "-j",
+                "2",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+                "--",
+                "-o",
+                "testpaths=unit",
+            ],
+            fwd_o_repo,
+            check=False,
+        )
+        assert res_fwd_o_run.returncode == 0, (
+            res_fwd_o_run.returncode,
+            res_fwd_o_run.stdout,
+            res_fwd_o_run.stderr,
+        )
+        assert "PASSED (1 passed)" in res_fwd_o_run.stdout, res_fwd_o_run.stdout
+
+        # #127: python_files config/override and Windows case-insensitive matching.
+        pyfiles_repo = tmp_dir / "python-files-config"
+        write_file(pyfiles_repo / "pytest.ini", "[pytest]\npython_files = check_*.py\n")
+        write_file(pyfiles_repo / "check_x.py", "def test_check():\n    assert True\n")
+        write_file(pyfiles_repo / "test_y.py", "def test_should_not_collect():\n    assert True\n")
+        res_pyfiles = run_dry_plan(binary, pytest_override, pyfiles_repo)
+        assert "check_x.py" in res_pyfiles.stdout, res_pyfiles.stdout
+        assert "test_y.py" not in res_pyfiles.stdout, res_pyfiles.stdout
+
+        pyfiles_override_repo = tmp_dir / "python-files-override"
+        write_file(
+            pyfiles_override_repo / "spec_a.py",
+            "def test_spec():\n    assert True\n",
+        )
+        write_file(
+            pyfiles_override_repo / "test_fail.py",
+            "def test_decoy():\n    assert False, 'test_fail.py should be excluded by -o python_files'\n",
+        )
+        res_pyfiles_override = run_dry_plan(
+            binary,
+            pytest_override,
+            pyfiles_override_repo,
+            ["-o", "python_files=spec_*.py"],
+        )
+        assert "spec_a.py" in res_pyfiles_override.stdout, res_pyfiles_override.stdout
+        assert "test_fail.py" not in res_pyfiles_override.stdout, (
+            res_pyfiles_override.stdout
+        )
+        res_pyfiles_override_run = run_cmd(
+            [
+                str(binary),
+                "-j",
+                "2",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+                "--",
+                "-o",
+                "python_files=spec_*.py",
+            ],
+            pyfiles_override_repo,
+            check=False,
+        )
+        assert res_pyfiles_override_run.returncode == 0, (
+            res_pyfiles_override_run.returncode,
+            res_pyfiles_override_run.stdout,
+            res_pyfiles_override_run.stderr,
+        )
+        assert "PASSED (1 passed)" in res_pyfiles_override_run.stdout, (
+            res_pyfiles_override_run.stdout
+        )
+
+        if os.name == "nt":
+            case_repo = tmp_dir / "windows-case-insensitive-testname"
+            write_file(
+                case_repo / "tests" / "Test_Foo.py",
+                "def test_upper():\n    assert True\n",
+            )
+            res_case = run_dry_plan(binary, pytest_override, case_repo)
+            assert "Test_Foo.py" in res_case.stdout, res_case.stdout
+
+        # #111: pytest.ini beats pyproject.toml even when fast-pytest parses no
+        # keys from pytest.ini.
+        precedence_repo = tmp_dir / "config-precedence-pytestini"
+        write_file(precedence_repo / "pytest.ini", "[pytest]\naddopts = -q\n")
+        write_file(
+            precedence_repo / "pyproject.toml",
+            '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n',
+        )
+        write_file(precedence_repo / "tests" / "test_t.py", "def test_t():\n    assert True\n")
+        write_file(precedence_repo / "test_root.py", "def test_root():\n    assert True\n")
+        res_precedence = run_dry_plan(binary, pytest_override, precedence_repo)
+        assert "tests/test_t.py" in res_precedence.stdout, res_precedence.stdout
+        assert "test_root.py" in res_precedence.stdout, res_precedence.stdout
+
+        # #112: pytest 9 config filenames (pytest.toml and .pytest.ini).
+        toml_repo = tmp_dir / "pytest9-toml-config"
+        write_file(toml_repo / "pytest.toml", '[pytest]\ntestpaths = ["tests"]\n')
+        write_file(toml_repo / "tests" / "test_t.py", "def test_t():\n    assert True\n")
+        write_file(toml_repo / "test_root.py", "def test_root():\n    assert True\n")
+        res_toml = run_dry_plan(binary, pytest_override, toml_repo)
+        assert "tests/test_t.py" in res_toml.stdout, res_toml.stdout
+        assert "test_root.py" not in res_toml.stdout, res_toml.stdout
+
+        dot_ini_repo = tmp_dir / "pytest9-dot-ini-config"
+        write_file(dot_ini_repo / ".pytest.ini", "[pytest]\ntestpaths = tests\n")
+        write_file(dot_ini_repo / "tests" / "test_t.py", "def test_t():\n    assert True\n")
+        write_file(dot_ini_repo / "test_root.py", "def test_root():\n    assert True\n")
+        res_dot_ini = run_dry_plan(binary, pytest_override, dot_ini_repo)
+        assert "tests/test_t.py" in res_dot_ini.stdout, res_dot_ini.stdout
+        assert "test_root.py" not in res_dot_ini.stdout, res_dot_ini.stdout
+
+        changed_toml_repo = tmp_dir / "changed-pytest-toml-trigger"
+        write_file(
+            changed_toml_repo / "pytest.toml", '[pytest]\ntestpaths = ["tests"]\n'
+        )
+        write_file(
+            changed_toml_repo / "tests" / "test_t.py",
+            "def test_t():\n    assert True\n",
+        )
+        write_file(
+            changed_toml_repo / "test_root.py",
+            "def test_root():\n    assert True\n",
+        )
+        git_env = isolated_git_env()
+        run_cmd(["git", "init", "-q"], changed_toml_repo, env=git_env)
+        run_cmd(
+            ["git", "config", "user.email", "e2e@example.com"],
+            changed_toml_repo,
+            env=git_env,
+        )
+        run_cmd(
+            ["git", "config", "user.name", "E2E"],
+            changed_toml_repo,
+            env=git_env,
+        )
+        run_cmd(["git", "add", "."], changed_toml_repo, env=git_env)
+        run_cmd(
+            ["git", "commit", "-q", "-m", "initial"],
+            changed_toml_repo,
+            env=git_env,
+        )
+        write_file(
+            changed_toml_repo / "pytest.toml",
+            '# changed config marker\n[pytest]\ntestpaths = ["tests"]\n',
+        )
+        res_changed_toml = run_cmd(
+            [
+                str(binary),
+                "--changed",
+                "--dry-run",
+                "-v",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+            ],
+            changed_toml_repo,
+            env=git_env,
+        )
+        assert "no affected test files" not in res_changed_toml.stdout, (
+            res_changed_toml.stdout
+        )
+        assert "tests/test_t.py" in res_changed_toml.stdout, res_changed_toml.stdout
+
+        # #110: hardcoded IGNORED_DIRS no longer drops target/env; empty
+        # -o norecursedirs= discovers venv tests while still skipping any
+        # directory containing pyvenv.cfg.
+        ignored_dirs_repo = tmp_dir / "ignored-dirs-default"
+        write_file(
+            ignored_dirs_repo / "test_root.py",
+            "def test_root():\n    assert True\n",
+        )
+        write_file(
+            ignored_dirs_repo / "target" / "test_t.py",
+            "def test_t():\n    assert True\n",
+        )
+        write_file(
+            ignored_dirs_repo / "env" / "test_e.py",
+            "def test_e():\n    assert True\n",
+        )
+        res_ignored_default = run_dry_plan(binary, pytest_override, ignored_dirs_repo)
+        for expected in (
+            "test_root.py",
+            "target/test_t.py",
+            "env/test_e.py",
+        ):
+            assert expected in res_ignored_default.stdout, (
+                expected,
+                res_ignored_default.stdout,
+            )
+
+        venv_repo = tmp_dir / "ignored-dirs-venv-override"
+        write_file(venv_repo / "test_root.py", "def test_root():\n    assert True\n")
+        write_file(venv_repo / "venv" / "test_v.py", "def test_v():\n    assert True\n")
+        res_venv_default = run_dry_plan(binary, pytest_override, venv_repo)
+        assert "venv/test_v.py" not in res_venv_default.stdout, (
+            res_venv_default.stdout
+        )
+        res_venv_override = run_dry_plan(
+            binary, pytest_override, venv_repo, ["-o", "norecursedirs="]
+        )
+        assert "test_root.py" in res_venv_override.stdout, res_venv_override.stdout
+        assert "venv/test_v.py" in res_venv_override.stdout, res_venv_override.stdout
+
+        fakevenv_repo = tmp_dir / "ignored-dirs-fake-venv"
+        write_file(fakevenv_repo / "test_root.py", "def test_root():\n    assert True\n")
+        write_file(fakevenv_repo / "fakevenv" / "pyvenv.cfg", "home = /usr/bin\n")
+        write_file(
+            fakevenv_repo / "fakevenv" / "test_fake.py",
+            "def test_fake():\n    assert True\n",
+        )
+        res_fakevenv = run_dry_plan(
+            binary, pytest_override, fakevenv_repo, ["-o", "norecursedirs="]
+        )
+        assert "test_root.py" in res_fakevenv.stdout, res_fakevenv.stdout
+        assert "fakevenv/test_fake.py" not in res_fakevenv.stdout, (
+            res_fakevenv.stdout
+        )
+
+        # #131: fnmatch_ex semantics for norecursedirs (char class and path
+        # pattern anchored at root).
+        fnmatch_repo = tmp_dir / "norecursedirs-fnmatch-class"
+        write_file(
+            fnmatch_repo / "pytest.ini", "[pytest]\nnorecursedirs = env[12]\n"
+        )
+        for idx in (1, 2, 3):
+            write_file(
+                fnmatch_repo / f"env{idx}" / f"test_{idx}.py",
+                f"def test_{idx}():\n    assert True\n",
+            )
+        res_fnmatch = run_dry_plan(binary, pytest_override, fnmatch_repo)
+        assert "env3/test_3.py" in res_fnmatch.stdout, res_fnmatch.stdout
+        assert "env1/test_1.py" not in res_fnmatch.stdout, res_fnmatch.stdout
+        assert "env2/test_2.py" not in res_fnmatch.stdout, res_fnmatch.stdout
+
+        fnmatch_path_repo = tmp_dir / "norecursedirs-fnmatch-path"
+        write_file(
+            fnmatch_path_repo / "pytest.ini", "[pytest]\nnorecursedirs = tests/skip\n"
+        )
+        write_file(
+            fnmatch_path_repo / "tests" / "test_a.py",
+            "def test_a():\n    assert True\n",
+        )
+        write_file(
+            fnmatch_path_repo / "tests" / "skip" / "test_s.py",
+            "def test_s():\n    assert True\n",
+        )
+        res_fnmatch_path = run_dry_plan(binary, pytest_override, fnmatch_path_repo)
+        assert "tests/test_a.py" in res_fnmatch_path.stdout, res_fnmatch_path.stdout
+        assert "tests/skip/test_s.py" not in res_fnmatch_path.stdout, (
+            res_fnmatch_path.stdout
+        )
+
+        # #133: explicitly passed files are not filtered by collect_ignore, while
+        # explicitly passed directories still apply their own conftest ignores.
+        explicit_ig_repo = tmp_dir / "explicit-collect-ignore"
+        write_file(
+            explicit_ig_repo / "tests" / "conftest.py",
+            'collect_ignore = ["test_ig.py"]\n',
+        )
+        write_file(
+            explicit_ig_repo / "tests" / "test_ig.py",
+            "def test_ig():\n    assert True\n",
+        )
+        write_file(
+            explicit_ig_repo / "tests" / "test_ok.py",
+            "def test_ok():\n    assert True\n",
+        )
+        # Positional PATHS must come before `--`.
+        res_explicit_ig_file = run_cmd(
+            [
+                str(binary),
+                "--dry-run",
+                "-v",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+                "tests/test_ig.py",
+            ],
+            explicit_ig_repo,
+        )
+        assert "tests/test_ig.py" in res_explicit_ig_file.stdout, (
+            res_explicit_ig_file.stdout
+        )
+        res_explicit_ig_dir = run_cmd(
+            [
+                str(binary),
+                "--dry-run",
+                "-v",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+                "tests",
+            ],
+            explicit_ig_repo,
+        )
+        assert "tests/test_ok.py" in res_explicit_ig_dir.stdout, (
+            res_explicit_ig_dir.stdout
+        )
+        assert "tests/test_ig.py" not in res_explicit_ig_dir.stdout, (
+            res_explicit_ig_dir.stdout
+        )
+
+        # #134: collect_ignore entries with `..` must not leak into sibling subtrees.
+        dotdot_repo = tmp_dir / "collect-ignore-dotdot"
+        write_file(
+            dotdot_repo / "tests" / "conftest.py",
+            'collect_ignore = ["../other/test_x.py"]\n',
+        )
+        write_file(
+            dotdot_repo / "tests" / "test_a.py",
+            "def test_a():\n    assert True\n",
+        )
+        write_file(
+            dotdot_repo / "other" / "test_x.py",
+            "def test_x():\n    assert True\n",
+        )
+        res_dotdot = run_dry_plan(binary, pytest_override, dotdot_repo)
+        assert "tests/test_a.py" in res_dotdot.stdout, res_dotdot.stdout
+        assert "other/test_x.py" in res_dotdot.stdout, res_dotdot.stdout
+
+        # #123: --changed honors explicitly targeted files/dirs under norecursedirs.
+        changed_hidden_repo = tmp_dir / "changed-explicit-hidden"
+        write_file(
+            changed_hidden_repo / ".hidden" / "test_h.py",
+            "def test_h():\n    assert True\n",
+        )
+        write_file(
+            changed_hidden_repo / "test_root.py",
+            "def test_root():\n    assert True\n",
+        )
+        git_env = isolated_git_env()
+        run_cmd(["git", "init", "-q"], changed_hidden_repo, env=git_env)
+        run_cmd(
+            ["git", "config", "user.email", "e2e@example.com"],
+            changed_hidden_repo,
+            env=git_env,
+        )
+        run_cmd(
+            ["git", "config", "user.name", "E2E"],
+            changed_hidden_repo,
+            env=git_env,
+        )
+        run_cmd(["git", "add", "-f", "."], changed_hidden_repo, env=git_env)
+        run_cmd(
+            ["git", "commit", "-q", "-m", "initial"],
+            changed_hidden_repo,
+            env=git_env,
+        )
+        write_file(
+            changed_hidden_repo / ".hidden" / "test_h.py",
+            "def test_h():\n    assert True\n# changed\n",
+        )
+        res_changed_hidden = run_cmd(
+            [
+                str(binary),
+                "--changed",
+                ".hidden/test_h.py",
+                "--dry-run",
+                "-v",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+            ],
+            changed_hidden_repo,
+            env=git_env,
+        )
+        assert ".hidden/test_h.py" in res_changed_hidden.stdout, (
+            res_changed_hidden.stdout
+        )
+        write_file(
+            changed_hidden_repo / ".hidden" / "test_h.py",
+            "def test_h():\n    assert True\n# changed again\n",
+        )
+        res_changed_hidden_dir = run_cmd(
+            [
+                str(binary),
+                "--changed",
+                ".hidden",
+                "--dry-run",
+                "-v",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+            ],
+            changed_hidden_repo,
+            env=git_env,
+        )
+        assert ".hidden/test_h.py" in res_changed_hidden_dir.stdout, (
+            res_changed_hidden_dir.stdout
+        )
 
         print("All E2E tests passed!")
     finally:

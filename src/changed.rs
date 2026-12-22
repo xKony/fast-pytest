@@ -6,17 +6,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::discovery::{
     analyze_conftest, analyze_python_source, discover_test_files_with_config,
-    find_nearest_conftest, has_ancestor_in, is_test_filename, map_maybe_parallel,
+    find_nearest_conftest, has_ancestor_in, map_maybe_parallel, matches_python_files,
     normalize_rel_path, read_python_source, resolve_walk_roots, walk_files, wildcard_match,
     ConftestIgnoreRules, ConftestMetadata, TestFile, PARALLEL_READ_THRESHOLD,
 };
 use crate::imports::{expand_affinity_and_gui_imports, extract_import_targets, ModulePath};
-use crate::pytest_config::load_pytest_config_with_cached_pyproject;
+use crate::pytest_config::{load_pytest_config_with_overrides, PytestOverrides};
 
 /// Root-level config/fixture files whose modification conservatively triggers all tests.
 const FULL_RUN_TRIGGERS: &[&str] = &[
     "pyproject.toml",
+    "pytest.toml",
+    ".pytest.toml",
     "pytest.ini",
+    ".pytest.ini",
     "tox.ini",
     "setup.cfg",
     "conftest.py",
@@ -71,6 +74,7 @@ pub fn discover_changed_tests(
 
 /// Discover test files affected by changed files in Git, reusing `cached_pyproject`
 /// when `pyproject.toml` was already read while loading `[tool.fast-pytest]`.
+#[cfg(test)]
 pub fn discover_changed_tests_with_cached_pyproject(
     root: &Path,
     search_paths: &[PathBuf],
@@ -79,6 +83,31 @@ pub fn discover_changed_tests_with_cached_pyproject(
     cache_file: &Path,
     cached_pyproject: Option<&str>,
     cli_norecursedirs: Option<&[String]>,
+) -> Result<Vec<TestFile>, String> {
+    let overrides = PytestOverrides {
+        norecursedirs: cli_norecursedirs.map(|cli| cli.to_vec()),
+        ..Default::default()
+    };
+    discover_changed_tests_with_overrides(
+        root,
+        search_paths,
+        serial_patterns,
+        base_ref,
+        cache_file,
+        cached_pyproject,
+        &overrides,
+    )
+}
+
+/// Discover changed test files using forwarded pytest CLI config overrides.
+pub fn discover_changed_tests_with_overrides(
+    root: &Path,
+    search_paths: &[PathBuf],
+    serial_patterns: &[String],
+    base_ref: Option<&str>,
+    cache_file: &Path,
+    cached_pyproject: Option<&str>,
+    overrides: &PytestOverrides,
 ) -> Result<Vec<TestFile>, String> {
     let ignored_cache_key = cache_file
         .strip_prefix(root)
@@ -91,10 +120,7 @@ pub fn discover_changed_tests_with_cached_pyproject(
         return Ok(Vec::new());
     }
 
-    let mut pytest_cfg = load_pytest_config_with_cached_pyproject(root, cached_pyproject);
-    if let Some(cli) = cli_norecursedirs {
-        pytest_cfg.norecursedirs = Some(cli.to_vec());
-    }
+    let pytest_cfg = load_pytest_config_with_overrides(root, cached_pyproject, overrides);
 
     if changed_files
         .iter()
@@ -105,6 +131,8 @@ pub fn discover_changed_tests_with_cached_pyproject(
 
     let roots_to_walk = resolve_walk_roots(root, search_paths, &pytest_cfg)?;
     let mut explicit_file_keys: HashSet<String> = HashSet::new();
+    let mut explicit_dir_roots: Vec<PathBuf> = Vec::new();
+    let mut explicit_dir_keys: BTreeSet<String> = BTreeSet::new();
     let mut dir_prefixes: Vec<String> = Vec::new();
     let mut walk_all_dirs = false;
     for r in &roots_to_walk {
@@ -114,8 +142,11 @@ pub fn discover_changed_tests_with_cached_pyproject(
             explicit_file_keys.insert(norm);
         } else if norm.is_empty() {
             walk_all_dirs = true;
+            explicit_dir_keys.insert(norm);
         } else {
             dir_prefixes.push(format!("{norm}/"));
+            explicit_dir_roots.push(r.clone());
+            explicit_dir_keys.insert(norm);
         }
     }
 
@@ -137,13 +168,15 @@ pub fn discover_changed_tests_with_cached_pyproject(
     let mut conftest_dirs: BTreeSet<String> = BTreeSet::new();
     let mut conftest_meta_by_dir: HashMap<String, ConftestMetadata> = HashMap::new();
     let mut candidates: Vec<PyCandidate> = Vec::new();
+    let mut candidate_keys: HashSet<String> = HashSet::new();
 
     let data_matcher = ChangedDataMatcher::from_changed_files(&changed_files);
     let mut data_direct_matches: Vec<Vec<usize>> = vec![Vec::new(); data_matcher.len()];
     let mut data_dir_matches: Vec<Vec<usize>> = vec![Vec::new(); data_matcher.len()];
 
     let norecursedirs = pytest_cfg.effective_norecursedirs();
-    walk_files(root, &norecursedirs, &mut |path, name| {
+    let python_files = pytest_cfg.effective_python_files();
+    let mut push_candidate = |path: &Path, name: &str| {
         let mut conftest_dir = None;
         if name == "conftest.py" {
             if let Some(dir) = path.parent() {
@@ -161,8 +194,11 @@ pub fn discover_changed_tests_with_cached_pyproject(
             return;
         };
         let key = normalize_rel_path(rel);
+        if !candidate_keys.insert(key.clone()) {
+            return;
+        }
         let is_explicit_file = explicit_file_keys.contains(&key);
-        let in_dir_scope = is_test_filename(name)
+        let in_dir_scope = matches_python_files(&python_files, name, &key)
             && (walk_all_dirs || dir_prefixes.iter().any(|p| key.starts_with(p)));
         candidates.push(PyCandidate {
             key,
@@ -170,7 +206,22 @@ pub fn discover_changed_tests_with_cached_pyproject(
             is_test_in_scope: is_explicit_file || in_dir_scope,
             conftest_dir,
         });
-    })?;
+    };
+
+    walk_files(root, root, &norecursedirs, &mut push_candidate)?;
+    // Explicitly targeted files/directories under pruned dirs bypass `norecursedirs`
+    // on the target itself, matching pytest's initial-path handling.
+    for path in &explicit_file_keys {
+        let full = root.join(path);
+        if let Some(name) = full.file_name().and_then(|n| n.to_str()) {
+            push_candidate(&full, name);
+        }
+    }
+    for dir_root in &explicit_dir_roots {
+        if crate::discovery::dir_is_pruned_from_root(root, dir_root, &norecursedirs) {
+            walk_files(root, dir_root, &norecursedirs, &mut push_candidate)?;
+        }
+    }
 
     // Phase 1: single repo-wide pass reads every `.py` file once to extract import targets,
     // fuse `conftest.py` metadata, fuse test metadata for in-scope test files, and match
@@ -313,7 +364,9 @@ pub fn discover_changed_tests_with_cached_pyproject(
     let mut results = Vec::with_capacity(selected_ids.len());
     for id in selected_ids {
         let key = interner.key(id);
-        if ignore_rules.is_ignored(key) {
+        if !explicit_file_keys.contains(key)
+            && ignore_rules.is_ignored_with_bypass(key, &explicit_dir_keys)
+        {
             continue;
         }
         let Some((meta, import_targets)) = test_files.remove(&id) else {

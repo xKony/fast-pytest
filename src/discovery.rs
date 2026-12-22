@@ -10,7 +10,7 @@ use crate::imports::{
     expand_affinity_and_gui_imports, extract_import_targets,
     for_each_logical_code_line_with_strings, ImportTargetExtractor,
 };
-use crate::pytest_config::{load_pytest_config_with_cached_pyproject, PytestConfig};
+use crate::pytest_config::{load_pytest_config_with_overrides, PytestConfig, PytestOverrides};
 
 /// Return the cached logical CPU count reported by `std::thread::available_parallelism()`.
 pub(crate) fn available_cores() -> usize {
@@ -63,28 +63,6 @@ where
     })
 }
 
-/// Directories skipped during recursive file discovery.
-const IGNORED_DIRS: &[&str] = &[
-    ".git",
-    ".hg",
-    ".svn",
-    ".venv",
-    "venv",
-    "env",
-    "node_modules",
-    "__pycache__",
-    ".pytest_cache",
-    ".mypy_cache",
-    ".ruff_cache",
-    ".hypothesis",
-    ".tox",
-    ".nox",
-    ".eggs",
-    "target",
-    "dist",
-    "build",
-];
-
 /// Metadata collected for a single Python test file without executing Python.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TestFile {
@@ -131,14 +109,76 @@ pub fn read_python_source(path: &Path) -> Result<String, String> {
     })
 }
 
-/// Returns true if a filename matches pytest's default test file discovery rules.
-pub fn is_test_filename(name: &str) -> bool {
-    name.ends_with(".py") && (name.starts_with("test_") || name.ends_with("_test.py"))
+/// Match a pytest `fnmatch_ex`-style pattern against a file name and root-relative
+/// `/`-separated path. Patterns without separators match the basename; patterns with
+/// separators match the full path (relative to root or under any directory).
+pub(crate) fn path_matches_pattern(pattern: &str, name: &str, rel_key: &str) -> bool {
+    if pattern.contains(['/', '\\']) {
+        let normalized = pattern.replace('\\', "/");
+        if wildcard_match(&normalized, rel_key) {
+            return true;
+        }
+        let prefixed = format!("*/{normalized}");
+        wildcard_match(&prefixed, rel_key)
+    } else {
+        wildcard_match(pattern, name)
+    }
+}
+
+/// Returns true if a test filename/path matches any configured `python_files` pattern.
+pub(crate) fn matches_python_files(patterns: &[String], name: &str, rel_key: &str) -> bool {
+    patterns
+        .iter()
+        .any(|pattern| path_matches_pattern(pattern, name, rel_key))
+}
+
+fn is_virtualenv_dir(dir: &Path) -> bool {
+    dir.join("pyvenv.cfg").is_file() || dir.join("conda-meta").join("history").is_file()
+}
+
+/// Decide whether pytest would skip a directory during collection.
+pub(crate) fn should_skip_dir(
+    root: &Path,
+    dir: &Path,
+    name: &str,
+    norecursedirs: &[String],
+) -> bool {
+    if name == "__pycache__" {
+        return true;
+    }
+    if is_virtualenv_dir(dir) {
+        return true;
+    }
+    let rel = dir.strip_prefix(root).unwrap_or(dir);
+    let rel_key = normalize_rel_path(rel);
+    norecursedirs
+        .iter()
+        .any(|pattern| path_matches_pattern(pattern, name, &rel_key))
+}
+
+/// Returns true if `dir` (or any directory between `root` and `dir`, inclusive) would be
+/// pruned by `norecursedirs` when walking from `root`.
+pub(crate) fn dir_is_pruned_from_root(root: &Path, dir: &Path, norecursedirs: &[String]) -> bool {
+    let Ok(rel) = dir.strip_prefix(root) else {
+        return false;
+    };
+    let mut current = root.to_path_buf();
+    for component in rel.components() {
+        current.push(component.as_os_str());
+        let Some(name) = current.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if should_skip_dir(root, &current, name, norecursedirs) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Recursively walk `dir`, invoking `on_file` for each file entry while skipping
-/// `IGNORED_DIRS`, pytest's `norecursedirs`, and directory symlinks (preventing cycles).
+/// pytest's `norecursedirs` and virtualenv roots, and never following directory symlinks.
 pub fn walk_files(
+    root: &Path,
     dir: &Path,
     norecursedirs: &[String],
     on_file: &mut impl FnMut(&Path, &str),
@@ -156,12 +196,10 @@ pub fn walk_files(
         let name = file_name.to_string_lossy();
 
         if file_type.is_dir() {
-            if IGNORED_DIRS.contains(&name.as_ref())
-                || norecursedirs.iter().any(|pat| wildcard_match(pat, &name))
-            {
+            if should_skip_dir(root, &path, &name, norecursedirs) {
                 continue;
             }
-            walk_files(&path, norecursedirs, on_file)?;
+            walk_files(root, &path, norecursedirs, on_file)?;
         } else if file_type.is_file() || (file_type.is_symlink() && path.is_file()) {
             on_file(&path, &name);
         }
@@ -218,6 +256,7 @@ pub fn discover_test_files(
 
 /// Discover test files under `root`, reusing `cached_pyproject` when `pyproject.toml`
 /// was already read while loading `[tool.fast-pytest]`.
+#[cfg(test)]
 pub fn discover_test_files_with_cached_pyproject(
     root: &Path,
     search_paths: &[PathBuf],
@@ -225,10 +264,28 @@ pub fn discover_test_files_with_cached_pyproject(
     cached_pyproject: Option<&str>,
     cli_norecursedirs: Option<&[String]>,
 ) -> Result<Vec<TestFile>, String> {
-    let mut pytest_cfg = load_pytest_config_with_cached_pyproject(root, cached_pyproject);
-    if let Some(cli) = cli_norecursedirs {
-        pytest_cfg.norecursedirs = Some(cli.to_vec());
-    }
+    let overrides = PytestOverrides {
+        norecursedirs: cli_norecursedirs.map(|cli| cli.to_vec()),
+        ..Default::default()
+    };
+    discover_test_files_with_overrides(
+        root,
+        search_paths,
+        serial_patterns,
+        cached_pyproject,
+        &overrides,
+    )
+}
+
+/// Discover test files under `root` using forwarded pytest CLI config overrides.
+pub fn discover_test_files_with_overrides(
+    root: &Path,
+    search_paths: &[PathBuf],
+    serial_patterns: &[String],
+    cached_pyproject: Option<&str>,
+    overrides: &PytestOverrides,
+) -> Result<Vec<TestFile>, String> {
+    let pytest_cfg = load_pytest_config_with_overrides(root, cached_pyproject, overrides);
     discover_test_files_with_config(root, search_paths, serial_patterns, &pytest_cfg)
 }
 
@@ -242,17 +299,29 @@ pub fn discover_test_files_with_config(
     let mut conftest_dirs = BTreeSet::new();
     let mut conftest_files: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut discovered: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut explicit_files: BTreeSet<String> = BTreeSet::new();
     let roots_to_walk = resolve_walk_roots(root, search_paths, pytest_cfg)?;
     let norecursedirs = pytest_cfg.effective_norecursedirs();
+    let python_files = pytest_cfg.effective_python_files();
+    let explicit_dirs: BTreeSet<String> = if search_paths.is_empty() {
+        BTreeSet::new()
+    } else {
+        roots_to_walk
+            .iter()
+            .filter(|p| p.is_dir())
+            .filter_map(|p| p.strip_prefix(root).ok().map(normalize_rel_path))
+            .collect()
+    };
 
     for walk_root in &roots_to_walk {
         if walk_root.is_file() {
             let rel = walk_root.strip_prefix(root).unwrap_or(walk_root);
             let key = normalize_rel_path(rel);
+            explicit_files.insert(key.clone());
             discovered.entry(key).or_insert_with(|| walk_root.clone());
             continue;
         }
-        walk_files(walk_root, &norecursedirs, &mut |path, name| {
+        walk_files(root, walk_root, &norecursedirs, &mut |path, name| {
             if name == "conftest.py" {
                 if let Some(dir) = path.parent() {
                     if let Ok(rel_dir) = dir.strip_prefix(root) {
@@ -263,9 +332,9 @@ pub fn discover_test_files_with_config(
                             .or_insert_with(|| path.to_path_buf());
                     }
                 }
-            } else if is_test_filename(name) {
-                if let Ok(rel) = path.strip_prefix(root) {
-                    let key = normalize_rel_path(rel);
+            } else if let Ok(rel) = path.strip_prefix(root) {
+                let key = normalize_rel_path(rel);
+                if matches_python_files(&python_files, name, &key) {
                     discovered.entry(key).or_insert_with(|| path.to_path_buf());
                 }
             }
@@ -311,7 +380,10 @@ pub fn discover_test_files_with_config(
 
     let discovered_entries: Vec<(String, PathBuf)> = discovered
         .into_iter()
-        .filter(|(key, _)| !ignore_rules.is_ignored(key))
+        .filter(|(key, _)| {
+            explicit_files.contains(key)
+                || !ignore_rules.is_ignored_with_bypass(key, &explicit_dirs)
+        })
         .collect();
     let file_results = map_maybe_parallel(
         &discovered_entries,
@@ -421,7 +493,7 @@ impl<'a> LocalModuleResolver<'a> {
         let mut top_pkgs: HashMap<String, u8> = HashMap::new();
         let mut dir_cache: HashMap<String, Option<DirListing>> = HashMap::new();
 
-        if let Some(root_listing) = Self::read_dir_listing(root, norecursedirs) {
+        if let Some(root_listing) = Self::read_dir_listing(root, root, norecursedirs) {
             Self::record_top_pkgs(
                 &mut top_pkgs,
                 &root_listing,
@@ -433,7 +505,7 @@ impl<'a> LocalModuleResolver<'a> {
             dir_cache.insert(String::new(), None);
         }
 
-        if let Some(src_listing) = Self::read_dir_listing(&root.join("src"), norecursedirs) {
+        if let Some(src_listing) = Self::read_dir_listing(root, &root.join("src"), norecursedirs) {
             Self::record_top_pkgs(
                 &mut top_pkgs,
                 &src_listing,
@@ -468,7 +540,7 @@ impl<'a> LocalModuleResolver<'a> {
         }
     }
 
-    fn read_dir_listing(dir: &Path, norecursedirs: &[String]) -> Option<DirListing> {
+    fn read_dir_listing(root: &Path, dir: &Path, norecursedirs: &[String]) -> Option<DirListing> {
         let entries = fs::read_dir(dir).ok()?;
         let mut py_stems = HashSet::new();
         let mut subdirs = HashSet::new();
@@ -479,9 +551,7 @@ impl<'a> LocalModuleResolver<'a> {
             let file_name = entry.file_name();
             let name = file_name.to_string_lossy();
             if ft.is_dir() {
-                if !IGNORED_DIRS.contains(&name.as_ref())
-                    && !norecursedirs.iter().any(|pat| wildcard_match(pat, &name))
-                {
+                if !should_skip_dir(root, &entry.path(), &name, norecursedirs) {
                     subdirs.insert(name.into_owned());
                 }
             } else if ft.is_file() || (ft.is_symlink() && entry.path().is_file()) {
@@ -502,7 +572,7 @@ impl<'a> LocalModuleResolver<'a> {
             } else {
                 self.root.join(rel_dir)
             };
-            let listing = Self::read_dir_listing(&full_dir, self.norecursedirs);
+            let listing = Self::read_dir_listing(self.root, &full_dir, self.norecursedirs);
             self.dir_cache.insert(rel_dir.to_string(), listing);
         }
         self.dir_cache.get(rel_dir).and_then(Option::as_ref)
@@ -1023,11 +1093,19 @@ pub(crate) struct ConftestMetadata {
     pub(crate) collect_ignore_glob: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConftestIgnoreRule {
+    /// Conftest directory relative to root (`""` for root).
+    conftest_dir: String,
+    /// Normalized root-relative path or glob.
+    pattern: String,
+}
+
 /// Normalized `collect_ignore` and `collect_ignore_glob` rules collected from `conftest.py` files.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct ConftestIgnoreRules {
-    paths: Vec<String>,
-    globs: Vec<String>,
+    paths: Vec<ConftestIgnoreRule>,
+    globs: Vec<ConftestIgnoreRule>,
 }
 
 impl ConftestIgnoreRules {
@@ -1040,38 +1118,71 @@ impl ConftestIgnoreRules {
         for raw in collect_ignore {
             let norm = normalize_conftest_entry(conftest_dir, raw);
             if !norm.is_empty() {
-                self.paths.push(norm);
+                self.paths.push(ConftestIgnoreRule {
+                    conftest_dir: conftest_dir.to_string(),
+                    pattern: norm,
+                });
             }
         }
         for raw in collect_ignore_glob {
             let norm = normalize_conftest_entry(conftest_dir, raw);
             if !norm.is_empty() {
-                self.globs.push(norm);
+                self.globs.push(ConftestIgnoreRule {
+                    conftest_dir: conftest_dir.to_string(),
+                    pattern: norm,
+                });
             }
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn is_ignored(&self, file_key: &str) -> bool {
+        self.is_ignored_with_bypass(file_key, &BTreeSet::new())
+    }
+
+    /// Like [`Self::is_ignored`], but directory-pattern rules that would prune an explicitly
+    /// targeted initial directory are bypassed for files under that directory, matching
+    /// pytest's `Session.isinitpath` handling.
+    pub(crate) fn is_ignored_with_bypass(
+        &self,
+        file_key: &str,
+        initial_dirs: &BTreeSet<String>,
+    ) -> bool {
         if self.paths.is_empty() && self.globs.is_empty() {
             return false;
         }
-        for ignore in &self.paths {
-            if file_key == ignore
-                || file_key
-                    .strip_prefix(ignore.as_str())
-                    .is_some_and(|rest| rest.starts_with('/'))
+        let bypassed = |dir: &str| {
+            initial_dirs
+                .iter()
+                .any(|initial| path_is_within(initial, dir) && path_is_within(file_key, initial))
+        };
+        // `initial_dirs` contains root-relative slash-separated keys of explicitly passed dirs.
+        for rule in &self.paths {
+            if !path_is_within(file_key, &rule.conftest_dir) {
+                continue;
+            }
+            if file_key == rule.pattern {
+                return true;
+            }
+            if file_key
+                .strip_prefix(rule.pattern.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+                && !bypassed(&rule.pattern)
             {
                 return true;
             }
         }
-        for glob in &self.globs {
-            if wildcard_match(glob, file_key) {
+        for rule in &self.globs {
+            if !path_is_within(file_key, &rule.conftest_dir) {
+                continue;
+            }
+            if wildcard_match(&rule.pattern, file_key) {
                 return true;
             }
             let mut cursor = file_key;
             while let Some(slash) = cursor.rfind('/') {
                 let dir = &cursor[..slash];
-                if wildcard_match(glob, dir) {
+                if wildcard_match(&rule.pattern, dir) && !bypassed(dir) {
                     return true;
                 }
                 cursor = dir;
@@ -1079,6 +1190,17 @@ impl ConftestIgnoreRules {
         }
         false
     }
+}
+
+/// True when `key` is `dir` itself or a descendant path of `dir` (`""` = repository root).
+fn path_is_within(key: &str, dir: &str) -> bool {
+    if dir.is_empty() {
+        return true;
+    }
+    key == dir
+        || key
+            .strip_prefix(dir)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn normalize_conftest_entry(conftest_dir: &str, entry: &str) -> String {
@@ -1614,37 +1736,112 @@ fn is_fixture_scope_assignment(
         .is_some_and(|c| c.is_alphanumeric() || c == '_')
 }
 
-/// Simple `*` and `?` glob matcher for `--serial-pattern` and `norecursedirs`.
-/// Operates directly on `&str` slices without heap allocations.
+/// Glob matcher matching Python `fnmatch` semantics: `*`, `?`, and `[...]` character
+/// classes (including ranges and `!` negation). Matching is case-insensitive on Windows
+/// to mirror `os.path.normcase`.
 pub fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let mut p = pattern;
-    let mut t = text;
-    let mut star: Option<(&str, &str)> = None;
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    wildcard_match_chars(&p, &t)
+}
 
-    while let Some(tc) = t.chars().next() {
-        if let Some(pc) = p.chars().next() {
-            if pc == '?' || pc == tc {
-                p = &p[pc.len_utf8()..];
-                t = &t[tc.len_utf8()..];
-                continue;
+fn char_eq(pattern: char, text: char) -> bool {
+    if cfg!(windows) {
+        pattern.eq_ignore_ascii_case(&text)
+    } else {
+        pattern == text
+    }
+}
+
+fn char_in_range(text: char, start: char, end: char) -> bool {
+    if cfg!(windows) {
+        let text = text.to_ascii_lowercase();
+        start.to_ascii_lowercase() <= text && text <= end.to_ascii_lowercase()
+    } else {
+        start <= text && text <= end
+    }
+}
+
+/// Returns `Some(next_pattern_index)` if `pattern[start..]` starts with a valid
+/// `[...]` class that matches `text`, else `None`.
+fn match_char_class(pattern: &[char], start: usize, text: char) -> Option<usize> {
+    if pattern.get(start) != Some(&'[') {
+        return None;
+    }
+    let mut j = start + 1;
+    let mut negated = false;
+    if pattern.get(j) == Some(&'!') {
+        negated = true;
+        j += 1;
+    }
+    if pattern.get(j) == Some(&']') {
+        j += 1;
+    }
+    while j < pattern.len() && pattern[j] != ']' {
+        j += 1;
+    }
+    if j >= pattern.len() {
+        return None;
+    }
+    let content = &pattern[start + 1 + usize::from(negated)..j];
+    let mut matched = false;
+    let mut i = 0;
+    while i < content.len() {
+        if i + 2 < content.len() && content[i + 1] == '-' {
+            if char_in_range(text, content[i], content[i + 2]) {
+                matched = true;
+                break;
             }
-            if pc == '*' {
-                p = &p[1..];
-                star = Some((p, t));
-                continue;
-            }
-        }
-        if let Some((sp, st)) = star {
-            let next_st = &st[st.chars().next().map_or(0, char::len_utf8)..];
-            p = sp;
-            t = next_st;
-            star = Some((sp, next_st));
+            i += 3;
         } else {
-            return false;
+            if char_eq(content[i], text) {
+                matched = true;
+                break;
+            }
+            i += 1;
         }
     }
+    if matched != negated {
+        Some(j + 1)
+    } else {
+        None
+    }
+}
 
-    p.bytes().all(|b| b == b'*')
+fn wildcard_match_chars(pattern: &[char], text: &[char]) -> bool {
+    if pattern.is_empty() {
+        return text.is_empty();
+    }
+    match pattern[0] {
+        '*' => {
+            let mut rest = &pattern[1..];
+            while rest.first() == Some(&'*') {
+                rest = &rest[1..];
+            }
+            if rest.is_empty() {
+                return true;
+            }
+            (0..=text.len()).any(|skip| wildcard_match_chars(rest, &text[skip..]))
+        }
+        '?' => !text.is_empty() && wildcard_match_chars(&pattern[1..], &text[1..]),
+        '[' => {
+            if let Some(next) = text
+                .first()
+                .and_then(|&tc| match_char_class(pattern, 0, tc))
+            {
+                wildcard_match_chars(&pattern[next..], &text[1..])
+            } else {
+                !text.is_empty()
+                    && pattern[0] == text[0]
+                    && wildcard_match_chars(&pattern[1..], &text[1..])
+            }
+        }
+        pc => {
+            !text.is_empty()
+                && char_eq(pc, text[0])
+                && wildcard_match_chars(&pattern[1..], &text[1..])
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1708,6 +1905,112 @@ mod tests {
     }
 
     #[test]
+    fn wildcard_match_should_support_fnmatch_character_classes_and_path_patterns() {
+        assert!(wildcard_match("env[12]", "env1"));
+        assert!(wildcard_match("env[12]", "env2"));
+        assert!(!wildcard_match("env[12]", "env3"));
+        assert!(!wildcard_match("[!a]bc", "d/bc"));
+        assert!(wildcard_match("[!a]bc", "dbc"));
+        assert!(wildcard_match("[a-c]x", "bx"));
+        assert!(wildcard_match("[]a]", "]"));
+        assert!(wildcard_match("[", "["));
+
+        assert!(path_matches_pattern("tests/skip", "skip", "tests/skip"));
+        assert!(!path_matches_pattern(
+            "tests/skip",
+            "test_a.py",
+            "tests/test_a.py"
+        ));
+        assert!(path_matches_pattern("*/skip", "skip", "tests/skip"));
+        assert!(path_matches_pattern("env[12]", "env1", "pkg/env1"));
+        assert!(!path_matches_pattern("env[12]", "env3", "pkg/env3"));
+        assert!(path_matches_pattern(
+            "tests/skip",
+            "skip",
+            "other/tests/skip"
+        ));
+    }
+
+    #[test]
+    fn discover_test_files_should_honor_python_files_and_fnmatch_norecursedirs() {
+        let tmp = crate::process::TempDir::create().expect("create temp dir");
+        let root = tmp.path();
+        fs::write(
+            root.join("pytest.ini"),
+            "[pytest]\npython_files = check_*.py\nnorecursedirs = env[12]\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("env1")).unwrap();
+        fs::create_dir_all(root.join("env3")).unwrap();
+        fs::write(root.join("check_x.py"), "def test_x(): pass\n").unwrap();
+        fs::write(root.join("test_y.py"), "def test_y(): pass\n").unwrap();
+        fs::write(root.join("env1/check_a.py"), "def test_a(): pass\n").unwrap();
+        fs::write(root.join("env3/check_b.py"), "def test_b(): pass\n").unwrap();
+
+        let keys: Vec<String> = discover_test_files(root, &[], &[])
+            .expect("discover with python_files and char-class norecursedirs")
+            .into_iter()
+            .map(|t| t.key)
+            .collect();
+        assert_eq!(
+            keys,
+            vec!["check_x.py".to_string(), "env3/check_b.py".to_string()]
+        );
+    }
+
+    #[test]
+    fn conftest_ignore_rules_should_scope_to_conftest_dir_and_bypass_explicit_dir_pruning() {
+        let mut rules = ConftestIgnoreRules::default();
+        rules.push("tests", &["../other/test_x.py".to_string()], &[]);
+        assert!(!rules.is_ignored("other/test_x.py"));
+        assert!(!rules.is_ignored("tests/test_a.py"));
+
+        let mut rules = ConftestIgnoreRules::default();
+        rules.push("", &["ignored_dir".to_string()], &[]);
+        assert!(rules.is_ignored("ignored_dir/test_x.py"));
+        let initial_dirs: BTreeSet<String> = ["ignored_dir".to_string()].into_iter().collect();
+        assert!(!rules.is_ignored_with_bypass("ignored_dir/test_x.py", &initial_dirs));
+        assert!(rules.is_ignored_with_bypass("ignored_dir/test_x.py", &BTreeSet::new()));
+    }
+
+    #[test]
+    fn discover_test_files_should_not_apply_collect_ignore_to_explicitly_passed_files() {
+        let tmp = crate::process::TempDir::create().expect("create temp dir");
+        let root = tmp.path();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("tests/conftest.py"),
+            "collect_ignore = [\"test_ig.py\"]\n",
+        )
+        .unwrap();
+        fs::write(root.join("tests/test_ig.py"), "def test_ig(): pass\n").unwrap();
+        fs::write(root.join("tests/test_ok.py"), "def test_ok(): pass\n").unwrap();
+
+        let root_keys: Vec<String> = discover_test_files(root, &[], &[])
+            .expect("discover root")
+            .into_iter()
+            .map(|t| t.key)
+            .collect();
+        assert_eq!(root_keys, vec!["tests/test_ok.py".to_string()]);
+
+        let explicit_keys: Vec<String> =
+            discover_test_files(root, &[PathBuf::from("tests/test_ig.py")], &[])
+                .expect("discover explicit ignored file")
+                .into_iter()
+                .map(|t| t.key)
+                .collect();
+        assert_eq!(explicit_keys, vec!["tests/test_ig.py".to_string()]);
+
+        // Explicit directory still applies its own conftest's file ignores.
+        let dir_keys: Vec<String> = discover_test_files(root, &[PathBuf::from("tests")], &[])
+            .expect("discover explicit dir")
+            .into_iter()
+            .map(|t| t.key)
+            .collect();
+        assert_eq!(dir_keys, vec!["tests/test_ok.py".to_string()]);
+    }
+
+    #[test]
     fn discover_test_files_should_skip_symlink_directory_cycles() {
         let dir = crate::process::TempDir::create().expect("create temp dir");
         let tests_dir = dir.path().join("tests");
@@ -1753,7 +2056,7 @@ mod tests {
         let dir = crate::process::TempDir::create().expect("create temp dir");
         fs::write(
             dir.path().join("pytest.ini"),
-            "[pytest]\nnorecursedirs = custom_skip\n",
+            "[pytest]\nnorecursedirs = .pytest_cache node_modules custom_skip\n",
         )
         .unwrap();
         fs::create_dir_all(dir.path().join("tests/__pycache__")).unwrap();

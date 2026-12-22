@@ -15,7 +15,9 @@ use crate::process::{
     append_output, cancel_flag, install_signal_handler, run_child_cancellable, TempDir,
 };
 use crate::progress::{LiveCounts, ProgressReporter};
-use crate::pytest_config::{extract_cli_ini_override, load_pytest_config_with_cached_pyproject};
+use crate::pytest_config::{
+    extract_cli_ini_override, load_pytest_config_with_overrides, PytestOverrides,
+};
 use crate::reports::{
     finalize_coverage, parse_pytest_summary_counts, write_merged_junit_xml, CoverageConfig,
     TestCounts,
@@ -895,7 +897,9 @@ fn resolve_pytest_cache_dir(
 /// spawning concurrent workers. Never creates a sibling temp dir in `root`.
 fn prepare_pytest_cache_dir(root: &Path, extra_args: &[String], clear_cache: bool) {
     let configured = if extract_cli_cache_dir(extra_args).is_none() {
-        load_pytest_config_with_cached_pyproject(root, None).cache_dir
+        let mut overrides = PytestOverrides::from_cli_args(extra_args);
+        overrides.cache_dir = None;
+        load_pytest_config_with_overrides(root, None, &overrides).cache_dir
     } else {
         None
     };

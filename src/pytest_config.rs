@@ -17,13 +17,94 @@ pub const DEFAULT_NORECURSEDIRS: &[&str] = &[
     "{arch}",
 ];
 
-/// Pytest configuration values read from `pytest.ini`, `pyproject.toml`, `tox.ini`, or `setup.cfg`.
+/// Pytest's default `python_files` patterns (from `_pytest.python`).
+pub const DEFAULT_PYTHON_FILES: &[&str] = &["test_*.py", "*_test.py"];
+
+/// Pytest configuration values read from pytest's standard config files.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PytestConfig {
     pub testpaths: Vec<String>,
     /// `None` when unset (so pytest defaults apply); `Some(list)` when explicitly configured.
     pub norecursedirs: Option<Vec<String>>,
+    /// `None` when unset (so pytest defaults apply); `Some(list)` when explicitly configured.
+    pub python_files: Option<Vec<String>>,
     pub cache_dir: Option<String>,
+}
+
+/// Pytest CLI configuration overrides forwarded after `--`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PytestOverrides {
+    /// Forwarded `-c` / `--config-file` path (relative paths resolve against the project root).
+    pub config_file: Option<String>,
+    pub testpaths: Option<Vec<String>>,
+    pub norecursedirs: Option<Vec<String>>,
+    pub python_files: Option<Vec<String>>,
+    pub cache_dir: Option<String>,
+}
+
+impl PytestOverrides {
+    /// Extract the last forwarded config file and `-o`/`--override-ini` values before `--`.
+    pub fn from_cli_args(extra_args: &[String]) -> Self {
+        let mut config_file = None;
+        let mut iter = extra_args.iter();
+        while let Some(arg) = iter.next() {
+            let s = arg.as_str();
+            if s == "--" {
+                break;
+            }
+            if s == "-c" || s == "--config-file" {
+                if let Some(val) = iter.next() {
+                    if !val.trim().is_empty() {
+                        config_file = Some(val.clone());
+                    }
+                }
+                continue;
+            }
+            if let Some(rest) = s.strip_prefix("--config-file=") {
+                if !rest.trim().is_empty() {
+                    config_file = Some(rest.to_string());
+                }
+                continue;
+            }
+            if let Some(rest) = s.strip_prefix("-c") {
+                if !rest.is_empty() {
+                    config_file = Some(rest.to_string());
+                }
+                continue;
+            }
+            if scan_pytest_short_flags(s).consumes_next {
+                iter.next();
+            }
+        }
+
+        Self {
+            config_file,
+            testpaths: extract_cli_ini_override(extra_args, "testpaths")
+                .map(|v| split_ini_args(&v)),
+            norecursedirs: extract_cli_ini_override(extra_args, "norecursedirs")
+                .map(|v| split_ini_args(&v)),
+            python_files: extract_cli_ini_override(extra_args, "python_files")
+                .map(|v| split_ini_args(&v)),
+            cache_dir: extract_cli_ini_override(extra_args, "cache_dir")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
+        }
+    }
+
+    pub fn apply(&self, cfg: &mut PytestConfig) {
+        if let Some(values) = &self.testpaths {
+            cfg.testpaths = values.clone();
+        }
+        if let Some(values) = &self.norecursedirs {
+            cfg.norecursedirs = Some(values.clone());
+        }
+        if let Some(values) = &self.python_files {
+            cfg.python_files = Some(values.clone());
+        }
+        if let Some(value) = &self.cache_dir {
+            cfg.cache_dir = Some(value.clone());
+        }
+    }
 }
 
 /// Project-level `fast-pytest` settings read from `[tool.fast-pytest]` in `pyproject.toml`.
@@ -267,7 +348,10 @@ fn parse_toml_string_value(raw: &str) -> Option<String> {
 
 impl PytestConfig {
     pub fn is_empty(&self) -> bool {
-        self.testpaths.is_empty() && self.norecursedirs.is_none() && self.cache_dir.is_none()
+        self.testpaths.is_empty()
+            && self.norecursedirs.is_none()
+            && self.python_files.is_none()
+            && self.cache_dir.is_none()
     }
 
     /// Return the effective `norecursedirs` patterns, using pytest defaults when unset.
@@ -281,17 +365,22 @@ impl PytestConfig {
         }
     }
 
+    /// Return the effective `python_files` patterns, using pytest defaults when unset.
+    pub fn effective_python_files(&self) -> Vec<String> {
+        match &self.python_files {
+            Some(configured) => configured.clone(),
+            None => DEFAULT_PYTHON_FILES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        }
+    }
+
     fn set_list(&mut self, key: ConfigKey, values: Vec<String>) {
         match key {
             ConfigKey::Testpaths => self.testpaths = values,
             ConfigKey::Norecursedirs => self.norecursedirs = Some(values),
-        }
-    }
-
-    fn list_mut(&mut self, key: ConfigKey) -> &mut Vec<String> {
-        match key {
-            ConfigKey::Testpaths => &mut self.testpaths,
-            ConfigKey::Norecursedirs => self.norecursedirs.get_or_insert_with(Vec::new),
+            ConfigKey::PythonFiles => self.python_files = Some(values),
         }
     }
 }
@@ -333,15 +422,16 @@ pub fn extract_cli_ini_override(extra_args: &[String], key: &str) -> Option<Stri
 }
 
 /// Extract the last CLI `-o norecursedirs=...` / `--override-ini=norecursedirs=...` override.
+#[cfg(test)]
 pub fn extract_cli_norecursedirs(extra_args: &[String]) -> Option<Vec<String>> {
-    extract_cli_ini_override(extra_args, "norecursedirs")
-        .map(|val| val.split_whitespace().map(String::from).collect())
+    extract_cli_ini_override(extra_args, "norecursedirs").map(|val| split_ini_args(&val))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConfigKey {
     Testpaths,
     Norecursedirs,
+    PythonFiles,
 }
 
 impl ConfigKey {
@@ -349,59 +439,219 @@ impl ConfigKey {
         match raw {
             "testpaths" => Some(Self::Testpaths),
             "norecursedirs" => Some(Self::Norecursedirs),
+            "python_files" => Some(Self::PythonFiles),
             _ => None,
         }
     }
 }
 
+/// Split a pytest INI `args` / `paths` value using POSIX `shlex.split` semantics.
+fn split_ini_args(raw: &str) -> Vec<String> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Quote {
+        None,
+        Single,
+        Double,
+    }
+
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote = Quote::None;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Quote::Single => {
+                if ch == '\'' {
+                    quote = Quote::None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            Quote::Double => {
+                if ch == '\\' {
+                    match chars.peek().copied() {
+                        Some('"' | '\\') => {
+                            if let Some(escaped) = chars.next() {
+                                current.push(escaped);
+                            }
+                        }
+                        Some(_) => current.push('\\'),
+                        None => {}
+                    }
+                } else if ch == '"' {
+                    quote = Quote::None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            Quote::None => {
+                if ch == '\\' {
+                    if let Some(escaped) = chars.next() {
+                        current.push(escaped);
+                        in_token = true;
+                    }
+                } else if ch == '\'' {
+                    quote = Quote::Single;
+                    in_token = true;
+                } else if ch == '"' {
+                    quote = Quote::Double;
+                    in_token = true;
+                } else if ch.is_whitespace() {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                } else {
+                    current.push(ch);
+                    in_token = true;
+                }
+            }
+        }
+    }
+    if in_token || quote != Quote::None {
+        tokens.push(current);
+    }
+    tokens
+}
+
 enum ConfigFormat {
     Pyproject,
+    PytestToml,
+    CustomToml,
+    /// A dedicated pytest INI file (always selected when present).
+    DedicatedIni(&'static str),
+    /// A generic INI file selected only when the pytest section exists.
     Ini(&'static str),
 }
 
 const CONFIG_SOURCES: &[(&str, ConfigFormat)] = &[
-    ("pytest.ini", ConfigFormat::Ini("pytest")),
+    ("pytest.toml", ConfigFormat::PytestToml),
+    (".pytest.toml", ConfigFormat::PytestToml),
+    ("pytest.ini", ConfigFormat::DedicatedIni("pytest")),
+    (".pytest.ini", ConfigFormat::DedicatedIni("pytest")),
     ("pyproject.toml", ConfigFormat::Pyproject),
     ("tox.ini", ConfigFormat::Ini("pytest")),
     ("setup.cfg", ConfigFormat::Ini("tool:pytest")),
 ];
 
-/// Read `testpaths` and `norecursedirs` from standard pytest config files in precedence order,
-/// reusing `cached_pyproject` when `pyproject.toml` was already read by the caller.
-pub fn load_pytest_config_with_cached_pyproject(
+fn ini_has_section(content: &str, section_name: &str) -> bool {
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if !trimmed.starts_with('[') {
+            continue;
+        }
+        let mut line = trimmed;
+        for comment in ['#', ';'] {
+            if let Some(idx) = line.find(comment) {
+                line = &line[..idx];
+            }
+        }
+        let line = line.trim_end();
+        if line.ends_with(']') && &line[1..line.len() - 1] == section_name {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_config_for_format(text: &str, format: &ConfigFormat) -> Option<PytestConfig> {
+    match format {
+        ConfigFormat::Pyproject => {
+            let (cfg, loaded) = parse_pyproject_pytest_config_with_status(text);
+            loaded.then_some(cfg)
+        }
+        ConfigFormat::PytestToml => Some(parse_pytest_toml_config(text)),
+        ConfigFormat::CustomToml => {
+            let (cfg, loaded) = parse_pyproject_pytest_config_with_status(text);
+            if loaded {
+                Some(cfg)
+            } else {
+                Some(parse_pytest_toml_config(text))
+            }
+        }
+        ConfigFormat::DedicatedIni(section) => Some(parse_ini_pytest_config(text, section)),
+        ConfigFormat::Ini(section) => {
+            ini_has_section(text, section).then(|| parse_ini_pytest_config(text, section))
+        }
+    }
+}
+
+fn format_for_explicit_config(config_file: &str) -> Option<ConfigFormat> {
+    let path = Path::new(config_file);
+    let name = path.file_name()?.to_str()?;
+    match name {
+        "pytest.toml" | ".pytest.toml" => return Some(ConfigFormat::PytestToml),
+        "pytest.ini" | ".pytest.ini" => return Some(ConfigFormat::DedicatedIni("pytest")),
+        "pyproject.toml" => return Some(ConfigFormat::Pyproject),
+        "tox.ini" => return Some(ConfigFormat::Ini("pytest")),
+        "setup.cfg" => return Some(ConfigFormat::Ini("tool:pytest")),
+        _ => {}
+    }
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some("ini") => Some(ConfigFormat::Ini("pytest")),
+        Some("cfg") => Some(ConfigFormat::Ini("tool:pytest")),
+        Some("toml") => Some(ConfigFormat::CustomToml),
+        _ => None,
+    }
+}
+
+/// Read pytest config and apply forwarded CLI overrides (`-c`, `-o`/`--override-ini`).
+pub fn load_pytest_config_with_overrides(
     root: &Path,
     cached_pyproject: Option<&str>,
+    overrides: &PytestOverrides,
 ) -> PytestConfig {
-    for (filename, format) in CONFIG_SOURCES {
-        let owned_text;
-        let text = match format {
-            ConfigFormat::Pyproject => match cached_pyproject {
-                Some(cached) => cached,
-                None => match fs::read_to_string(root.join(filename)) {
+    let mut cfg = if let Some(config_file) = &overrides.config_file {
+        let path = Path::new(config_file);
+        let full = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            root.join(path)
+        };
+        format_for_explicit_config(config_file)
+            .and_then(|format| {
+                fs::read_to_string(&full)
+                    .ok()
+                    .and_then(|text| parse_config_for_format(&text, &format))
+            })
+            .unwrap_or_default()
+    } else {
+        let mut selected = PytestConfig::default();
+        for (filename, format) in CONFIG_SOURCES {
+            let owned_text;
+            let text = match format {
+                ConfigFormat::Pyproject => match cached_pyproject {
+                    Some(cached) => cached,
+                    None => match fs::read_to_string(root.join(filename)) {
+                        Ok(t) => {
+                            owned_text = t;
+                            &owned_text
+                        }
+                        Err(_) => continue,
+                    },
+                },
+                _ => match fs::read_to_string(root.join(filename)) {
                     Ok(t) => {
                         owned_text = t;
                         &owned_text
                     }
                     Err(_) => continue,
                 },
-            },
-            ConfigFormat::Ini(_) => match fs::read_to_string(root.join(filename)) {
-                Ok(t) => {
-                    owned_text = t;
-                    &owned_text
-                }
-                Err(_) => continue,
-            },
-        };
-        let cfg = match format {
-            ConfigFormat::Pyproject => parse_pyproject_pytest_config(text),
-            ConfigFormat::Ini(section) => parse_ini_pytest_config(text, section),
-        };
-        if !cfg.is_empty() {
-            return cfg;
+            };
+            if let Some(cfg) = parse_config_for_format(text, format) {
+                selected = cfg;
+                break;
+            }
         }
-    }
-    PytestConfig::default()
+        selected
+    };
+    overrides.apply(&mut cfg);
+    cfg
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -411,13 +661,20 @@ enum PyprojectSection {
     IniOptions,
 }
 
+#[cfg(test)]
 pub fn parse_pyproject_pytest_config(content: &str) -> PytestConfig {
+    parse_pyproject_pytest_config_with_status(content).0
+}
+
+fn parse_pyproject_pytest_config_with_status(content: &str) -> (PytestConfig, bool) {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut toml_cfg = PytestConfig::default();
     let mut ini_cfg = PytestConfig::default();
     let mut section = PyprojectSection::None;
     let mut active_array_key: Option<(PyprojectSection, ConfigKey)> = None;
     let mut array_buf = String::new();
+    let mut saw_ini_options = false;
+    let mut saw_native_tool_pytest_key = false;
 
     for raw_line in content.lines() {
         if section == PyprojectSection::None
@@ -451,7 +708,10 @@ pub fn parse_pyproject_pytest_config(content: &str) -> PytestConfig {
             let header = line[1..line.len() - 1].trim();
             section = match header {
                 "tool.pytest" => PyprojectSection::ToolPytest,
-                "tool.pytest.ini_options" => PyprojectSection::IniOptions,
+                "tool.pytest.ini_options" => {
+                    saw_ini_options = true;
+                    PyprojectSection::IniOptions
+                }
                 _ => PyprojectSection::None,
             };
             continue;
@@ -466,6 +726,9 @@ pub fn parse_pyproject_pytest_config(content: &str) -> PytestConfig {
         };
         let raw_key = k.trim();
         let val = v.trim();
+        if section == PyprojectSection::ToolPytest {
+            saw_native_tool_pytest_key = true;
+        }
         let target = match section {
             PyprojectSection::ToolPytest => &mut toml_cfg,
             PyprojectSection::IniOptions => &mut ini_cfg,
@@ -492,67 +755,167 @@ pub fn parse_pyproject_pytest_config(content: &str) -> PytestConfig {
                 array_buf.push_str(val);
             }
         } else {
-            let unquoted = val.trim_matches(|c| c == '"' || c == '\'');
-            target.set_list(key, unquoted.split_whitespace().map(String::from).collect());
+            let raw_value = parse_toml_string_value(val)
+                .unwrap_or_else(|| val.trim_matches(|c| c == '"' || c == '\'').to_string());
+            target.set_list(key, split_ini_args(&raw_value));
         }
     }
 
+    let loaded = saw_ini_options || saw_native_tool_pytest_key;
     // Pytest 9's native [tool.pytest] table takes precedence over legacy [tool.pytest.ini_options].
-    if !toml_cfg.is_empty() {
+    let cfg = if !toml_cfg.is_empty() {
         toml_cfg
     } else {
         ini_cfg
+    };
+    (cfg, loaded)
+}
+
+/// Parse a dedicated pytest TOML config (`pytest.toml` / `.pytest.toml`) `[pytest]` table.
+pub fn parse_pytest_toml_config(content: &str) -> PytestConfig {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let mut cfg = PytestConfig::default();
+    let mut in_section = false;
+    let mut active_array_key: Option<ConfigKey> = None;
+    let mut array_buf = String::new();
+
+    for raw_line in content.lines() {
+        if !in_section && active_array_key.is_none() && !raw_line.trim_start().starts_with('[') {
+            continue;
+        }
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(key) = active_array_key {
+            array_buf.push(' ');
+            array_buf.push_str(line);
+            if contains_unquoted_close_bracket(line) {
+                cfg.set_list(key, parse_toml_string_list(&array_buf));
+                active_array_key = None;
+                array_buf.clear();
+            }
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_section = line[1..line.len() - 1].trim() == "pytest";
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let raw_key = k.trim();
+        let val = v.trim();
+        if raw_key == "cache_dir" {
+            if let Some(parsed) = parse_toml_string_value(val) {
+                let trimmed = parsed.trim();
+                if !trimmed.is_empty() {
+                    cfg.cache_dir = Some(trimmed.to_string());
+                }
+            }
+            continue;
+        }
+        let Some(key) = ConfigKey::parse(raw_key) else {
+            continue;
+        };
+        if val.starts_with('[') {
+            if contains_unquoted_close_bracket(val) {
+                cfg.set_list(key, parse_toml_string_list(val));
+            } else {
+                active_array_key = Some(key);
+                array_buf.clear();
+                array_buf.push_str(val);
+            }
+        } else if let Some(parsed) = parse_toml_string_value(val) {
+            cfg.set_list(key, split_ini_args(&parsed));
+        }
     }
+    cfg
+}
+
+enum IniActiveValue {
+    Key(ConfigKey, String),
+    CacheDir(String),
 }
 
 pub fn parse_ini_pytest_config(content: &str, section_name: &str) -> PytestConfig {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut cfg = PytestConfig::default();
     let mut in_section = false;
-    let mut active_key: Option<ConfigKey> = None;
+    let mut active: Option<IniActiveValue> = None;
+
+    fn flush(cfg: &mut PytestConfig, active: &mut Option<IniActiveValue>) {
+        match active.take() {
+            Some(IniActiveValue::Key(key, raw)) => {
+                cfg.set_list(key, split_ini_args(&raw));
+            }
+            Some(IniActiveValue::CacheDir(raw)) => {
+                let value = raw.trim();
+                if !value.is_empty() {
+                    cfg.cache_dir = Some(value.to_string());
+                }
+            }
+            None => {}
+        }
+    }
 
     for raw_line in content.lines() {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
             continue;
         }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            let header = trimmed[1..trimmed.len() - 1].trim();
-            in_section = header == section_name;
-            active_key = None;
-            continue;
+        let is_indented = raw_line.starts_with(' ') || raw_line.starts_with('\t');
+        if !is_indented && trimmed.starts_with('[') {
+            let mut header_line = trimmed;
+            for comment in ['#', ';'] {
+                if let Some(idx) = header_line.find(comment) {
+                    header_line = &header_line[..idx];
+                }
+            }
+            let header_line = header_line.trim_end();
+            if header_line.ends_with(']') {
+                flush(&mut cfg, &mut active);
+                let header = header_line[1..header_line.len() - 1].trim();
+                in_section = header == section_name;
+                continue;
+            }
         }
         if !in_section {
             continue;
         }
 
-        let is_indented = raw_line.starts_with(' ') || raw_line.starts_with('\t');
         if is_indented {
-            if let Some(key) = active_key {
-                cfg.list_mut(key)
-                    .extend(trimmed.split_whitespace().map(String::from));
+            match active.as_mut() {
+                Some(IniActiveValue::Key(_, raw)) | Some(IniActiveValue::CacheDir(raw)) => {
+                    raw.push('\n');
+                    raw.push_str(trimmed);
+                }
+                None => {}
             }
             continue;
         }
 
-        active_key = None;
-        let Some((k, v)) = trimmed.split_once('=') else {
+        flush(&mut cfg, &mut active);
+        let parsed = match trimmed.split_once('=') {
+            Some((k, v)) if !k.contains(':') => Some((k, v)),
+            _ => trimmed.split_once(':'),
+        };
+        let Some((k, v)) = parsed else {
             continue;
         };
         let raw_key = k.trim();
         if raw_key == "cache_dir" {
-            let value = v.trim();
-            if !value.is_empty() {
-                cfg.cache_dir = Some(value.to_string());
-            }
+            active = Some(IniActiveValue::CacheDir(v.trim().to_string()));
             continue;
         }
         if let Some(key) = ConfigKey::parse(raw_key) {
-            cfg.set_list(key, v.split_whitespace().map(String::from).collect());
-            active_key = Some(key);
+            active = Some(IniActiveValue::Key(key, v.trim().to_string()));
         }
     }
-
+    flush(&mut cfg, &mut active);
     cfg
 }
 
@@ -958,5 +1321,113 @@ cache_dir = ".cache/pytest"
                 .as_deref(),
             Some(" .custom ")
         );
+    }
+
+    #[test]
+    fn parse_ini_pytest_config_should_match_iniconfig_quoting_colon_and_header_comments() {
+        let quoted = parse_ini_pytest_config("[pytest]\ntestpaths = \"my tests\"\n", "pytest");
+        assert_eq!(quoted.testpaths, vec!["my tests"]);
+
+        let colon = parse_ini_pytest_config("[pytest]\ntestpaths: unit\n", "pytest");
+        assert_eq!(colon.testpaths, vec!["unit"]);
+
+        let header_comment =
+            parse_ini_pytest_config("[pytest] # comment\ntestpaths = unit\n", "pytest");
+        assert_eq!(header_comment.testpaths, vec!["unit"]);
+
+        let escaped =
+            parse_ini_pytest_config("[pytest]\ntestpaths = 'a b' \"c\\\"d\" e\\ f\n", "pytest");
+        assert_eq!(escaped.testpaths, vec!["a b", "c\"d", "e f"]);
+
+        let multiline_quoted = parse_ini_pytest_config(
+            "[pytest]\ntestpaths =\n    \"my tests\"\n    other\n",
+            "pytest",
+        );
+        assert_eq!(multiline_quoted.testpaths, vec!["my tests", "other"]);
+
+        let python_files =
+            parse_ini_pytest_config("[pytest]\npython_files = check_*.py foo_*.py\n", "pytest");
+        assert_eq!(
+            python_files.python_files.as_deref(),
+            Some(&["check_*.py".to_string(), "foo_*.py".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn parse_toml_pytest_config_should_read_top_level_testpaths_and_python_files() {
+        let toml = r#"
+[pytest]
+testpaths = ["tests", "unit tests"]
+python_files = ["check_*.py"]
+
+[tool.other]
+testpaths = ["ignored"]
+"#;
+        let cfg = parse_pytest_toml_config(toml);
+        assert_eq!(cfg.testpaths, vec!["tests", "unit tests"]);
+        assert_eq!(
+            cfg.python_files.as_deref(),
+            Some(&["check_*.py".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn load_pytest_config_should_use_first_existing_config_in_pytest9_precedence() {
+        let tmp = crate::process::TempDir::create().expect("create temp dir");
+        let root = tmp.path();
+
+        // Higher-precedence pytest.ini with only unparsed keys must still win.
+        fs::write(root.join("pytest.ini"), "[pytest]\naddopts = -q\n").unwrap();
+        fs::write(
+            root.join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+        )
+        .unwrap();
+        let cfg = load_pytest_config_with_overrides(root, None, &PytestOverrides::default());
+        assert!(cfg.testpaths.is_empty());
+
+        // pytest.toml outranks pytest.ini.
+        fs::write(
+            root.join("pytest.toml"),
+            "[pytest]\ntestpaths = [\"from_toml\"]\n",
+        )
+        .unwrap();
+        let cfg = load_pytest_config_with_overrides(root, None, &PytestOverrides::default());
+        assert_eq!(cfg.testpaths, vec!["from_toml"]);
+
+        // Forwarded -c and -o overrides apply on top of the selected file.
+        let overrides = PytestOverrides::from_cli_args(&[
+            "-c".to_string(),
+            "pyproject.toml".to_string(),
+            "-o".to_string(),
+            "testpaths=cli_dir".to_string(),
+        ]);
+        let cfg = load_pytest_config_with_overrides(root, None, &overrides);
+        assert_eq!(cfg.testpaths, vec!["cli_dir"]);
+    }
+
+    #[test]
+    fn pytest_overrides_should_parse_config_file_and_override_ini_values() {
+        let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let parsed = PytestOverrides::from_cli_args(&to_vec(&[
+            "--config-file",
+            "custom.ini",
+            "-o",
+            "testpaths = \"my tests\" other",
+            "--override-ini=python_files=check_*.py",
+            "-o",
+            "cache_dir=.cache/pytest",
+        ]));
+        assert_eq!(parsed.config_file.as_deref(), Some("custom.ini"));
+        assert_eq!(parsed.testpaths, Some(to_vec(&["my tests", "other"])));
+        assert_eq!(parsed.python_files, Some(to_vec(&["check_*.py"])));
+        assert_eq!(parsed.cache_dir.as_deref(), Some(".cache/pytest"));
+
+        let compact = PytestOverrides::from_cli_args(&to_vec(&["-ccustom.ini"]));
+        assert_eq!(compact.config_file.as_deref(), Some("custom.ini"));
+
+        let ignored_after_double_dash =
+            PytestOverrides::from_cli_args(&to_vec(&["-k", "x", "--", "-c", "ignored.ini"]));
+        assert_eq!(ignored_after_double_dash.config_file, None);
     }
 }
