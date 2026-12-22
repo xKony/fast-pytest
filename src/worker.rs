@@ -488,6 +488,31 @@ pub struct PythonWorkerCmd {
     pub extra_pytest_args: Vec<String>,
 }
 
+/// Extract the pytest arguments embedded in `pytest_cmd` (excluding interpreter and
+/// launcher tokens such as `-m pytest` or `uv run pytest`) so callers can inspect
+/// selection, inspection, and fail-fast flags regardless of how pytest was invoked.
+pub fn pytest_cmd_extra_args(pytest_cmd: &PytestCmd) -> Vec<String> {
+    if pytest_cmd.args.len() >= 2 && pytest_cmd.args[0] == "-m" && pytest_cmd.args[1] == "pytest" {
+        return pytest_cmd.args[2..].to_vec();
+    }
+
+    let prog_name = pytest_cmd
+        .program
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if prog_name == "uv" || prog_name == "uv.exe" {
+        if let Some(pos) = pytest_cmd.args.iter().position(|a| a == "pytest") {
+            return pytest_cmd.args[pos + 1..].to_vec();
+        }
+        return Vec::new();
+    }
+
+    // Direct pytest executables and custom wrappers receive all args as pytest arguments.
+    pytest_cmd.args.clone()
+}
+
 /// Attempt to derive a Python interpreter invocation matching `pytest_cmd`.
 ///
 /// Returns `None` for custom non-Python wrapper scripts so the runner can gracefully

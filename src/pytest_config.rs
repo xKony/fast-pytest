@@ -29,6 +29,8 @@ pub struct PytestConfig {
     /// `None` when unset (so pytest defaults apply); `Some(list)` when explicitly configured.
     pub python_files: Option<Vec<String>>,
     pub cache_dir: Option<String>,
+    /// Configured `addopts` from the selected pytest config file, in order.
+    pub addopts: Vec<String>,
 }
 
 /// Pytest CLI configuration overrides forwarded after `--`.
@@ -40,6 +42,8 @@ pub struct PytestOverrides {
     pub norecursedirs: Option<Vec<String>>,
     pub python_files: Option<Vec<String>>,
     pub cache_dir: Option<String>,
+    /// Forwarded `-o addopts=...` override, split like pytest's INI `args` values.
+    pub addopts: Option<Vec<String>>,
 }
 
 impl PytestOverrides {
@@ -88,6 +92,7 @@ impl PytestOverrides {
             cache_dir: extract_cli_ini_override(extra_args, "cache_dir")
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty()),
+            addopts: extract_cli_ini_override(extra_args, "addopts").map(|v| split_ini_args(&v)),
         }
     }
 
@@ -103,6 +108,9 @@ impl PytestOverrides {
         }
         if let Some(value) = &self.cache_dir {
             cfg.cache_dir = Some(value.clone());
+        }
+        if let Some(values) = &self.addopts {
+            cfg.addopts = values.clone();
         }
     }
 }
@@ -352,6 +360,7 @@ impl PytestConfig {
             && self.norecursedirs.is_none()
             && self.python_files.is_none()
             && self.cache_dir.is_none()
+            && self.addopts.is_empty()
     }
 
     /// Return the effective `norecursedirs` patterns, using pytest defaults when unset.
@@ -381,6 +390,7 @@ impl PytestConfig {
             ConfigKey::Testpaths => self.testpaths = values,
             ConfigKey::Norecursedirs => self.norecursedirs = Some(values),
             ConfigKey::PythonFiles => self.python_files = Some(values),
+            ConfigKey::Addopts => self.addopts = values,
         }
     }
 }
@@ -432,6 +442,7 @@ enum ConfigKey {
     Testpaths,
     Norecursedirs,
     PythonFiles,
+    Addopts,
 }
 
 impl ConfigKey {
@@ -440,13 +451,14 @@ impl ConfigKey {
             "testpaths" => Some(Self::Testpaths),
             "norecursedirs" => Some(Self::Norecursedirs),
             "python_files" => Some(Self::PythonFiles),
+            "addopts" => Some(Self::Addopts),
             _ => None,
         }
     }
 }
 
 /// Split a pytest INI `args` / `paths` value using POSIX `shlex.split` semantics.
-fn split_ini_args(raw: &str) -> Vec<String> {
+pub(crate) fn split_ini_args(raw: &str) -> Vec<String> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Quote {
         None,
@@ -1234,6 +1246,46 @@ jobs = 2
         let err = parse_fast_pytest_config(unclosed_array)
             .expect_err("unclosed multiline serial_patterns should error");
         assert!(err.contains("unclosed"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn parse_pytest_config_should_extract_addopts_from_toml_and_ini() {
+        let toml = r#"
+[tool.pytest.ini_options]
+addopts = ["-ra", "-k", "test_one"]
+"#;
+        assert_eq!(
+            parse_pyproject_pytest_config(toml).addopts,
+            vec!["-ra", "-k", "test_one"]
+        );
+
+        let native = r#"
+[tool.pytest]
+addopts = "-q --maxfail=1"
+"#;
+        assert_eq!(
+            parse_pyproject_pytest_config(native).addopts,
+            vec!["-q", "--maxfail=1"]
+        );
+
+        let ini = "[pytest]\naddopts = -q -k 'test_one or test_two'\n";
+        assert_eq!(
+            parse_ini_pytest_config(ini, "pytest").addopts,
+            vec!["-q", "-k", "test_one or test_two"]
+        );
+
+        let toml_dedicated = "[pytest]\naddopts = [\"--lf\"]\n";
+        assert_eq!(
+            parse_pytest_toml_config(toml_dedicated).addopts,
+            vec!["--lf"]
+        );
+
+        let overrides =
+            PytestOverrides::from_cli_args(&["-o".to_string(), "addopts=-x -q".to_string()]);
+        assert_eq!(
+            overrides.addopts,
+            Some(vec!["-x".to_string(), "-q".to_string()])
+        );
     }
 
     #[test]

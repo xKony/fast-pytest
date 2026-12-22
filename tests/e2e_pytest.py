@@ -1258,6 +1258,82 @@ collect_ignore_glob = ["test_glob_*.py"]
                 f"{flag} mutated timing cache: {cache_before} -> {cache_after}"
             )
 
+        # #144/#145: partial-run and inspection flags from all argument sources must
+        # not mutate or prune the timing cache.
+        partial_cache_repo = tmp_dir / "partial-cache-repo"
+        write_file(
+            partial_cache_repo / "tests" / "test_partial.py",
+            (
+                "import time\n\n"
+                "def test_one():\n    time.sleep(0.05)\n\n"
+                "def test_two():\n    assert True\n"
+            ),
+        )
+        run_cmd(
+            [str(binary), "-j", "1", "--pytest", pytest_override],
+            partial_cache_repo,
+        )
+        partial_cache_path = partial_cache_repo / ".fast-pytest-cache.json"
+        partial_cache_before = json.loads(
+            partial_cache_path.read_text(encoding="utf-8")
+        )
+        assert "tests/test_partial.py" in partial_cache_before
+        assert "tests/test_partial.py::test_two" in partial_cache_before, (
+            partial_cache_before
+        )
+
+        partial_env = os.environ.copy()
+        partial_env["PYTEST_ADDOPTS"] = "-k test_one"
+        res_partial_env = run_cmd(
+            [str(binary), "-j", "1", "--pytest", pytest_override],
+            partial_cache_repo,
+            env=partial_env,
+        )
+        assert "1 passed" in res_partial_env.stdout, res_partial_env.stdout
+        assert "1 deselected" in res_partial_env.stdout, res_partial_env.stdout
+        assert json.loads(partial_cache_path.read_text(encoding="utf-8")) == (
+            partial_cache_before
+        ), "PYTEST_ADDOPTS partial run mutated timing cache"
+
+        res_partial_cmd = run_cmd(
+            [
+                str(binary),
+                "-j",
+                "1",
+                "--pytest",
+                f'"{sys.executable}" -m pytest -k test_one',
+            ],
+            partial_cache_repo,
+        )
+        assert "1 passed" in res_partial_cmd.stdout, res_partial_cmd.stdout
+        assert json.loads(partial_cache_path.read_text(encoding="utf-8")) == (
+            partial_cache_before
+        ), "--pytest -k partial run mutated timing cache"
+
+        write_file(
+            partial_cache_repo / "pyproject.toml",
+            '[tool.pytest.ini_options]\naddopts = ["-k", "test_one"]\n',
+        )
+        res_partial_cfg = run_cmd(
+            [str(binary), "-j", "1", "--pytest", pytest_override],
+            partial_cache_repo,
+        )
+        assert "1 passed" in res_partial_cfg.stdout, res_partial_cfg.stdout
+        assert json.loads(partial_cache_path.read_text(encoding="utf-8")) == (
+            partial_cache_before
+        ), "configured addopts partial run mutated timing cache"
+        (partial_cache_repo / "pyproject.toml").unlink()
+
+        for flag in ("--help", "--fixtures", "--markers", "--cache-show"):
+            res_inspect = run_cmd(
+                [str(binary), "-j", "1", "--pytest", pytest_override, "--", flag],
+                partial_cache_repo,
+            )
+            assert res_inspect.returncode == 0, (flag, res_inspect.stdout)
+            assert json.loads(partial_cache_path.read_text(encoding="utf-8")) == (
+                partial_cache_before
+            ), f"{flag} mutated timing cache"
+
         # Verify Unicode test and class names split across shards (#92).
         utf8_split_repo = tmp_dir / "utf8-split-repo"
         write_file(

@@ -31,13 +31,17 @@ use planner::{
 };
 use process::is_cancelled;
 use progress::{ProgressReporter, UnitKind};
-use pytest_config::{load_fast_pytest_config_with_source, PytestOverrides};
+use pytest_config::{
+    load_fast_pytest_config_with_source, load_pytest_config_with_overrides, split_ini_args,
+    PytestOverrides,
+};
 use reports::{extract_coverage_config, extract_junitxml_arg};
 use runner::{
     dynamic_plan_fallback, has_fail_fast_flag, resolve_dynamic_dispatch, run_plan, DynamicDispatch,
     PytestCmd, RunConfig, RunOutcome, ShardResult,
 };
 use scheduler::{resolve_scheduler_mode, SchedulerMode, SchedulerSelection};
+use worker::pytest_cmd_extra_args;
 
 #[derive(Debug)]
 struct CliOptions {
@@ -190,8 +194,20 @@ fn run() -> Result<ExitCode, String> {
 
     let junit_output = opts.junit_output;
     let (coverage, shard_extra_args) = extract_coverage_config(&opts.extra_pytest_args);
-    let fail_fast = has_fail_fast_flag(&shard_extra_args);
-    let record_timings = opts.use_cache && !has_partial_run_flags(&shard_extra_args);
+    let extra_flag_sources = collect_extra_pytest_flag_sources(
+        &opts.root,
+        opts.cached_pyproject.as_deref(),
+        &opts.extra_pytest_args,
+        &pytest_cmd,
+        env::var("PYTEST_ADDOPTS").ok().as_deref(),
+    );
+    let fail_fast = flag_sources_match(&extra_flag_sources, &shard_extra_args, has_fail_fast_flag);
+    let record_timings = opts.use_cache
+        && !flag_sources_match(
+            &extra_flag_sources,
+            &shard_extra_args,
+            has_partial_run_flags,
+        );
 
     let config = RunConfig {
         root: opts.root.clone(),
@@ -263,6 +279,37 @@ fn run() -> Result<ExitCode, String> {
     }
 
     Ok(ExitCode::from(summary.outcome.exit_code()))
+}
+
+fn collect_extra_pytest_flag_sources(
+    root: &Path,
+    cached_pyproject: Option<&str>,
+    forwarded: &[String],
+    pytest_cmd: &PytestCmd,
+    env_addopts: Option<&str>,
+) -> Vec<Vec<String>> {
+    let mut sources = vec![forwarded.to_vec()];
+    let cmd_args = pytest_cmd_extra_args(pytest_cmd);
+    if !cmd_args.is_empty() {
+        sources.push(cmd_args);
+    }
+    let overrides = PytestOverrides::from_cli_args(forwarded);
+    let cfg = load_pytest_config_with_overrides(root, cached_pyproject, &overrides);
+    if !cfg.addopts.is_empty() {
+        sources.push(cfg.addopts);
+    }
+    if let Some(raw) = env_addopts.map(str::trim).filter(|s| !s.is_empty()) {
+        sources.push(split_ini_args(raw));
+    }
+    sources
+}
+
+fn flag_sources_match(
+    sources: &[Vec<String>],
+    shard_extra_args: &[String],
+    predicate: fn(&[String]) -> bool,
+) -> bool {
+    sources.iter().any(|args| predicate(args)) || predicate(shard_extra_args)
 }
 
 fn format_scheduler_description(
@@ -1549,5 +1596,66 @@ pytest = "python -m pytest"
         let details = format_plan_details(&plan, false);
         assert!(details.contains("gui lane (1 file(s)):"), "{details}");
         assert!(!details.contains("folded non-gui"), "{details}");
+    }
+
+    #[test]
+    fn collect_extra_pytest_flag_sources_should_include_pytest_cmd_addopts_and_env() {
+        let tmp = make_temp_dir();
+        let root = tmp.path();
+        fs::write(
+            root.join("pyproject.toml"),
+            "[tool.pytest.ini_options]\naddopts = [\"-k\", \"from_config\"]\n",
+        )
+        .unwrap();
+        let forwarded = vec!["--deselect=test_b.py::test_two".to_string()];
+        let pytest_cmd = PytestCmd::new(
+            "python",
+            vec![
+                "-m".to_string(),
+                "pytest".to_string(),
+                "-x".to_string(),
+                "--markers".to_string(),
+            ],
+        );
+
+        let sources = collect_extra_pytest_flag_sources(
+            root,
+            None,
+            &forwarded,
+            &pytest_cmd,
+            Some("-m smoke --lf"),
+        );
+
+        assert!(sources.iter().any(|s| s == &forwarded));
+        assert!(sources
+            .iter()
+            .any(|s| s == &vec!["-x".to_string(), "--markers".to_string()]));
+        assert!(sources
+            .iter()
+            .any(|s| s == &vec!["-k".to_string(), "from_config".to_string()]));
+        assert!(sources
+            .iter()
+            .any(|s| s == &vec!["-m".to_string(), "smoke".to_string(), "--lf".to_string()]));
+        assert!(flag_sources_match(&sources, &[], has_partial_run_flags));
+        assert!(flag_sources_match(&sources, &[], has_fail_fast_flag));
+    }
+
+    #[test]
+    fn collect_extra_pytest_flag_sources_should_compose_forwarded_cli_overrides() {
+        let tmp = make_temp_dir();
+        let root = tmp.path();
+        fs::write(root.join("pytest.ini"), "[pytest]\naddopts = -q\n").unwrap();
+        let forwarded = vec!["-o".to_string(), "addopts=--cache-show -q".to_string()];
+        let pytest_cmd = PytestCmd::new("pytest", Vec::new());
+
+        let sources = collect_extra_pytest_flag_sources(root, None, &forwarded, &pytest_cmd, None);
+        assert!(
+            flag_sources_match(&sources, &[], has_partial_run_flags),
+            "forwarded -o addopts override should mark run as partial: {sources:?}"
+        );
+        let empty_cmd = PytestCmd::new("pytest", vec!["--cache-show=*".to_string()]);
+        let sources = collect_extra_pytest_flag_sources(root, None, &[], &empty_cmd, None);
+        assert!(flag_sources_match(&sources, &[], has_partial_run_flags));
+        assert!(!flag_sources_match(&sources, &[], has_fail_fast_flag));
     }
 }

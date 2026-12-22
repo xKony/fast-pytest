@@ -509,6 +509,8 @@ pub(crate) struct ShortFlagScan {
     pub(crate) has_fail_fast: bool,
     /// Cluster contains `-k` or `-m` as a selection flag.
     pub(crate) has_selection: bool,
+    /// Cluster contains a non-executing inspection flag (`-h`/`-V`).
+    pub(crate) has_inspection: bool,
     /// The final flag in the cluster expects a value in the next CLI argument.
     pub(crate) consumes_next: bool,
 }
@@ -519,6 +521,7 @@ pub(crate) fn scan_pytest_short_flags(arg: &str) -> ShortFlagScan {
     let none = ShortFlagScan {
         has_fail_fast: false,
         has_selection: false,
+        has_inspection: false,
         consumes_next: false,
     };
     let Some(cluster) = arg.strip_prefix('-') else {
@@ -536,6 +539,7 @@ pub(crate) fn scan_pytest_short_flags(arg: &str) -> ShortFlagScan {
                 return ShortFlagScan {
                     has_fail_fast: true,
                     has_selection: false,
+                    has_inspection: false,
                     consumes_next: false,
                 };
             }
@@ -543,7 +547,16 @@ pub(crate) fn scan_pytest_short_flags(arg: &str) -> ShortFlagScan {
                 return ShortFlagScan {
                     has_fail_fast: false,
                     has_selection: true,
+                    has_inspection: false,
                     consumes_next: is_last,
+                };
+            }
+            b'h' | b'V' => {
+                return ShortFlagScan {
+                    has_fail_fast: false,
+                    has_selection: false,
+                    has_inspection: true,
+                    consumes_next: false,
                 };
             }
             // Value-taking pytest short options swallow the rest of the token (or next arg).
@@ -551,6 +564,7 @@ pub(crate) fn scan_pytest_short_flags(arg: &str) -> ShortFlagScan {
                 return ShortFlagScan {
                     has_fail_fast: false,
                     has_selection: false,
+                    has_inspection: false,
                     consumes_next: is_last,
                 };
             }
@@ -560,14 +574,24 @@ pub(crate) fn scan_pytest_short_flags(arg: &str) -> ShortFlagScan {
     none
 }
 
-/// Returns true if pytest `extra_args` contain selection or early-exit flags that
-/// would execute only a subset of tests and therefore poison full-file timing caches.
+/// Returns true if pytest `extra_args` contain selection, early-exit, or inspection
+/// flags that would execute only a subset of tests (or none at all) and therefore
+/// poison full-file timing caches.
 pub fn has_partial_run_flags(extra_args: &[String]) -> bool {
     let mut iter = extra_args.iter();
     while let Some(arg) = iter.next() {
         let s = arg.as_str();
         match s {
             "--" => break,
+            "-h"
+            | "--help"
+            | "-V"
+            | "--version"
+            | "--fixtures"
+            | "--funcargs"
+            | "--fixtures-per-test"
+            | "--markers"
+            | "--cache-show" => return true,
             "-k" | "-m" | "-x" | "--exitfirst" | "--lf" | "--last-failed" | "--ff"
             | "--failed-first" | "--collect-only" | "--co" | "--deselect" | "--ignore"
             | "--ignore-glob" | "--setup-only" | "--setup-plan" | "--sw" | "--stepwise"
@@ -583,12 +607,13 @@ pub fn has_partial_run_flags(extra_args: &[String]) -> bool {
                 if s.starts_with("--deselect=")
                     || s.starts_with("--ignore=")
                     || s.starts_with("--ignore-glob=")
+                    || s.starts_with("--cache-show=")
                     || s.strip_prefix("--maxfail=").is_some_and(|val| val != "0")
                 {
                     return true;
                 }
                 let scan = scan_pytest_short_flags(s);
-                if scan.has_fail_fast || scan.has_selection {
+                if scan.has_fail_fast || scan.has_selection || scan.has_inspection {
                     return true;
                 }
                 if scan.consumes_next {
@@ -1359,6 +1384,27 @@ mod tests {
         assert!(!has_partial_run_flags(&to_vec(&["-n", "auto"])));
         assert!(!has_partial_run_flags(&to_vec(&["--", "-x"])));
         assert!(!has_partial_run_flags(&[]));
+
+        // Inspection/reporting flags exit without executing tests and must not update timings.
+        for flag in [
+            "--help",
+            "-h",
+            "-qh",
+            "--fixtures",
+            "--funcargs",
+            "--fixtures-per-test",
+            "--markers",
+            "--cache-show",
+            "--cache-show=*",
+            "--version",
+            "-V",
+        ] {
+            assert!(
+                has_partial_run_flags(&to_vec(&[flag])),
+                "expected inspection flag {flag} to disable timing updates"
+            );
+        }
+        assert!(!has_partial_run_flags(&to_vec(&["-q", "--tb=short"])));
     }
 
     #[test]

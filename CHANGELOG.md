@@ -9,6 +9,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 - Labeled non-GUI files folded into the GUI lane separately from detected GUI files in the plan summary (`1 gui lane (K gui + M non-gui file(s))`) and details (`gui lane (K gui + M non-gui file(s)):` with `(folded non-gui)` markers), instead of reporting all folded files as `gui` (#107).
 - Restricted GUI-lane folding to fully cached non-GUI test sets so uncached files keep parallel execution and outlier-splitting eligibility instead of being serialized behind the GUI lane on optimistic cold estimates (#146).
+- Collected partial-run, inspection, and fail-fast flags from `--pytest` arguments, configured `addopts` (including `-o addopts=...` overrides), and `PYTEST_ADDOPTS` before deciding timing-cache updates and fail-fast behavior, so partial runs no longer overwrite or prune cached timings (#144).
+- Treated pytest inspection/reporting flags (`--help`/`-h`, `--version`/`-V`, `--fixtures`/`--funcargs`, `--fixtures-per-test`, `--markers`, `--cache-show`) as non-executing runs so they do not mutate timing cache entries (#145).
 - Rejected missing option values when the next token looks like another option (e.g. `--serial-pattern --dry-run`), instead of swallowing it; inline `--flag=value` forms still accept leading-dash values (#114).
 - Rejected empty or whitespace-only `--pytest` program tokens during CLI parsing while preserving empty later arguments such as `python -c ""` (#117).
 - Reported `missing value for --junitxml` for forwarded `--junitxml`/`--junit-xml` arguments with missing, empty, or option-like values during CLI parsing instead of silently dropping them (#118).
