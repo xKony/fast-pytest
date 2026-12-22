@@ -75,7 +75,7 @@ serial_patterns = ["tests/db/*", "*excel*"]
 split_threshold = 1.5
 ```
 
-`fast-pytest` also reads `testpaths` and `norecursedirs` from `pytest.ini`, `pyproject.toml` (`[tool.pytest]` and `[tool.pytest.ini_options]`), `tox.ini`, or `setup.cfg`.
+`fast-pytest` also reads `testpaths` and `norecursedirs` from `pytest.ini`, `pyproject.toml` (`[tool.pytest]` and `[tool.pytest.ini_options]`), `tox.ini`, or `setup.cfg`. When `norecursedirs` is unset, `fast-pytest` applies pytest's defaults (`*.egg`, `.*`, `_darcs`, `build`, `CVS`, `dist`, `node_modules`, `venv`, `{arch}`), skipping hidden directories such as `.claude/worktrees/` and `.worktrees/` unless explicitly targeted. Override `norecursedirs` per run using pytest's standard `-o norecursedirs=...` or `--override-ini=norecursedirs=...` flag after `--` (e.g. `fast-pytest -- -o "norecursedirs=.* worktrees build dist"`).
 
 ## Exit Codes
 

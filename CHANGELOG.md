@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.6] - 2026-12-22
+
+### Fixed
+- Matched pytest's default `norecursedirs` (`*.egg`, `.*`, `_darcs`, `build`, `CVS`, `dist`, `node_modules`, `venv`, `{arch}`) during discovery and `--changed`, skipping leftover hidden directories such as `.worktrees/` and `.claude/worktrees/` unless explicitly targeted (#105).
+- Honored CLI `-o norecursedirs=...` / `--override-ini=norecursedirs=...` overrides (including empty clearing overrides) and allowed configured `norecursedirs` to replace defaults, matching pytest (#105).
+
+### Security
+- No security vulnerabilities fixed in this release.
+
 ## [0.2.5] - 2026-12-21
 
 ### Performance
@@ -149,7 +158,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Security
 - Initial release; no security vulnerabilities fixed in this release.
 
-[Unreleased]: https://github.com/xKony/fast-pytest/compare/v0.2.5...HEAD
+[Unreleased]: https://github.com/xKony/fast-pytest/compare/v0.2.6...HEAD
+[0.2.6]: https://github.com/xKony/fast-pytest/compare/v0.2.5...v0.2.6
 [0.2.5]: https://github.com/xKony/fast-pytest/compare/v0.2.4...v0.2.5
 [0.2.4]: https://github.com/xKony/fast-pytest/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/xKony/fast-pytest/compare/v0.2.2...v0.2.3

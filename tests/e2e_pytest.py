@@ -1308,6 +1308,58 @@ collect_ignore_glob = ["test_glob_*.py"]
             assert "pytest-cache-files-" not in res_cold_race.stdout, res_cold_race.stdout
             assert (cold_cache_repo / ".pytest_cache").is_dir()
 
+        # Verify default norecursedirs skips hidden worktrees, explicit targeting works,
+        # and CLI `-o norecursedirs=...` overrides discovery and pytest together (#105).
+        wt_repo = tmp_dir / "worktree-norecurse-repo"
+        write_file(
+            wt_repo / "tests" / "test_main.py",
+            "def test_main_ok():\n    assert True\n",
+        )
+        write_file(
+            wt_repo / ".claude" / "worktrees" / "feat" / "test_stale_hidden.py",
+            "def test_stale_hidden():\n    assert False\n",
+        )
+        res_wt_default = run_cmd(
+            [str(binary), "-j", "2", "--no-cache", "--pytest", pytest_override],
+            wt_repo,
+        )
+        assert "1 test file(s)" in res_wt_default.stdout, res_wt_default.stdout
+        assert "test_stale_hidden" not in res_wt_default.stdout, res_wt_default.stdout
+
+        res_wt_target = run_cmd(
+            [
+                str(binary),
+                ".claude/worktrees/feat",
+                "--dry-run",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+            ],
+            wt_repo,
+        )
+        assert "test_stale_hidden.py" in res_wt_target.stdout, res_wt_target.stdout
+
+        write_file(
+            wt_repo / "worktrees" / "feat" / "test_wt_plain.py",
+            "def test_wt_plain():\n    assert False\n",
+        )
+        res_wt_cli = run_cmd(
+            [
+                str(binary),
+                "-j",
+                "2",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+                "--",
+                "-o",
+                "norecursedirs=.* worktrees",
+            ],
+            wt_repo,
+        )
+        assert "1 test file(s)" in res_wt_cli.stdout, res_wt_cli.stdout
+        assert "test_wt_plain" not in res_wt_cli.stdout, res_wt_cli.stdout
+
         print("All E2E tests passed!")
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
