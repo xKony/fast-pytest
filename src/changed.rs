@@ -1,9 +1,14 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::cache::FlatJsonParser;
 use crate::discovery::{
     analyze_conftest, analyze_python_source, discover_test_files_with_config,
     find_nearest_conftest, has_ancestor_in, map_maybe_parallel, matches_python_files,
@@ -12,6 +17,7 @@ use crate::discovery::{
 };
 use crate::imports::{expand_affinity_and_gui_imports, extract_import_targets, ModulePath};
 use crate::pytest_config::{load_pytest_config_with_overrides, PytestOverrides};
+use crate::worker::push_json_string;
 
 /// Root-level config/fixture files whose modification conservatively triggers all tests.
 const FULL_RUN_TRIGGERS: &[&str] = &[
@@ -25,6 +31,485 @@ const FULL_RUN_TRIGGERS: &[&str] = &[
     "conftest.py",
 ];
 
+/// Sidecar cache path derived from the timing cache file so `--changed` can reuse
+/// parsed per-file import/test metadata across invocations without external crates.
+fn changed_graph_cache_path(cache_file: &Path) -> PathBuf {
+    let mut os = cache_file.as_os_str().to_os_string();
+    os.push(".changed-graph");
+    PathBuf::from(os)
+}
+
+const CHANGED_GRAPH_CACHE_VERSION: u32 = 1;
+
+#[derive(Clone)]
+struct CachedTestMeta {
+    is_serial: bool,
+    test_nodes: BTreeSet<String>,
+    split_safe: bool,
+}
+
+#[derive(Clone)]
+struct CachedConftestMeta {
+    blocks_splitting: bool,
+    collect_ignore: Vec<String>,
+    collect_ignore_glob: Vec<String>,
+}
+
+#[derive(Clone)]
+struct ChangedGraphFileEntry {
+    size: u64,
+    mtime_ns: u128,
+    imports: BTreeSet<String>,
+    test_meta: Option<CachedTestMeta>,
+    conftest_meta: Option<CachedConftestMeta>,
+}
+
+struct ChangedGraphCache {
+    files: HashMap<String, ChangedGraphFileEntry>,
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, u128)> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Some((meta.len(), mtime_ns))
+}
+
+fn write_json_string(out: &mut String, s: &str) {
+    push_json_string(out, s);
+}
+
+fn write_string_array(out: &mut String, values: impl IntoIterator<Item = String>) {
+    out.push('[');
+    for (idx, value) in values.into_iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        write_json_string(out, &value);
+    }
+    out.push(']');
+}
+
+fn write_string_slice_array(out: &mut String, values: &[String]) {
+    out.push('[');
+    for (idx, value) in values.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        write_json_string(out, value);
+    }
+    out.push(']');
+}
+
+fn serialize_changed_graph_cache(files: &BTreeMap<String, ChangedGraphFileEntry>) -> String {
+    let mut out = String::with_capacity(files.len() * 128 + 64);
+    let _ = writeln!(out, "{{");
+    let _ = writeln!(out, "  \"version\": {CHANGED_GRAPH_CACHE_VERSION},");
+    out.push_str("  \"files\": {");
+    for (idx, (key, entry)) in files.iter().enumerate() {
+        if idx == 0 {
+            out.push('\n');
+        } else {
+            out.push_str(",\n");
+        }
+        out.push_str("    ");
+        write_json_string(&mut out, key);
+        out.push_str(": {\"size\": ");
+        let _ = write!(out, "{}", entry.size);
+        out.push_str(", \"mtime_ns\": ");
+        let _ = write!(out, "{}", entry.mtime_ns);
+        out.push_str(", \"imports\": ");
+        write_string_array(&mut out, entry.imports.iter().cloned());
+        out.push_str(", \"test\": ");
+        match &entry.test_meta {
+            None => out.push_str("null"),
+            Some(meta) => {
+                out.push_str("{\"is_serial\": ");
+                out.push_str(if meta.is_serial { "true" } else { "false" });
+                out.push_str(", \"split_safe\": ");
+                out.push_str(if meta.split_safe { "true" } else { "false" });
+                out.push_str(", \"test_nodes\": ");
+                write_string_array(&mut out, meta.test_nodes.iter().cloned());
+                out.push('}');
+            }
+        }
+        out.push_str(", \"conftest\": ");
+        match &entry.conftest_meta {
+            None => out.push_str("null"),
+            Some(meta) => {
+                out.push_str("{\"blocks_splitting\": ");
+                out.push_str(if meta.blocks_splitting {
+                    "true"
+                } else {
+                    "false"
+                });
+                out.push_str(", \"collect_ignore\": ");
+                write_string_slice_array(&mut out, &meta.collect_ignore);
+                out.push_str(", \"collect_ignore_glob\": ");
+                write_string_slice_array(&mut out, &meta.collect_ignore_glob);
+                out.push('}');
+            }
+        }
+        out.push('}');
+    }
+    if !files.is_empty() {
+        out.push('\n');
+    }
+    out.push_str("  }\n}\n");
+    out
+}
+
+fn parse_uint_token(parser: &mut FlatJsonParser<'_>) -> Option<u64> {
+    let token = parser.parse_number_token();
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    token.parse::<u64>().ok()
+}
+
+fn parse_bool(parser: &mut FlatJsonParser<'_>) -> Option<bool> {
+    if parser.rest().starts_with("true") {
+        for _ in 0..4 {
+            parser.bump_byte()?;
+        }
+        Some(true)
+    } else if parser.rest().starts_with("false") {
+        for _ in 0..5 {
+            parser.bump_byte()?;
+        }
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn parse_string_vec(parser: &mut FlatJsonParser<'_>) -> Option<BTreeSet<String>> {
+    parser.skip_ws();
+    if parser.bump_byte()? != b'[' {
+        return None;
+    }
+    let mut out = BTreeSet::new();
+    parser.skip_ws();
+    if parser.peek() == Some(b']') {
+        parser.bump_byte();
+        return Some(out);
+    }
+    loop {
+        parser.skip_ws();
+        out.insert(parser.parse_string()?);
+        parser.skip_ws();
+        match parser.bump_byte()? {
+            b',' => continue,
+            b']' => return Some(out),
+            _ => return None,
+        }
+    }
+}
+
+fn parse_string_list(parser: &mut FlatJsonParser<'_>) -> Option<Vec<String>> {
+    parser.skip_ws();
+    if parser.bump_byte()? != b'[' {
+        return None;
+    }
+    let mut out = Vec::new();
+    parser.skip_ws();
+    if parser.peek() == Some(b']') {
+        parser.bump_byte();
+        return Some(out);
+    }
+    loop {
+        parser.skip_ws();
+        out.push(parser.parse_string()?);
+        parser.skip_ws();
+        match parser.bump_byte()? {
+            b',' => continue,
+            b']' => return Some(out),
+            _ => return None,
+        }
+    }
+}
+
+fn expect_json_colon(parser: &mut FlatJsonParser<'_>) -> Option<()> {
+    parser.skip_ws();
+    (parser.bump_byte()? == b':').then_some(())
+}
+
+fn parse_nullable_object(parser: &mut FlatJsonParser<'_>) -> Option<bool> {
+    if parser.rest().starts_with("null") {
+        for _ in 0..4 {
+            parser.bump_byte()?;
+        }
+        Some(false)
+    } else if parser.peek() == Some(b'{') {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+fn parse_cached_test_meta(parser: &mut FlatJsonParser<'_>) -> Option<CachedTestMeta> {
+    parser.skip_ws();
+    if parser.bump_byte()? != b'{' {
+        return None;
+    }
+    let mut is_serial = None;
+    let mut split_safe = None;
+    let mut test_nodes = None;
+    loop {
+        parser.skip_ws();
+        match parser.peek()? {
+            b'}' => {
+                parser.bump_byte();
+                break;
+            }
+            b'"' => {}
+            _ => return None,
+        }
+        let field = parser.parse_string()?;
+        expect_json_colon(parser)?;
+        parser.skip_ws();
+        match field.as_str() {
+            "is_serial" => is_serial = Some(parse_bool(parser)?),
+            "split_safe" => split_safe = Some(parse_bool(parser)?),
+            "test_nodes" => test_nodes = Some(parse_string_vec(parser)?),
+            _ => return None,
+        }
+        parser.skip_ws();
+        match parser.bump_byte()? {
+            b',' => continue,
+            b'}' => break,
+            _ => return None,
+        }
+    }
+    Some(CachedTestMeta {
+        is_serial: is_serial?,
+        test_nodes: test_nodes?,
+        split_safe: split_safe?,
+    })
+}
+
+fn parse_cached_conftest_meta(parser: &mut FlatJsonParser<'_>) -> Option<CachedConftestMeta> {
+    parser.skip_ws();
+    if parser.bump_byte()? != b'{' {
+        return None;
+    }
+    let mut blocks_splitting = None;
+    let mut collect_ignore = None;
+    let mut collect_ignore_glob = None;
+    loop {
+        parser.skip_ws();
+        match parser.peek()? {
+            b'}' => {
+                parser.bump_byte();
+                break;
+            }
+            b'"' => {}
+            _ => return None,
+        }
+        let field = parser.parse_string()?;
+        expect_json_colon(parser)?;
+        parser.skip_ws();
+        match field.as_str() {
+            "blocks_splitting" => blocks_splitting = Some(parse_bool(parser)?),
+            "collect_ignore" => collect_ignore = Some(parse_string_list(parser)?),
+            "collect_ignore_glob" => collect_ignore_glob = Some(parse_string_list(parser)?),
+            _ => return None,
+        }
+        parser.skip_ws();
+        match parser.bump_byte()? {
+            b',' => continue,
+            b'}' => break,
+            _ => return None,
+        }
+    }
+    Some(CachedConftestMeta {
+        blocks_splitting: blocks_splitting?,
+        collect_ignore: collect_ignore?,
+        collect_ignore_glob: collect_ignore_glob?,
+    })
+}
+
+fn parse_changed_graph_file_entry(
+    parser: &mut FlatJsonParser<'_>,
+) -> Option<ChangedGraphFileEntry> {
+    parser.skip_ws();
+    if parser.bump_byte()? != b'{' {
+        return None;
+    }
+    let mut size = None;
+    let mut mtime_ns = None;
+    let mut imports = None;
+    let mut test_meta = None;
+    let mut conftest_meta = None;
+    loop {
+        parser.skip_ws();
+        match parser.peek()? {
+            b'}' => {
+                parser.bump_byte();
+                break;
+            }
+            b'"' => {}
+            _ => return None,
+        }
+        let field = parser.parse_string()?;
+        expect_json_colon(parser)?;
+        parser.skip_ws();
+        match field.as_str() {
+            "size" => size = Some(parse_uint_token(parser)?),
+            "mtime_ns" => mtime_ns = Some(parse_uint_token(parser)? as u128),
+            "imports" => imports = Some(parse_string_vec(parser)?),
+            "test" => {
+                test_meta = if parse_nullable_object(parser)? {
+                    Some(parse_cached_test_meta(parser)?)
+                } else {
+                    None
+                }
+            }
+            "conftest" => {
+                conftest_meta = if parse_nullable_object(parser)? {
+                    Some(parse_cached_conftest_meta(parser)?)
+                } else {
+                    None
+                }
+            }
+            _ => return None,
+        }
+        parser.skip_ws();
+        match parser.bump_byte()? {
+            b',' => continue,
+            b'}' => break,
+            _ => return None,
+        }
+    }
+    Some(ChangedGraphFileEntry {
+        size: size?,
+        mtime_ns: mtime_ns?,
+        imports: imports?,
+        test_meta,
+        conftest_meta,
+    })
+}
+
+fn parse_changed_graph_cache(content: &str) -> Option<ChangedGraphCache> {
+    let mut parser = FlatJsonParser::new(content);
+    parser.skip_ws();
+    if parser.bump_byte()? != b'{' {
+        return None;
+    }
+    let mut version = None;
+    let mut files = Some(HashMap::new());
+    parser.skip_ws();
+    if parser.peek() == Some(b'}') {
+        return None;
+    }
+    loop {
+        parser.skip_ws();
+        if parser.peek()? != b'"' {
+            return None;
+        }
+        let field = parser.parse_string()?;
+        expect_json_colon(&mut parser)?;
+        parser.skip_ws();
+        match field.as_str() {
+            "version" => version = Some(parse_uint_token(&mut parser)? as u32),
+            "files" => {
+                if parser.bump_byte()? != b'{' {
+                    return None;
+                }
+                let files_map = files.as_mut()?;
+                parser.skip_ws();
+                if parser.peek() == Some(b'}') {
+                    parser.bump_byte();
+                } else {
+                    loop {
+                        parser.skip_ws();
+                        let key = parser.parse_string()?;
+                        expect_json_colon(&mut parser)?;
+                        let entry = parse_changed_graph_file_entry(&mut parser)?;
+                        files_map.insert(key, entry);
+                        parser.skip_ws();
+                        match parser.bump_byte()? {
+                            b',' => continue,
+                            b'}' => break,
+                            _ => return None,
+                        }
+                    }
+                }
+            }
+            _ => return None,
+        }
+        parser.skip_ws();
+        match parser.bump_byte()? {
+            b',' => continue,
+            b'}' => break,
+            _ => return None,
+        }
+    }
+    parser.skip_ws();
+    if !parser.rest().is_empty() || version? != CHANGED_GRAPH_CACHE_VERSION {
+        return None;
+    }
+    Some(ChangedGraphCache {
+        files: files.take()?,
+    })
+}
+
+fn load_changed_graph_cache(path: &Path) -> Option<ChangedGraphCache> {
+    let content = fs::read_to_string(path).ok()?;
+    parse_changed_graph_cache(&content)
+}
+
+fn save_changed_graph_cache(
+    path: &Path,
+    files: &BTreeMap<String, ChangedGraphFileEntry>,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed to create changed-graph cache directory {}: {e}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+    let out = serialize_changed_graph_cache(files);
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(".changed-graph");
+    let tmp_name = format!(".{file_name}.tmp-{}-{nanos}-{seq}", std::process::id());
+    let tmp_path = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    };
+    fs::write(&tmp_path, out).map_err(|e| {
+        format!(
+            "failed to write temp changed-graph cache {}: {e}",
+            tmp_path.display()
+        )
+    })?;
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to replace changed-graph cache {}: {e}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
 /// String interner mapping normalized relative file keys to compact `usize` IDs.
 #[derive(Default)]
 struct FileInterner {
@@ -100,6 +585,7 @@ pub fn discover_changed_tests_with_cached_pyproject(
 }
 
 /// Discover changed test files using forwarded pytest CLI config overrides.
+#[cfg(test)]
 pub fn discover_changed_tests_with_overrides(
     root: &Path,
     search_paths: &[PathBuf],
@@ -109,13 +595,44 @@ pub fn discover_changed_tests_with_overrides(
     cached_pyproject: Option<&str>,
     overrides: &PytestOverrides,
 ) -> Result<Vec<TestFile>, String> {
-    let ignored_cache_key = cache_file
+    discover_changed_tests_with_overrides_and_cache(
+        root,
+        search_paths,
+        serial_patterns,
+        base_ref,
+        cache_file,
+        cached_pyproject,
+        overrides,
+        true,
+    )
+}
+
+/// Discover changed test files, optionally reusing the persistent reverse-import-graph
+/// sidecar cache derived from `cache_file`.
+#[allow(clippy::too_many_arguments)]
+pub fn discover_changed_tests_with_overrides_and_cache(
+    root: &Path,
+    search_paths: &[PathBuf],
+    serial_patterns: &[String],
+    base_ref: Option<&str>,
+    cache_file: &Path,
+    cached_pyproject: Option<&str>,
+    overrides: &PytestOverrides,
+    use_persistent_cache: bool,
+) -> Result<Vec<TestFile>, String> {
+    let ignored_cache_keys = cache_file
         .strip_prefix(root)
         .ok()
         .map(normalize_rel_path)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(|key| {
+            let mut graph = key.clone();
+            graph.push_str(".changed-graph");
+            vec![key, graph]
+        })
+        .unwrap_or_default();
 
-    let changed_files = collect_git_changed_files(root, base_ref, ignored_cache_key.as_deref())?;
+    let changed_files = collect_git_changed_files(root, base_ref, &ignored_cache_keys)?;
     if changed_files.is_empty() {
         return Ok(Vec::new());
     }
@@ -157,6 +674,7 @@ pub fn discover_changed_tests_with_overrides(
         conftest_dir: Option<String>,
     }
 
+    #[derive(Clone)]
     struct TestMetadata {
         is_serial: bool,
         test_nodes: BTreeSet<String>,
@@ -169,6 +687,14 @@ pub fn discover_changed_tests_with_overrides(
     let mut conftest_meta_by_dir: HashMap<String, ConftestMetadata> = HashMap::new();
     let mut candidates: Vec<PyCandidate> = Vec::new();
     let mut candidate_keys: HashSet<String> = HashSet::new();
+    let graph_cache_path = changed_graph_cache_path(cache_file);
+    let cached_graph = if use_persistent_cache {
+        load_changed_graph_cache(&graph_cache_path)
+            .map(|cache| cache.files)
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
 
     let data_matcher = ChangedDataMatcher::from_changed_files(&changed_files);
     let mut data_direct_matches: Vec<Vec<usize>> = vec![Vec::new(); data_matcher.len()];
@@ -223,34 +749,129 @@ pub fn discover_changed_tests_with_overrides(
         }
     }
 
-    // Phase 1: single repo-wide pass reads every `.py` file once to extract import targets,
-    // fuse `conftest.py` metadata, fuse test metadata for in-scope test files, and match
-    // changed data files in O(|src|) time via grouped/indexed lookup.
+    // Phase 1: single repo-wide pass. Files whose (size, mtime) match the persistent
+    // graph cache reuse their imports/test/conftest metadata without re-reading or
+    // re-lexing; new/modified files are parsed and written back. Data-file matching still
+    // reads source when non-Python files changed, but reuses cached parse metadata.
+    let cached_graph_ref = &cached_graph;
     let analyzed = map_maybe_parallel(&candidates, PARALLEL_READ_THRESHOLD, |cand| {
-        let src = read_python_source(&cand.path)?;
-        let (import_targets, test_meta) = if cand.is_test_in_scope {
-            let pattern_serial = serial_patterns
+        let stamp = file_stamp(&cand.path);
+        let cached = stamp.and_then(|(size, mtime_ns)| {
+            cached_graph_ref
+                .get(&cand.key)
+                .filter(|entry| entry.size == size && entry.mtime_ns == mtime_ns)
+        });
+        let pattern_serial = cand.is_test_in_scope
+            && serial_patterns
                 .iter()
                 .any(|pat| wildcard_match(pat, &cand.key));
-            let analysis = analyze_python_source(&src, &cand.key, pattern_serial);
-            (
-                analysis.import_targets,
-                Some(TestMetadata {
-                    is_serial: analysis.is_serial,
-                    test_nodes: analysis.test_nodes,
-                    split_safe: analysis.split_safe,
-                }),
-            )
-        } else {
-            (extract_import_targets(&src, &cand.key), None)
-        };
-        let conftest_meta = cand.conftest_dir.as_ref().map(|_| analyze_conftest(&src));
+        let cached_imports = cached.map(|entry| entry.imports.clone());
+        let cached_test_meta = cached.and_then(|entry| entry.test_meta.clone());
+        let cached_conftest_meta = cached.and_then(|entry| entry.conftest_meta.clone());
+
+        let needs_imports = cached_imports.is_none();
+        let needs_test_meta = cand.is_test_in_scope && cached_test_meta.is_none();
+        let needs_conftest_meta = cand.conftest_dir.is_some() && cached_conftest_meta.is_none();
+        let needs_source =
+            needs_imports || needs_test_meta || needs_conftest_meta || !data_matcher.is_empty();
 
         let mut direct_hits = Vec::new();
         let mut dir_hits = Vec::new();
-        if !data_matcher.is_empty() {
-            data_matcher.match_source(&src, &mut direct_hits, &mut dir_hits);
+        let parsed = if needs_source {
+            let src = read_python_source(&cand.path)?;
+            let mut import_targets = None;
+            let mut test_meta_parsed = None;
+            let mut conftest_meta = None;
+            if needs_imports || needs_test_meta {
+                if cand.is_test_in_scope {
+                    let analysis = analyze_python_source(&src, &cand.key, false);
+                    import_targets = Some(analysis.import_targets);
+                    test_meta_parsed = Some(TestMetadata {
+                        is_serial: analysis.is_serial,
+                        test_nodes: analysis.test_nodes,
+                        split_safe: analysis.split_safe,
+                    });
+                } else if needs_imports {
+                    import_targets = Some(extract_import_targets(&src, &cand.key));
+                }
+            }
+            if needs_conftest_meta {
+                conftest_meta = Some(analyze_conftest(&src));
+            }
+            if !data_matcher.is_empty() {
+                data_matcher.match_source(&src, &mut direct_hits, &mut dir_hits);
+            }
+            (import_targets, test_meta_parsed, conftest_meta)
+        } else {
+            (None, None, None)
+        };
+
+        let (import_targets, raw_test_meta, mut conftest_meta) = match parsed {
+            (Some(imports), Some(test_meta), conftest_meta) => {
+                (imports, Some(test_meta), conftest_meta)
+            }
+            (Some(imports), None, conftest_meta) => {
+                let test_meta = if cand.is_test_in_scope {
+                    cached_test_meta.map(|meta| TestMetadata {
+                        is_serial: meta.is_serial,
+                        test_nodes: meta.test_nodes,
+                        split_safe: meta.split_safe,
+                    })
+                } else {
+                    None
+                };
+                (imports, test_meta, conftest_meta)
+            }
+            (None, Some(test_meta), conftest_meta) => {
+                let imports = cached_imports.unwrap_or_default();
+                (imports, Some(test_meta), conftest_meta)
+            }
+            (None, None, conftest_meta) => {
+                let imports = cached_imports.unwrap_or_default();
+                let test_meta = if cand.is_test_in_scope {
+                    cached_test_meta.map(|meta| TestMetadata {
+                        is_serial: meta.is_serial,
+                        test_nodes: meta.test_nodes,
+                        split_safe: meta.split_safe,
+                    })
+                } else {
+                    None
+                };
+                (imports, test_meta, conftest_meta)
+            }
+        };
+        if conftest_meta.is_none() {
+            conftest_meta = cached_conftest_meta.map(|meta| ConftestMetadata {
+                blocks_splitting: meta.blocks_splitting,
+                collect_ignore: meta.collect_ignore,
+                collect_ignore_glob: meta.collect_ignore_glob,
+            });
         }
+        let test_meta = if cand.is_test_in_scope && pattern_serial {
+            Some(TestMetadata {
+                is_serial: true,
+                test_nodes: BTreeSet::new(),
+                split_safe: false,
+            })
+        } else {
+            raw_test_meta.clone()
+        };
+
+        let cache_entry = stamp.map(|(size, mtime_ns)| ChangedGraphFileEntry {
+            size,
+            mtime_ns,
+            imports: import_targets.clone(),
+            test_meta: raw_test_meta.as_ref().map(|meta| CachedTestMeta {
+                is_serial: meta.is_serial,
+                test_nodes: meta.test_nodes.clone(),
+                split_safe: meta.split_safe,
+            }),
+            conftest_meta: conftest_meta.as_ref().map(|meta| CachedConftestMeta {
+                blocks_splitting: meta.blocks_splitting,
+                collect_ignore: meta.collect_ignore.clone(),
+                collect_ignore_glob: meta.collect_ignore_glob.clone(),
+            }),
+        });
 
         Ok::<_, String>((
             import_targets,
@@ -258,15 +879,20 @@ pub fn discover_changed_tests_with_overrides(
             conftest_meta,
             direct_hits,
             dir_hits,
+            cache_entry,
         ))
     });
 
     let mut all_test_ids: Vec<usize> = Vec::new();
-    let mut test_files: HashMap<usize, (TestMetadata, Rc<BTreeSet<String>>)> = HashMap::new();
-    let mut module_imports: HashMap<String, (u8, Rc<BTreeSet<String>>)> = HashMap::new();
+    let mut test_files: HashMap<usize, (TestMetadata, Arc<BTreeSet<String>>)> = HashMap::new();
+    let mut module_imports: HashMap<String, (u8, Arc<BTreeSet<String>>)> = HashMap::new();
+    let mut graph_cache_entries: BTreeMap<String, ChangedGraphFileEntry> = BTreeMap::new();
     for (cand, entry) in candidates.into_iter().zip(analyzed) {
-        let (import_targets, test_meta, conftest_meta, direct_hits, dir_hits) = entry?;
-        let imports_rc = Rc::new(import_targets);
+        let (import_targets, test_meta, conftest_meta, direct_hits, dir_hits, cache_entry) = entry?;
+        if let Some(cache_entry) = cache_entry {
+            graph_cache_entries.insert(cand.key.clone(), cache_entry);
+        }
+        let imports_rc = Arc::new(import_targets);
         let mod_rank = module_precedence(&cand.key);
         let canonical_mod = ModulePath::from_file_key(&cand.key).map(|m| m.canonical());
         let file_id = interner.intern(cand.key);
@@ -288,11 +914,11 @@ pub fn discover_changed_tests_with_overrides(
                 Some((existing_rank, existing_rc)) => {
                     if mod_rank < *existing_rank {
                         *existing_rank = mod_rank;
-                        *existing_rc = Rc::clone(&imports_rc);
+                        *existing_rc = Arc::clone(&imports_rc);
                     }
                 }
                 None => {
-                    module_imports.insert(canonical, (mod_rank, Rc::clone(&imports_rc)));
+                    module_imports.insert(canonical, (mod_rank, Arc::clone(&imports_rc)));
                 }
             }
         }
@@ -312,6 +938,11 @@ pub fn discover_changed_tests_with_overrides(
             }
         }
     }
+
+    if use_persistent_cache {
+        let _ = save_changed_graph_cache(&graph_cache_path, &graph_cache_entries);
+    }
+    drop(cached_graph);
 
     let mut extra_affected_ids: Vec<usize> = Vec::new();
     for idx in 0..data_matcher.len() {
@@ -376,7 +1007,7 @@ pub fn discover_changed_tests_with_overrides(
         let split_safe = meta.split_safe && !has_ancestor_in(key, &blocked_conftest_dirs);
         let (affinity_imports, gui_imports) =
             expand_affinity_and_gui_imports(&import_targets, |target| {
-                module_imports.get(target).map(|(_, rc)| Rc::clone(rc))
+                module_imports.get(target).map(|(_, rc)| Arc::clone(rc))
             });
         results.push(TestFile {
             key: key.to_string(),
@@ -393,20 +1024,26 @@ pub fn discover_changed_tests_with_overrides(
     Ok(results)
 }
 
-/// Precedence rank matching `LocalModuleResolver`:
-/// `root/<mod>.py` (0) < `root/<pkg>/...` (1) < `root/src/<mod>.py` (2) < `root/src/<pkg>/...` (3).
+/// Precedence rank matching `LocalModuleResolver::probe_in_base`, where `<mod>.py`
+/// strictly beats `<mod>/__init__.py` within the same `root`/`src` tier:
+/// `root/<mod>.py` (0) < `root/<pkg>.py` (1) < `root/<pkg>/__init__.py` (2)
+/// < `root/src/<mod>.py` (3) < `root/src/<pkg>.py` (4) < `root/src/<pkg>/__init__.py` (5).
 fn module_precedence(key: &str) -> u8 {
-    if let Some(rest) = key.strip_prefix("src/") {
-        if rest.contains('/') {
-            3
-        } else {
+    let (in_src, rest) = match key.strip_prefix("src/") {
+        Some(rest) => (true, rest),
+        None => (false, key),
+    };
+    let tier_base = if in_src { 3 } else { 0 };
+    let rank_within_tier = if rest.contains('/') {
+        if rest.ends_with("/__init__.py") {
             2
+        } else {
+            1
         }
-    } else if key.contains('/') {
-        1
     } else {
         0
-    }
+    };
+    tier_base + rank_within_tier
 }
 
 /// Propagate changed files through the interned reverse dotted-import graph and select affected test IDs.
@@ -510,7 +1147,7 @@ pub(crate) fn validate_base_ref(base: &str) -> Result<(), String> {
 fn collect_git_changed_files(
     root: &Path,
     base_ref: Option<&str>,
-    ignored_cache_key: Option<&str>,
+    ignored_cache_keys: &[String],
 ) -> Result<BTreeSet<String>, String> {
     if let Some(base) = base_ref {
         validate_base_ref(base)?;
@@ -541,13 +1178,13 @@ fn collect_git_changed_files(
     parse_porcelain_z(
         &status_stdout,
         &repo_prefix,
-        ignored_cache_key,
+        ignored_cache_keys,
         &mut changed,
     );
 
     // Committed changes since base_ref, if provided (--no-renames reports both old & new paths).
     if let Some(stdout) = diff_stdout {
-        parse_nul_paths(&stdout, &repo_prefix, ignored_cache_key, &mut changed);
+        parse_nul_paths(&stdout, &repo_prefix, ignored_cache_keys, &mut changed);
     }
 
     Ok(changed)
@@ -605,7 +1242,7 @@ fn git_diff_output(root: &Path, base: &str) -> Result<Vec<u8>, String> {
 fn parse_porcelain_z(
     stdout: &[u8],
     repo_prefix: &str,
-    ignored_cache_key: Option<&str>,
+    ignored_cache_keys: &[String],
     out: &mut BTreeSet<String>,
 ) {
     let mut entries = stdout.split(|&b| b == 0);
@@ -616,7 +1253,7 @@ fn parse_porcelain_z(
         let x = entry[0];
         let y = entry[1];
         let path = String::from_utf8_lossy(&entry[3..]).replace('\\', "/");
-        insert_if_relevant(&path, repo_prefix, ignored_cache_key, out);
+        insert_if_relevant(&path, repo_prefix, ignored_cache_keys, out);
 
         // In `git status --porcelain -z`, rename ('R') and copy ('C') records are followed
         // by a second NUL-terminated path containing the original path.
@@ -624,7 +1261,7 @@ fn parse_porcelain_z(
             if let Some(orig) = entries.next() {
                 if !orig.is_empty() {
                     let orig_path = String::from_utf8_lossy(orig).replace('\\', "/");
-                    insert_if_relevant(&orig_path, repo_prefix, ignored_cache_key, out);
+                    insert_if_relevant(&orig_path, repo_prefix, ignored_cache_keys, out);
                 }
             }
         }
@@ -634,7 +1271,7 @@ fn parse_porcelain_z(
 fn parse_nul_paths(
     stdout: &[u8],
     repo_prefix: &str,
-    ignored_cache_key: Option<&str>,
+    ignored_cache_keys: &[String],
     out: &mut BTreeSet<String>,
 ) {
     for entry in stdout.split(|&b| b == 0) {
@@ -642,20 +1279,20 @@ fn parse_nul_paths(
             continue;
         }
         let path = String::from_utf8_lossy(entry).replace('\\', "/");
-        insert_if_relevant(&path, repo_prefix, ignored_cache_key, out);
+        insert_if_relevant(&path, repo_prefix, ignored_cache_keys, out);
     }
 }
 
 fn insert_if_relevant(
     git_path: &str,
     repo_prefix: &str,
-    ignored_cache_key: Option<&str>,
+    ignored_cache_keys: &[String],
     out: &mut BTreeSet<String>,
 ) {
     let Some(rel) = strip_repo_prefix(git_path, repo_prefix) else {
         return;
     };
-    if !rel.is_empty() && !is_ignored_changed_file(rel, ignored_cache_key) {
+    if !rel.is_empty() && !is_ignored_changed_file(rel, ignored_cache_keys) {
         out.insert(rel.to_string());
     }
 }
@@ -668,10 +1305,10 @@ fn strip_repo_prefix<'a>(git_path: &'a str, repo_prefix: &str) -> Option<&'a str
     }
 }
 
-fn is_ignored_changed_file(path: &str, ignored_cache_key: Option<&str>) -> bool {
+fn is_ignored_changed_file(path: &str, ignored_cache_keys: &[String]) -> bool {
     path == ".fast-pytest-cache.json"
         || path.ends_with("/.fast-pytest-cache.json")
-        || ignored_cache_key.is_some_and(|key| path == key)
+        || ignored_cache_keys.iter().any(|key| path == key)
 }
 
 /// Generic directory names excluded from parent-directory fallback matching for non-Python files.
@@ -696,6 +1333,8 @@ struct ChangedDataMatcher {
     count: usize,
     has_direct_match: Vec<AtomicBool>,
     ext_groups: Vec<ExtGroup>,
+    /// Trie over present-extension suffixes for a single scan per source file.
+    ext_trie: Vec<ExtTrieNode>,
     extensionless: Vec<ExtensionlessEntry>,
     global_word_prefixes: HashMap<String, Vec<(usize, usize)>>,
     min_global_prefix_len: usize,
@@ -705,6 +1344,11 @@ struct ChangedDataMatcher {
     min_dir_len: usize,
     max_dir_len: usize,
     fallback_dir_ids: Vec<usize>,
+}
+
+struct ExtTrieNode {
+    children: Vec<(u8, usize)>,
+    group: Option<usize>,
 }
 
 struct ExtGroup {
@@ -868,11 +1512,13 @@ impl ChangedDataMatcher {
         }
 
         let has_direct_match = (0..count).map(|_| AtomicBool::new(false)).collect();
+        let ext_trie = build_ext_trie(&ext_groups);
 
         Self {
             count,
             has_direct_match,
             ext_groups,
+            ext_trie,
             extensionless,
             global_word_prefixes,
             min_global_prefix_len,
@@ -930,45 +1576,77 @@ impl ChangedDataMatcher {
     }
 
     fn match_source(&self, src: &str, direct_hits: &mut Vec<usize>, dir_hits: &mut Vec<usize>) {
+        MATCH_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            self.match_source_with_scratch(src, &mut scratch, direct_hits, dir_hits);
+        });
+    }
+
+    fn match_source_with_scratch(
+        &self,
+        src: &str,
+        scratch: &mut MatchScratch,
+        direct_hits: &mut Vec<usize>,
+        dir_hits: &mut Vec<usize>,
+    ) {
         let bytes = src.as_bytes();
-        let mut ext_present = vec![false; self.ext_groups.len()];
+        scratch.ext_present.clear();
+        scratch.ext_present.resize(self.ext_groups.len(), false);
         let mut any_ext_present = false;
         let mut need_global_prefix_scan = false;
 
-        // 1. Extension-grouped direct matches (only scan extensions present in `src`).
-        for (i, group) in self.ext_groups.iter().enumerate() {
-            let Some(first_pos) = src.find(group.ext.as_str()) else {
+        // 1. Single pass over source dot positions via the extension trie: mark every
+        //    extension group present in `src` and record direct stem matches.
+        for dot in 0..bytes.len() {
+            if bytes[dot] != b'.' {
                 continue;
-            };
-            ext_present[i] = true;
-            any_ext_present = true;
-
-            if !group.stem_to_ids.is_empty() {
-                let mut offset = first_pos;
-                while let Some(rel) = src[offset..].find(group.ext.as_str()) {
-                    let ext_start = offset + rel;
-                    let ext_end = ext_start + group.ext.len();
-                    let end_ok = ext_end == bytes.len()
-                        || !(is_filename_word_byte(bytes[ext_end]) || bytes[ext_end] == b'.');
-                    if end_ok {
-                        let mut s = ext_start;
-                        while s > 0 && is_filename_word_byte(bytes[s - 1]) {
-                            s -= 1;
-                        }
-                        let stem_len = ext_start - s;
-                        if stem_len >= group.min_stem_len && stem_len <= group.max_stem_len {
-                            if let Some(ids) = group.stem_to_ids.get(&src[s..ext_start]) {
-                                for &idx in ids {
-                                    self.mark_direct(idx, direct_hits);
-                                }
+            }
+            let mut node = 0usize;
+            for (offset, &b) in bytes[dot..].iter().enumerate() {
+                let Some((_, child)) = self.ext_trie[node]
+                    .children
+                    .iter()
+                    .find(|(edge, _)| *edge == b)
+                else {
+                    break;
+                };
+                node = *child;
+                let Some(group_idx) = self.ext_trie[node].group else {
+                    continue;
+                };
+                let group = &self.ext_groups[group_idx];
+                scratch.ext_present[group_idx] = true;
+                any_ext_present = true;
+                if group.stem_to_ids.is_empty() {
+                    continue;
+                }
+                let ext_start = dot;
+                let ext_end = ext_start + group.ext.len();
+                debug_assert_eq!(ext_end - dot, offset + 1);
+                let end_ok = ext_end == bytes.len()
+                    || !(is_filename_word_byte(bytes[ext_end]) || bytes[ext_end] == b'.');
+                if end_ok {
+                    let mut s = ext_start;
+                    while s > 0 && is_filename_word_byte(bytes[s - 1]) {
+                        s -= 1;
+                    }
+                    let stem_len = ext_start - s;
+                    if stem_len >= group.min_stem_len && stem_len <= group.max_stem_len {
+                        if let Some(ids) = group.stem_to_ids.get(&src[s..ext_start]) {
+                            for &idx in ids {
+                                self.mark_direct(idx, direct_hits);
                             }
                         }
                     }
-                    // `ext` starts with ASCII '.', so advancing by 1 byte preserves UTF-8 boundaries.
-                    offset = ext_start + 1;
                 }
             }
+        }
 
+        // 1b. Direct fallback matches and template prefixes for extensions present in `src`.
+        for (i, group) in self.ext_groups.iter().enumerate() {
+            if !scratch.ext_present[i] {
+                continue;
+            }
             for (idx, file_name) in &group.fallback_direct {
                 if contains_filename_token(src, file_name) {
                     self.mark_direct(*idx, direct_hits);
@@ -1010,7 +1688,7 @@ impl ChangedDataMatcher {
                 if len >= self.min_global_prefix_len && len <= self.max_global_prefix_len {
                     if let Some(entries) = self.global_word_prefixes.get(&src[s..end]) {
                         for &(idx, ext_idx) in entries {
-                            if ext_present[ext_idx] {
+                            if scratch.ext_present[ext_idx] {
                                 self.mark_direct(idx, direct_hits);
                             }
                         }
@@ -1041,26 +1719,29 @@ impl ChangedDataMatcher {
         }
 
         let mut use_linear_scan = false;
-        let mut candidate_dirs_small: Vec<usize> = Vec::new();
+        scratch.candidate_dirs_small.clear();
         if has_dir_scan {
             if self.dir_groups.len() > LINEAR_SCAN_THRESHOLD {
                 use_linear_scan = true;
             } else {
-                candidate_dirs_small.extend(0..self.dir_groups.len());
+                for dir_id in 0..self.dir_groups.len() {
+                    scratch.candidate_dirs_small.push(dir_id);
+                }
             }
         } else {
             // Only consider directories linked to extensions actually present in `src`.
             for (i, group) in self.ext_groups.iter().enumerate() {
-                if !ext_present[i] {
+                if !scratch.ext_present[i] {
                     continue;
                 }
-                if candidate_dirs_small.len() + group.dir_ids.len() > LINEAR_SCAN_THRESHOLD {
+                if scratch.candidate_dirs_small.len() + group.dir_ids.len() > LINEAR_SCAN_THRESHOLD
+                {
                     use_linear_scan = true;
                     break;
                 }
                 for &dir_id in &group.dir_ids {
-                    if !candidate_dirs_small.contains(&dir_id) {
-                        candidate_dirs_small.push(dir_id);
+                    if !scratch.candidate_dirs_small.contains(&dir_id) {
+                        scratch.candidate_dirs_small.push(dir_id);
                     }
                 }
             }
@@ -1068,7 +1749,7 @@ impl ChangedDataMatcher {
 
         if use_linear_scan {
             if !self.dir_name_to_id.is_empty() {
-                let mut matched_dirs: HashSet<usize> = HashSet::new();
+                scratch.matched_dirs.clear();
                 let mut seg_start: Option<usize> = None;
                 for (i, &b) in bytes.iter().enumerate() {
                     if matches!(b, b'\'' | b'"' | b'/' | b'\\') {
@@ -1076,11 +1757,11 @@ impl ChangedDataMatcher {
                             let len = i - start;
                             if len >= self.min_dir_len && len <= self.max_dir_len {
                                 if let Some(&dir_id) = self.dir_name_to_id.get(&bytes[start..i]) {
-                                    if matched_dirs.insert(dir_id) {
+                                    if scratch.matched_dirs.insert(dir_id) {
                                         self.emit_dir_hits(
                                             dir_id,
                                             has_dir_scan,
-                                            &ext_present,
+                                            &scratch.ext_present,
                                             dir_hits,
                                         );
                                     }
@@ -1092,22 +1773,61 @@ impl ChangedDataMatcher {
                 }
             }
             for &dir_id in &self.fallback_dir_ids {
-                if self.dir_group_has_open_member(dir_id, has_dir_scan, &ext_present)
+                if self.dir_group_has_open_member(dir_id, has_dir_scan, &scratch.ext_present)
                     && contains_dir_token(src, &self.dir_groups[dir_id].name)
                 {
-                    self.emit_dir_hits(dir_id, has_dir_scan, &ext_present, dir_hits);
+                    self.emit_dir_hits(dir_id, has_dir_scan, &scratch.ext_present, dir_hits);
                 }
             }
         } else {
-            for dir_id in candidate_dirs_small {
-                if self.dir_group_has_open_member(dir_id, has_dir_scan, &ext_present)
+            for &dir_id in &scratch.candidate_dirs_small {
+                if self.dir_group_has_open_member(dir_id, has_dir_scan, &scratch.ext_present)
                     && contains_dir_token(src, &self.dir_groups[dir_id].name)
                 {
-                    self.emit_dir_hits(dir_id, has_dir_scan, &ext_present, dir_hits);
+                    self.emit_dir_hits(dir_id, has_dir_scan, &scratch.ext_present, dir_hits);
                 }
             }
         }
     }
+}
+
+#[derive(Default)]
+struct MatchScratch {
+    ext_present: Vec<bool>,
+    candidate_dirs_small: Vec<usize>,
+    matched_dirs: HashSet<usize>,
+}
+
+thread_local! {
+    static MATCH_SCRATCH: RefCell<MatchScratch> = RefCell::new(MatchScratch::default());
+}
+
+fn build_ext_trie(ext_groups: &[ExtGroup]) -> Vec<ExtTrieNode> {
+    let mut trie = vec![ExtTrieNode {
+        children: Vec::new(),
+        group: None,
+    }];
+    for (group_idx, group) in ext_groups.iter().enumerate() {
+        let mut node = 0usize;
+        for &b in group.ext.as_bytes() {
+            let child = if let Some(&(_, child)) =
+                trie[node].children.iter().find(|(edge, _)| *edge == b)
+            {
+                child
+            } else {
+                let child = trie.len();
+                trie.push(ExtTrieNode {
+                    children: Vec::new(),
+                    group: None,
+                });
+                trie[node].children.push((b, child));
+                child
+            };
+            node = child;
+        }
+        trie[node].group = Some(group_idx);
+    }
+    trie
 }
 
 /// Precomputed match patterns for a changed non-Python data/fixture/reference file
@@ -1424,7 +2144,7 @@ mod tests {
             "?? backend/.fast-pytest-cache.json\0",
         );
         let mut out = BTreeSet::new();
-        parse_porcelain_z(raw.as_bytes(), "backend/", None, &mut out);
+        parse_porcelain_z(raw.as_bytes(), "backend/", &[], &mut out);
 
         assert_eq!(
             out,
@@ -1469,7 +2189,7 @@ mod tests {
         // 3. Unrelated change outside backend/
         fs::write(repo_root.join("frontend/index.ts"), "export const v = 2;\n").unwrap();
 
-        let changed = collect_git_changed_files(&backend, None, None).unwrap();
+        let changed = collect_git_changed_files(&backend, None, &[]).unwrap();
         assert_eq!(
             changed,
             BTreeSet::from([
@@ -1728,7 +2448,7 @@ mod tests {
         let err = collect_git_changed_files(
             &std::env::temp_dir(),
             Some("--output=/tmp/should-not-run"),
-            None,
+            &[],
         )
         .unwrap_err();
         assert!(
@@ -1756,7 +2476,7 @@ mod tests {
         run_test_git(&repo_root, &["add", "."]);
         run_test_git(&repo_root, &["commit", "-q", "-m", "head change"]);
 
-        let changed = collect_git_changed_files(&repo_root, Some("base-tag"), None).unwrap();
+        let changed = collect_git_changed_files(&repo_root, Some("base-tag"), &[]).unwrap();
         assert_eq!(changed, BTreeSet::from(["src/a.py".to_string()]));
     }
 
@@ -1921,6 +2641,53 @@ mod tests {
         assert!(
             err.contains("failed to read") && err.contains("conftest.py"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn module_precedence_should_prefer_module_file_over_package_init() {
+        // Matches `LocalModuleResolver::probe_in_base`: `<mod>.py` wins over
+        // `<mod>/__init__.py` deterministically in both root and `src/` tiers.
+        assert!(module_precedence("pkg/sub.py") < module_precedence("pkg/sub/__init__.py"));
+        assert!(module_precedence("src/pkg/sub.py") < module_precedence("src/pkg/sub/__init__.py"));
+        // Root tier still takes precedence over `src/`.
+        assert!(module_precedence("pkg/sub/__init__.py") < module_precedence("src/pkg/sub.py"));
+        // Top-level module beats root package `__init__.py`.
+        assert!(module_precedence("pkg.py") < module_precedence("pkg/__init__.py"));
+    }
+
+    #[test]
+    fn discover_changed_tests_should_prefer_module_file_over_package_init_for_imports() {
+        let repo = crate::process::TempDir::create().expect("create temp repo");
+        let repo_root = repo.path().to_path_buf();
+
+        run_test_git(&repo_root, &["init", "-q"]);
+        run_test_git(&repo_root, &["config", "user.name", "Test User"]);
+        run_test_git(&repo_root, &["config", "user.email", "test@example.com"]);
+
+        fs::create_dir_all(repo_root.join("pkg/sub")).unwrap();
+        fs::create_dir_all(repo_root.join("tests")).unwrap();
+        fs::write(repo_root.join("pkg/__init__.py"), "").unwrap();
+        fs::write(repo_root.join("pkg/sub.py"), "import openpyxl\n").unwrap();
+        fs::write(repo_root.join("pkg/sub/__init__.py"), "import tkinter\n").unwrap();
+        fs::write(
+            repo_root.join("tests/test_sub.py"),
+            "import pkg.sub\ndef test_a(): pass\n",
+        )
+        .unwrap();
+        run_test_git(&repo_root, &["add", "."]);
+        run_test_git(&repo_root, &["commit", "-q", "-m", "init"]);
+
+        fs::write(repo_root.join("pkg/sub.py"), "import openpyxl\n# touch\n").unwrap();
+
+        let cache_file = repo_root.join(".fast-pytest-cache.json");
+        let tests = discover_changed_tests(&repo_root, &[], &[], None, &cache_file)
+            .expect("discover changed tests");
+        assert_eq!(tests.len(), 1);
+        assert!(tests[0].affinity_imports.contains("openpyxl"));
+        assert!(
+            !tests[0].gui_imports.contains("tkinter"),
+            "`pkg/sub.py` must shadow `pkg/sub/__init__.py` in the import graph"
         );
     }
 

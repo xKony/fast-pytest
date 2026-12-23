@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::gui::classify_gui_module;
 
@@ -264,7 +264,7 @@ pub(crate) fn expand_affinity_imports<F>(
     lookup_local: F,
 ) -> BTreeSet<String>
 where
-    F: FnMut(&str) -> Option<Rc<BTreeSet<String>>>,
+    F: FnMut(&str) -> Option<Arc<BTreeSet<String>>>,
 {
     expand_affinity_and_gui_imports(direct_targets, lookup_local).0
 }
@@ -279,7 +279,7 @@ pub(crate) fn expand_affinity_and_gui_imports<F>(
     mut lookup_local: F,
 ) -> (BTreeSet<String>, BTreeSet<String>)
 where
-    F: FnMut(&str) -> Option<Rc<BTreeSet<String>>>,
+    F: FnMut(&str) -> Option<Arc<BTreeSet<String>>>,
 {
     let mut affinity = affinity_imports_from_targets(direct_targets);
     let mut gui_imports = BTreeSet::new();
@@ -291,7 +291,7 @@ where
         }
     }
     let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut queue: std::collections::VecDeque<(Rc<BTreeSet<String>>, usize)> =
+    let mut queue: std::collections::VecDeque<(Arc<BTreeSet<String>>, usize)> =
         std::collections::VecDeque::new();
 
     enqueue_local_targets(
@@ -325,10 +325,10 @@ fn enqueue_local_targets<F>(
     visited: &mut std::collections::HashSet<String>,
     affinity: &mut BTreeSet<String>,
     gui_imports: &mut BTreeSet<String>,
-    queue: &mut std::collections::VecDeque<(Rc<BTreeSet<String>>, usize)>,
+    queue: &mut std::collections::VecDeque<(Arc<BTreeSet<String>>, usize)>,
     lookup_local: &mut F,
 ) where
-    F: FnMut(&str) -> Option<Rc<BTreeSet<String>>>,
+    F: FnMut(&str) -> Option<Arc<BTreeSet<String>>>,
 {
     let mut resolved_prefixes: Vec<&str> = Vec::new();
     for target in targets.iter().rev() {
@@ -835,11 +835,11 @@ def f(): pass
 
     #[test]
     fn expand_affinity_imports_should_propagate_transitively_and_shadow_parent_init() {
-        let mut graph: std::collections::HashMap<&str, Rc<BTreeSet<String>>> =
+        let mut graph: std::collections::HashMap<&str, Arc<BTreeSet<String>>> =
             std::collections::HashMap::new();
         graph.insert(
             "bizapp",
-            Rc::new(
+            Arc::new(
                 ["pandas".to_string(), "polars".to_string()]
                     .into_iter()
                     .collect(),
@@ -847,7 +847,7 @@ def f(): pass
         );
         graph.insert(
             "bizapp.excel_verifier",
-            Rc::new(
+            Arc::new(
                 ["bizapp.io_helpers".to_string(), "pathlib".to_string()]
                     .into_iter()
                     .collect(),
@@ -855,7 +855,7 @@ def f(): pass
         );
         graph.insert(
             "bizapp.io_helpers",
-            Rc::new(
+            Arc::new(
                 ["openpyxl".to_string(), "bizapp.excel_verifier".to_string()]
                     .into_iter()
                     .collect(),
@@ -863,7 +863,7 @@ def f(): pass
         );
         graph.insert(
             "bizapp.rules",
-            Rc::new(["math".to_string()].into_iter().collect()),
+            Arc::new(["math".to_string()].into_iter().collect()),
         );
 
         let verifier_targets: BTreeSet<String> = [
@@ -874,7 +874,7 @@ def f(): pass
         .into_iter()
         .collect();
         let verifier_affinity =
-            expand_affinity_imports(&verifier_targets, |m| graph.get(m).map(Rc::clone));
+            expand_affinity_imports(&verifier_targets, |m| graph.get(m).map(Arc::clone));
         assert!(verifier_affinity.contains("bizapp"));
         assert!(verifier_affinity.contains("openpyxl"));
         assert!(!verifier_affinity.contains("pandas"));
@@ -884,7 +884,7 @@ def f(): pass
             .into_iter()
             .collect();
         let rules_affinity =
-            expand_affinity_imports(&rules_targets, |m| graph.get(m).map(Rc::clone));
+            expand_affinity_imports(&rules_targets, |m| graph.get(m).map(Arc::clone));
         assert!(rules_affinity.contains("bizapp"));
         assert!(!rules_affinity.contains("openpyxl"));
         assert!(!rules_affinity.contains("pandas"));
@@ -892,19 +892,19 @@ def f(): pass
 
     #[test]
     fn expand_affinity_imports_should_not_relookup_visited_nodes_in_diamond_graph() {
-        let mut graph: std::collections::HashMap<&str, Rc<BTreeSet<String>>> =
+        let mut graph: std::collections::HashMap<&str, Arc<BTreeSet<String>>> =
             std::collections::HashMap::new();
         graph.insert(
             "pkg",
-            Rc::new(["unwanted_parent".to_string()].into_iter().collect()),
+            Arc::new(["unwanted_parent".to_string()].into_iter().collect()),
         );
         graph.insert(
             "pkg.a",
-            Rc::new(["pkg.shared".to_string()].into_iter().collect()),
+            Arc::new(["pkg.shared".to_string()].into_iter().collect()),
         );
         graph.insert(
             "pkg.b",
-            Rc::new(
+            Arc::new(
                 ["pkg".to_string(), "pkg.shared".to_string()]
                     .into_iter()
                     .collect(),
@@ -912,7 +912,7 @@ def f(): pass
         );
         graph.insert(
             "pkg.shared",
-            Rc::new(["polars".to_string()].into_iter().collect()),
+            Arc::new(["polars".to_string()].into_iter().collect()),
         );
 
         let mut lookups: std::collections::HashMap<String, usize> =
@@ -922,7 +922,7 @@ def f(): pass
             .collect();
         let affinity = expand_affinity_imports(&direct, |m| {
             *lookups.entry(m.to_string()).or_default() += 1;
-            graph.get(m).map(Rc::clone)
+            graph.get(m).map(Arc::clone)
         });
         assert!(affinity.contains("polars"));
         assert!(!affinity.contains("unwanted_parent"));
@@ -931,30 +931,30 @@ def f(): pass
 
     #[test]
     fn expand_affinity_imports_should_respect_max_depth() {
-        let mut graph: std::collections::HashMap<&str, Rc<BTreeSet<String>>> =
+        let mut graph: std::collections::HashMap<&str, Arc<BTreeSet<String>>> =
             std::collections::HashMap::new();
-        graph.insert("m0", Rc::new(["m1".to_string()].into_iter().collect()));
-        graph.insert("m1", Rc::new(["m2".to_string()].into_iter().collect()));
-        graph.insert("m2", Rc::new(["m3".to_string()].into_iter().collect()));
-        graph.insert("m3", Rc::new(["m4".to_string()].into_iter().collect()));
+        graph.insert("m0", Arc::new(["m1".to_string()].into_iter().collect()));
+        graph.insert("m1", Arc::new(["m2".to_string()].into_iter().collect()));
+        graph.insert("m2", Arc::new(["m3".to_string()].into_iter().collect()));
+        graph.insert("m3", Arc::new(["m4".to_string()].into_iter().collect()));
         graph.insert(
             "m4",
-            Rc::new(["too_deep".to_string()].into_iter().collect()),
+            Arc::new(["too_deep".to_string()].into_iter().collect()),
         );
 
         let direct: BTreeSet<String> = ["m0".to_string()].into_iter().collect();
-        let affinity = expand_affinity_imports(&direct, |m| graph.get(m).map(Rc::clone));
+        let affinity = expand_affinity_imports(&direct, |m| graph.get(m).map(Arc::clone));
         assert!(affinity.contains("m4"));
         assert!(!affinity.contains("too_deep"));
     }
 
     #[test]
     fn expand_affinity_and_gui_imports_should_detect_direct_stdlib_and_transitive_gui() {
-        let mut graph: std::collections::HashMap<&str, Rc<BTreeSet<String>>> =
+        let mut graph: std::collections::HashMap<&str, Arc<BTreeSet<String>>> =
             std::collections::HashMap::new();
         graph.insert(
             "myapp.ui",
-            Rc::new(
+            Arc::new(
                 ["PySide6.QtWidgets".to_string(), "tkinter".to_string()]
                     .into_iter()
                     .collect(),
@@ -963,13 +963,13 @@ def f(): pass
 
         let direct_tk: BTreeSet<String> = ["tkinter.ttk".to_string()].into_iter().collect();
         let (aff_tk, gui_tk) =
-            expand_affinity_and_gui_imports(&direct_tk, |m| graph.get(m).map(Rc::clone));
+            expand_affinity_and_gui_imports(&direct_tk, |m| graph.get(m).map(Arc::clone));
         assert!(aff_tk.is_empty());
         assert!(gui_tk.contains("tkinter"));
 
         let direct_trans: BTreeSet<String> = ["myapp.ui".to_string()].into_iter().collect();
         let (aff_trans, gui_trans) =
-            expand_affinity_and_gui_imports(&direct_trans, |m| graph.get(m).map(Rc::clone));
+            expand_affinity_and_gui_imports(&direct_trans, |m| graph.get(m).map(Arc::clone));
         assert!(aff_trans.contains("PySide6"));
         assert!(!aff_trans.contains("tkinter"));
         assert!(gui_trans.contains("PySide6"));

@@ -299,13 +299,12 @@ fn choose_worker_count_internal<'a>(
     };
 
     let import_costs = cached_import_costs(cache);
-    let mut import_doc_freq: HashMap<&str, usize> = HashMap::new();
+    let mut import_doc_freq: BTreeMap<&str, usize> = BTreeMap::new();
     for t in &parallel_tests {
         for imp in &t.affinity_imports {
             *import_doc_freq.entry(imp.as_str()).or_insert(0) += 1;
         }
     }
-    let distinct_imports: HashSet<&str> = import_doc_freq.keys().copied().collect();
     let total_parallel_files = parallel_tests.len();
     let mut non_ubiq_total = 0usize;
     let mut non_ubiq_known = 0usize;
@@ -320,20 +319,21 @@ fn choose_worker_count_internal<'a>(
     let use_import_cost_model = if non_ubiq_total > 0 {
         non_ubiq_known > 0 && non_ubiq_known * 100 >= non_ubiq_total * MIN_IMPORT_COST_COVERAGE_PCT
     } else {
-        !distinct_imports.is_empty()
-            && distinct_imports
-                .iter()
-                .any(|imp| import_costs.contains_key(*imp))
+        import_doc_freq
+            .keys()
+            .any(|imp| import_costs.contains_key(*imp))
     };
 
     let max_workers = core_cap.min(max_work_units.max(1));
     let mut best_p = 1usize;
+    // Deterministic order (`BTreeMap` is sorted by import name) so floating-point
+    // summation is reproducible across processes.
+    let unique_import_secs: f64 = import_doc_freq
+        .keys()
+        .filter_map(|imp| import_costs.get(*imp))
+        .sum();
     let (mut best_time, mut best_collection_secs) = if use_import_cost_model {
         let base_collection = cached_base_collection(cache).unwrap_or(0.0);
-        let unique_import_secs: f64 = distinct_imports
-            .iter()
-            .filter_map(|imp| import_costs.get(*imp))
-            .sum();
         let initial_collection = unique_import_secs + base_collection;
         let p1_time = total_est + initial_collection + worker_startup;
         (p1_time, initial_collection)
@@ -353,10 +353,6 @@ fn choose_worker_count_internal<'a>(
 
     if use_import_cost_model {
         let base_collection = cached_base_collection(cache).unwrap_or(0.0);
-        let unique_import_secs: f64 = distinct_imports
-            .iter()
-            .filter_map(|imp| import_costs.get(*imp))
-            .sum();
         let spawn_base = cached_worker_startup(cache).unwrap_or(if is_windows {
             DEFAULT_WINDOWS_STARTUP_SECS
         } else {
@@ -375,7 +371,16 @@ fn choose_worker_count_internal<'a>(
         let mut units_p: Vec<InternedUnit<'_>> = Vec::with_capacity(max_work_units);
         let mut last_split_count = usize::MAX;
 
-        for p in 2..=max_workers {
+        // Coarse-to-fine candidate worker search: for large core counts evaluating every
+        // `p` in `2..=max_workers` is O(U * P^2 * I). Start with the mathematical
+        // optimum of the ideal linear model `total_est / p + spawn_base * (1 + c*(p-1))`,
+        // then refine a bounded neighborhood and fall back to an exact scan whenever the
+        // coarse samples show a non-unimodal curve.
+        let evaluate = |p: usize,
+                        units_p: &mut Vec<InternedUnit<'a>>,
+                        last_split_count: &mut usize,
+                        scratch: &mut PackScratch|
+         -> Option<(f64, f64)> {
             let cutoff = split_cutoff_secs(total_est, p, split_opts.threshold);
             // `cutoff` decreases monotonically with `p`, so the set of split files only grows
             // and `split_count` uniquely identifies when `units_p` must be rebuilt and re-sorted.
@@ -383,7 +388,7 @@ fn choose_worker_count_internal<'a>(
                 .iter()
                 .filter(|&&idx| profiles[idx].est > cutoff)
                 .count();
-            if split_count != last_split_count {
+            if split_count != *last_split_count {
                 units_p.clear();
                 for (idx, profile) in profiles.iter().enumerate() {
                     let base = base_units[idx];
@@ -401,17 +406,60 @@ fn choose_worker_count_internal<'a>(
                     }
                     units_p.push(base);
                 }
-                sort_interned_units_lpt(&mut units_p);
-                last_split_count = split_count;
+                sort_interned_units_lpt(units_p);
+                *last_split_count = split_count;
             }
             if units_p.len() < p {
-                continue;
+                return None;
             }
-            let summary = score_work_units_interned(&ctx, &units_p, p, &mut scratch);
+            let summary = score_work_units_interned(&ctx, units_p, p, scratch);
             let dup_import_secs = (summary.total_bucket_imports - unique_import_secs).max(0.0);
             let spawn_cost = spawn_base * (1.0 + contention * (p - 1) as f64);
             let import_contention = dup_import_secs * contention;
             let pred = summary.max_projected + base_collection + spawn_cost + import_contention;
+            Some((
+                pred,
+                summary.max_import_overhead + base_collection + import_contention,
+            ))
+        };
+
+        let mut candidates: Vec<usize> = Vec::new();
+        let ideal_p = if spawn_base > 0.0 && total_est > 0.0 {
+            ((total_est / (spawn_base * contention.max(1e-6)))
+                .sqrt()
+                .round() as usize)
+                .clamp(2, max_workers)
+        } else {
+            max_workers
+        };
+        let radius = 3usize;
+        let lo = ideal_p.saturating_sub(radius).max(2);
+        let hi = (ideal_p + radius).min(max_workers);
+        if max_workers <= 64 {
+            candidates.extend(2..=max_workers);
+        } else {
+            candidates.extend(lo..=hi);
+            // Sample endpoints/quartiles to detect non-unimodal import-cost interactions.
+            for p in [
+                2,
+                max_workers / 4,
+                max_workers / 2,
+                (3 * max_workers) / 4,
+                max_workers,
+            ] {
+                if p >= 2 && p <= max_workers && !candidates.contains(&p) {
+                    candidates.push(p);
+                }
+            }
+            candidates.sort_unstable();
+            candidates.dedup();
+        }
+        for &p in &candidates {
+            let Some((pred, collection_secs)) =
+                evaluate(p, &mut units_p, &mut last_split_count, &mut scratch)
+            else {
+                continue;
+            };
             let gain = best_time - pred;
             if gain >= MIN_MARGINAL_GAIN_SECS
                 && best_time > 0.0
@@ -419,8 +467,7 @@ fn choose_worker_count_internal<'a>(
             {
                 best_p = p;
                 best_time = pred;
-                best_collection_secs =
-                    summary.max_import_overhead + base_collection + import_contention;
+                best_collection_secs = collection_secs;
             }
         }
     } else {

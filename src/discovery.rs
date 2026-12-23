@@ -1,8 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 #[cfg(test)]
 use crate::imports::for_each_logical_code_line;
@@ -24,6 +23,66 @@ pub(crate) fn available_cores() -> usize {
 
 /// Minimum file count before spawning scoped worker threads for parallel reads and analysis.
 pub(crate) const PARALLEL_READ_THRESHOLD: usize = 16;
+
+/// Collect every local module target reachable within the same transitive depth budget as
+/// [`crate::imports::expand_affinity_and_gui_imports`], probing and reading uncached modules
+/// in parallel batches. The resolver cache is filled before expansion so the serial BFS
+/// becomes pure in-memory pointer-chasing.
+fn prewarm_transitive_local_modules(
+    resolver: &mut LocalModuleResolver<'_>,
+    seed_targets: &[&BTreeSet<String>],
+) {
+    let mut frontier: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for targets in seed_targets {
+        for target in *targets {
+            if resolver.is_cached(target) || !seen.insert(target.clone()) {
+                continue;
+            }
+            frontier.push(target.clone());
+        }
+    }
+
+    for depth in 0..crate::imports::MAX_TRANSITIVE_IMPORT_DEPTH {
+        if frontier.is_empty() {
+            break;
+        }
+        let mut pending: Vec<(String, PathBuf, String)> = Vec::new();
+        for target in frontier.drain(..) {
+            if resolver.is_cached(&target) {
+                continue;
+            }
+            if let Some((path, key)) = resolver.probe_candidate_path(&target) {
+                pending.push((target, path, key));
+            } else {
+                resolver.seed_module_imports(&target, None);
+            }
+        }
+        if pending.is_empty() {
+            continue;
+        }
+        let parsed =
+            map_maybe_parallel(&pending, PARALLEL_READ_THRESHOLD, |(target, path, key)| {
+                let imports = read_python_source(path)
+                    .ok()
+                    .map(|source| extract_import_targets(&source, key));
+                (target.as_str(), imports)
+            });
+        let enqueue_children = depth + 1 < crate::imports::MAX_TRANSITIVE_IMPORT_DEPTH;
+        for (target, imports) in parsed {
+            if enqueue_children {
+                if let Some(imports) = &imports {
+                    for child in imports.iter() {
+                        if !resolver.is_cached(child) && seen.insert(child.clone()) {
+                            frontier.push(child.clone());
+                        }
+                    }
+                }
+            }
+            resolver.seed_module_imports(target, imports);
+        }
+    }
+}
 
 /// Process `items` sequentially below `threshold`, or across bounded worker threads using
 /// `std::thread::scope` when the batch is large enough to amortize thread spawn overhead.
@@ -415,39 +474,17 @@ pub fn discover_test_files_with_config(
     let mut results = Vec::with_capacity(file_results.len());
     let mut analyzed_entries: Vec<(TestFile, BTreeSet<String>)> =
         Vec::with_capacity(file_results.len());
-    let mut pending_targets: BTreeMap<String, (PathBuf, String)> = BTreeMap::new();
     for res in file_results {
         let (test, import_targets) = res?;
-        for target in &import_targets {
-            if !pending_targets.contains_key(target) && !resolver.is_cached(target) {
-                if let Some((path, key)) = resolver.probe_candidate_path(target) {
-                    pending_targets.insert(target.clone(), (path, key));
-                } else {
-                    resolver.seed_module_imports(target, None);
-                }
-            }
-        }
         analyzed_entries.push((test, import_targets));
     }
 
-    if !pending_targets.is_empty() {
-        let probe_list: Vec<(String, PathBuf, String)> = pending_targets
-            .into_iter()
-            .map(|(target, (path, key))| (target, path, key))
+    {
+        let seed_targets: Vec<&BTreeSet<String>> = analyzed_entries
+            .iter()
+            .map(|(_, targets)| targets)
             .collect();
-        let parsed = map_maybe_parallel(
-            &probe_list,
-            PARALLEL_READ_THRESHOLD,
-            |(target, path, key)| {
-                let imports = read_python_source(path)
-                    .ok()
-                    .map(|source| extract_import_targets(&source, key));
-                (target.as_str(), imports)
-            },
-        );
-        for (target, imports) in parsed {
-            resolver.seed_module_imports(target, imports);
-        }
+        prewarm_transitive_local_modules(&mut resolver, &seed_targets);
     }
 
     for (mut test, import_targets) in analyzed_entries {
@@ -485,7 +522,7 @@ pub(crate) struct LocalModuleResolver<'a> {
     norecursedirs: &'a [String],
     top_pkgs: HashMap<String, u8>,
     dir_cache: HashMap<String, Option<DirListing>>,
-    module_imports: HashMap<String, Option<Rc<BTreeSet<String>>>>,
+    module_imports: HashMap<String, Option<Arc<BTreeSet<String>>>>,
 }
 
 impl<'a> LocalModuleResolver<'a> {
@@ -673,22 +710,22 @@ impl<'a> LocalModuleResolver<'a> {
 
     pub(crate) fn seed_module_imports(&mut self, target: &str, imports: Option<BTreeSet<String>>) {
         self.module_imports
-            .insert(target.to_string(), imports.map(Rc::new));
+            .insert(target.to_string(), imports.map(Arc::new));
     }
 
-    pub(crate) fn lookup(&mut self, target: &str) -> Option<Rc<BTreeSet<String>>> {
+    pub(crate) fn lookup(&mut self, target: &str) -> Option<Arc<BTreeSet<String>>> {
         let top = target.split('.').next()?;
         if !self.top_pkgs.contains_key(top) {
             return None;
         }
         if let Some(cached) = self.module_imports.get(target) {
-            return cached.as_ref().map(Rc::clone);
+            return cached.as_ref().map(Arc::clone);
         }
         let parsed = self.probe_candidate_path(target).and_then(|(path, key)| {
             let source = read_python_source(&path).ok()?;
-            Some(Rc::new(extract_import_targets(&source, &key)))
+            Some(Arc::new(extract_import_targets(&source, &key)))
         });
-        let result = parsed.as_ref().map(Rc::clone);
+        let result = parsed.as_ref().map(Arc::clone);
         self.module_imports.insert(target.to_string(), parsed);
         result
     }

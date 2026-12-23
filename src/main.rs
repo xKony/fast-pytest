@@ -23,7 +23,7 @@ use cache::{
     has_partial_run_flags, load_cache, merge_run_timings, save_cache, update_import_costs,
     update_startup_overhead, update_worker_startup,
 };
-use changed::discover_changed_tests_with_overrides;
+use changed::discover_changed_tests_with_overrides_and_cache;
 use discovery::{available_cores, discover_test_files_with_overrides};
 use gui::{apply_live_display_gui_guard, DisplayEnv};
 use planner::{
@@ -94,7 +94,7 @@ fn run() -> Result<ExitCode, String> {
     let plan_start = Instant::now();
     let pytest_overrides = PytestOverrides::from_cli_args(&opts.extra_pytest_args);
     let mut tests = if opts.changed {
-        discover_changed_tests_with_overrides(
+        discover_changed_tests_with_overrides_and_cache(
             &opts.root,
             &opts.search_paths,
             &opts.serial_patterns,
@@ -102,6 +102,7 @@ fn run() -> Result<ExitCode, String> {
             &opts.cache_file,
             opts.cached_pyproject.as_deref(),
             &pytest_overrides,
+            opts.use_cache,
         )?
     } else {
         discover_test_files_with_overrides(

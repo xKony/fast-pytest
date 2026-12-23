@@ -334,8 +334,19 @@ impl AffinityGroup {
 struct HeapCandidate {
     score: f64,
     est: f64,
+    own_overlap: f64,
+    other_overlap: f64,
     slot: usize,
     group_id: usize,
+}
+
+impl HeapCandidate {
+    /// Recompute `score` when `max_est` changes, preserving the exact arithmetic of
+    /// [`score_entry_parts`] so heap ordering matches a full rebuild bit-for-bit.
+    fn rescore(&mut self, max_est: f64) {
+        self.score = self.est + self.own_overlap * max_est * AFFINITY_BONUS_WEIGHT
+            - self.other_overlap * max_est * OTHER_CLAIM_PENALTY;
+    }
 }
 
 impl PartialEq for HeapCandidate {
@@ -391,6 +402,17 @@ struct BatchState {
     heap: BinaryHeap<HeapCandidate>,
 }
 
+fn rescore_batch_heap(state: &mut BatchState, max_est: f64) {
+    if state.heap.is_empty() {
+        return;
+    }
+    let mut candidates = std::mem::take(&mut state.heap).into_vec();
+    for candidate in &mut candidates {
+        candidate.rescore(max_est);
+    }
+    state.heap = BinaryHeap::from(candidates);
+}
+
 /// Central LPT + import-affinity work-stealing queue shared across persistent workers.
 ///
 /// Import names and `conftest.py` directories are interned once at construction time, and
@@ -440,6 +462,8 @@ pub struct WorkQueue {
     serial_import_ids: Vec<usize>,
     elected_serial_worker: Option<usize>,
     serial_worker_claimed: bool,
+    #[cfg(test)]
+    force_full_batch_rebuild: bool,
 }
 
 impl WorkQueue {
@@ -662,7 +686,16 @@ impl WorkQueue {
             serial_import_ids,
             elected_serial_worker: None,
             serial_worker_claimed: false,
+            #[cfg(test)]
+            force_full_batch_rebuild: false,
         }
+    }
+
+    /// Test-only switch that forces the legacy full heap rebuild whenever `max_est`
+    /// changes, used to verify the optimized rescore path is selection-equivalent.
+    #[cfg(test)]
+    fn set_force_full_batch_rebuild(&mut self, force: bool) {
+        self.force_full_batch_rebuild = force;
     }
 
     /// Enable online duration calibration for cold (uncached) runs so early passing
@@ -974,44 +1007,49 @@ impl WorkQueue {
             0.25
         };
         let num_warm_imps = self.worker_warm_imports[worker_id].len();
-        for i in 0..num_warm_imps {
-            let imp = self.worker_warm_imports[worker_id][i];
-            let list = &self.import_to_group_heads[imp];
-            if list.is_empty() {
-                continue;
-            }
-            let rem_warm_weight: f64 = self.worker_warm_imports[worker_id][i..]
+        if num_warm_imps > 0 {
+            // Running suffix sum avoids O(W^2) additions per dispatch.
+            let mut rem_warm_weight: f64 = self.worker_warm_imports[worker_id]
                 .iter()
                 .map(|&id| self.import_weights[id])
                 .sum();
-            let min_group_weight = self.import_min_group_weight[imp];
-            let own_imp_upper = if min_group_weight > 0.0 && min_group_weight.is_finite() {
-                (rem_warm_weight / min_group_weight).min(1.0)
-            } else {
-                1.0
-            };
-            let max_bonus_slack =
-                (own_imp_upper + own_conf_upper) * max_est * AFFINITY_BONUS_WEIGHT
-                    + max_est * BONUS_BOUND_EPS;
-            for &(slot, gid) in list {
-                let est = self.slot_raw_est_desc[slot] * import_scale;
-                if let Some(prev) = best {
-                    if est + max_bonus_slack < prev.score
-                        || (prev.is_import
-                            && prev.other_overlap == 0.0
-                            && prev.own_conf >= own_conf_upper
-                            && prev.own_imp >= own_imp_upper
-                            && prev.est == est
-                            && prev.slot < slot)
-                    {
-                        break;
-                    }
-                }
-                if self.group_seen[gid] == epoch {
+            for i in 0..num_warm_imps {
+                let imp = self.worker_warm_imports[worker_id][i];
+                let list = &self.import_to_group_heads[imp];
+                if list.is_empty() {
+                    rem_warm_weight -= self.import_weights[imp];
                     continue;
                 }
-                self.group_seen[gid] = epoch;
-                self.consider_seed_slot(slot, worker_id, max_est, &mut best);
+                let min_group_weight = self.import_min_group_weight[imp];
+                let own_imp_upper = if min_group_weight > 0.0 && min_group_weight.is_finite() {
+                    (rem_warm_weight / min_group_weight).min(1.0)
+                } else {
+                    1.0
+                };
+                let max_bonus_slack =
+                    (own_imp_upper + own_conf_upper) * max_est * AFFINITY_BONUS_WEIGHT
+                        + max_est * BONUS_BOUND_EPS;
+                for &(slot, gid) in list {
+                    let est = self.slot_raw_est_desc[slot] * import_scale;
+                    if let Some(prev) = best {
+                        if est + max_bonus_slack < prev.score
+                            || (prev.is_import
+                                && prev.other_overlap == 0.0
+                                && prev.own_conf >= own_conf_upper
+                                && prev.own_imp >= own_imp_upper
+                                && prev.est == est
+                                && prev.slot < slot)
+                        {
+                            break;
+                        }
+                    }
+                    if self.group_seen[gid] == epoch {
+                        continue;
+                    }
+                    self.group_seen[gid] = epoch;
+                    self.consider_seed_slot(slot, worker_id, max_est, &mut best);
+                }
+                rem_warm_weight -= self.import_weights[imp];
             }
         }
 
@@ -1165,9 +1203,23 @@ impl WorkQueue {
             let max_est = self.current_max_est();
             min_slot = self.advance_min_slot(min_slot, room, scale);
 
-            if !heap_valid || heap_max_est != max_est {
+            if !heap_valid {
                 self.rebuild_batch_heap(worker_id, min_slot, max_est, &mut state);
                 heap_valid = true;
+                heap_max_est = max_est;
+            } else if heap_max_est != max_est {
+                #[cfg(test)]
+                let force_rebuild = self.force_full_batch_rebuild;
+                #[cfg(not(test))]
+                let force_rebuild = false;
+                if force_rebuild {
+                    self.rebuild_batch_heap(worker_id, min_slot, max_est, &mut state);
+                } else {
+                    // Every compatible candidate is already cached in the heap. Scores
+                    // depend linearly on `max_est`, so updating existing candidates in O(H)
+                    // and re-heapifying avoids rescanning all groups and `is_batch_compatible`.
+                    rescore_batch_heap(&mut state, max_est);
+                }
                 heap_max_est = max_est;
             }
 
@@ -1215,11 +1267,12 @@ impl WorkQueue {
             let epoch = self.next_seen_epoch();
             let mut collected = Vec::new();
             let min_shared = state.seed_weight * MIN_BATCH_IMPORT_JACCARD;
-            for (k, &imp) in state.seed_pos_imports.iter().enumerate() {
-                let rem_seed_weight: f64 = state.seed_pos_imports[k..]
-                    .iter()
-                    .map(|&id| self.import_weights[id])
-                    .sum();
+            let mut rem_seed_weight: f64 = state
+                .seed_pos_imports
+                .iter()
+                .map(|&id| self.import_weights[id])
+                .sum();
+            for &imp in state.seed_pos_imports.iter() {
                 if rem_seed_weight + 1e-12 < min_shared {
                     break;
                 }
@@ -1239,6 +1292,7 @@ impl WorkQueue {
                     }
                     collected.push(gid);
                 }
+                rem_seed_weight -= self.import_weights[imp];
             }
             state.groups = Some(collected);
         }
@@ -1269,7 +1323,7 @@ impl WorkQueue {
                 continue;
             }
             let est = entry_effective_est(entry, self.pure_cold_scale, self.import_cold_scale);
-            let score = score_entry(
+            let (score, own_imp, own_conf, other_overlap) = score_entry_parts(
                 entry,
                 est,
                 max_est,
@@ -1281,6 +1335,8 @@ impl WorkQueue {
             state.heap.push(HeapCandidate {
                 score,
                 est,
+                own_overlap: own_imp + own_conf,
+                other_overlap,
                 slot,
                 group_id: gid,
             });
@@ -1297,7 +1353,7 @@ impl WorkQueue {
         let idx = self.slot_to_pending[slot]?;
         let entry = &self.pending[idx];
         let est = entry_effective_est(entry, self.pure_cold_scale, self.import_cold_scale);
-        let score = score_entry(
+        let (score, own_imp, own_conf, other_overlap) = score_entry_parts(
             entry,
             est,
             max_est,
@@ -1309,6 +1365,8 @@ impl WorkQueue {
         Some(HeapCandidate {
             score,
             est,
+            own_overlap: own_imp + own_conf,
+            other_overlap,
             slot,
             group_id,
         })
@@ -1606,6 +1664,7 @@ fn score_entry_parts(
     (score, own_imp, own_conf, other_overlap)
 }
 
+#[cfg(test)]
 fn score_entry(
     entry: &PendingEntry,
     effective_est: f64,
@@ -2988,6 +3047,87 @@ mod tests {
                         "seed={seed} step={step} w={w} mismatch: actual={:?} expected={:?}",
                         a.map(|b| b.units.len()),
                         e.map(|b| b.units.len())
+                    ),
+                }
+                step += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn work_queue_rescored_heap_should_match_full_rebuild_batch_selection() {
+        let libs = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"];
+        let conftests = ["", "tests", "tests/a", "tests/b", "tests/c"];
+
+        for seed in 0..12u64 {
+            let mut rng = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let mut next_u64 = || {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                rng
+            };
+
+            let count = 100 + (next_u64() as usize % 80);
+            let workers = 1 + (next_u64() as usize % 5);
+            let mut units = Vec::with_capacity(count);
+            for i in 0..count {
+                let est = match next_u64() % 5 {
+                    0 => 0.005,
+                    1 => 0.02,
+                    2 => 0.1,
+                    3 => 0.25,
+                    _ => 0.5,
+                };
+                let conftest = conftests[(next_u64() as usize) % conftests.len()];
+                let imp_mode = next_u64() % 6;
+                let mut imps: Vec<&str> = Vec::new();
+                if imp_mode >= 2 {
+                    if i != 0 {
+                        imps.push("common");
+                    }
+                    let n_libs = 1 + (next_u64() as usize % 2);
+                    for _ in 0..n_libs {
+                        imps.push(libs[(next_u64() as usize) % libs.len()]);
+                    }
+                } else if imp_mode == 1 && i != 0 {
+                    imps.push("common");
+                }
+                let target = format!("tests/t_{i:03}.py");
+                units.push(unit(&target, est, &imps, conftest));
+            }
+
+            let mut optimized = WorkQueue::new(units.clone(), workers);
+            let mut legacy = WorkQueue::new(units, workers);
+            optimized.enable_cold_calibration();
+            legacy.enable_cold_calibration();
+            optimized.record_cold_duration_sample(true, 0.20, 0.08);
+            legacy.record_cold_duration_sample(true, 0.20, 0.08);
+            optimized.record_cold_duration_sample(false, 0.40, 0.85);
+            legacy.record_cold_duration_sample(false, 0.40, 0.85);
+            optimized.record_batch_overhead(0.18);
+            legacy.record_batch_overhead(0.18);
+            legacy.set_force_full_batch_rebuild(true);
+
+            let mut step = 0usize;
+            loop {
+                let w = (next_u64() as usize + step) % workers;
+                let a = optimized.pop_batch(w);
+                let b = legacy.pop_batch(w);
+                match (a, b) {
+                    (Some(ab), Some(bb)) => {
+                        assert_eq!(ab.is_pure, bb.is_pure, "seed={seed} step={step}");
+                        let at: Vec<&str> = ab.units.iter().map(|u| u.target.as_str()).collect();
+                        let bt: Vec<&str> = bb.units.iter().map(|u| u.target.as_str()).collect();
+                        assert_eq!(at, bt, "seed={seed} step={step} w={w}");
+                    }
+                    (None, None) => break,
+                    (a, b) => panic!(
+                        "seed={seed} step={step} mismatch: optimized={:?} legacy={:?}",
+                        a.map(|x| x.units.len()),
+                        b.map(|x| x.units.len())
                     ),
                 }
                 step += 1;
