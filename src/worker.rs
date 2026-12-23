@@ -15,7 +15,7 @@ use crate::planner::WorkUnit;
 use crate::process::{append_output, ManagedChild};
 use crate::progress::{LiveCounts, ProgressReporter};
 use crate::reports::{parse_pytest_summary_counts, TestCounts};
-use crate::runner::{has_junitxml_arg, PytestCmd, RunContext, RunOutcome, ShardResult};
+use crate::runner::{config_has_user_junitxml, PytestCmd, RunContext, RunOutcome, ShardResult};
 use crate::scheduler::WorkQueue;
 
 /// Embedded Python worker loop that imports `pytest` once and executes queued test units
@@ -568,6 +568,36 @@ pub fn pytest_cmd_extra_args(pytest_cmd: &PytestCmd) -> Vec<String> {
     pytest_cmd.args.clone()
 }
 
+/// Replace the pytest arguments embedded in `pytest_cmd` while preserving its launcher
+/// prefix (for example `<python> -m pytest` or `uv run --no-sync pytest`).
+pub fn with_pytest_cmd_extra_args(pytest_cmd: &PytestCmd, extra: Vec<String>) -> PytestCmd {
+    let args = &pytest_cmd.args;
+    if args.len() >= 2 && args[0] == "-m" && args[1] == "pytest" {
+        let mut updated = args[..2].to_vec();
+        updated.extend(extra);
+        return PytestCmd::new(pytest_cmd.program.clone(), updated);
+    }
+
+    let prog_name = pytest_cmd
+        .program
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if prog_name == "uv" || prog_name == "uv.exe" {
+        if let Some(pos) = args.iter().position(|a| a == "pytest") {
+            let mut updated = args[..=pos].to_vec();
+            updated.extend(extra);
+            return PytestCmd::new(pytest_cmd.program.clone(), updated);
+        }
+        // No `pytest` token means there are no embedded pytest args to replace.
+        return pytest_cmd.clone();
+    }
+
+    // Direct pytest executables and custom wrappers receive all args as pytest arguments.
+    PytestCmd::new(pytest_cmd.program.clone(), extra)
+}
+
 /// Attempt to derive a Python interpreter invocation matching `pytest_cmd`.
 ///
 /// Returns `None` for custom non-Python wrapper scripts so the runner can gracefully
@@ -816,7 +846,7 @@ impl WarmWorker {
         ctx: &RunContext<'_>,
     ) -> Result<Option<BatchExecResult>, String> {
         let config = ctx.config;
-        let inject_junit = config.junit_output.is_some() && !has_junitxml_arg(&config.extra_args);
+        let inject_junit = config.junit_output.is_some() && !config_has_user_junitxml(config);
 
         let mut pytest_args = Vec::with_capacity(
             self.extra_pytest_args.len() + config.extra_args.len() + targets.len() + 1,
@@ -1015,6 +1045,9 @@ fn spawn_warm_worker(
     cmd.env("PYTEST_SHARD_ID", worker_id.to_string());
     cmd.env("PYTEST_SHARD_COUNT", worker_count.to_string());
     cmd.env("PYTHONUTF8", "1");
+    if let Some(addopts) = &config.pytest_addopts_env {
+        cmd.env("PYTEST_ADDOPTS", addopts);
+    }
     apply_explicit_files_env(&mut cmd, &config.explicit_files);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1461,7 +1494,7 @@ fn run_persistent_worker(
     let cancel = ctx.cancel;
     let abort = ctx.abort;
     let worker_label = format!("worker-{worker_id}");
-    let inject_junit = config.junit_output.is_some() && !has_junitxml_arg(&config.extra_args);
+    let inject_junit = config.junit_output.is_some() && !config_has_user_junitxml(config);
 
     let spawn_start = Instant::now();
     let Some((worker, startup_secs)) = spawn_warm_worker(
@@ -2158,6 +2191,52 @@ pub(crate) fn push_json_string(out: &mut String, s: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn with_pytest_cmd_extra_args_should_replace_only_embedded_pytest_args() {
+        let py = PytestCmd::new(
+            "python",
+            vec![
+                "-m".to_string(),
+                "pytest".to_string(),
+                "--junitxml=user.xml".to_string(),
+                "-q".to_string(),
+            ],
+        );
+        let updated = with_pytest_cmd_extra_args(&py, vec!["-x".to_string()]);
+        assert_eq!(updated.program, py.program);
+        assert_eq!(
+            updated.args,
+            vec!["-m".to_string(), "pytest".to_string(), "-x".to_string()]
+        );
+        assert_eq!(pytest_cmd_extra_args(&updated), vec!["-x".to_string()]);
+
+        let uv = PytestCmd::new(
+            "uv",
+            vec![
+                "run".to_string(),
+                "--no-sync".to_string(),
+                "pytest".to_string(),
+                "--junitxml=user.xml".to_string(),
+            ],
+        );
+        let updated_uv = with_pytest_cmd_extra_args(&uv, vec![]);
+        assert_eq!(
+            updated_uv.args,
+            vec![
+                "run".to_string(),
+                "--no-sync".to_string(),
+                "pytest".to_string()
+            ]
+        );
+
+        let wrapper = PytestCmd::new(
+            "sh",
+            vec!["wrap.sh".to_string(), "--junitxml=x.xml".to_string()],
+        );
+        let updated_wrapper = with_pytest_cmd_extra_args(&wrapper, vec!["-q".to_string()]);
+        assert_eq!(updated_wrapper.args, vec!["-q".to_string()]);
+    }
 
     #[test]
     fn resolve_python_worker_cmd_should_handle_python_module_and_uv_invocations() {

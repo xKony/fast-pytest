@@ -457,6 +457,28 @@ impl ConfigKey {
     }
 }
 
+/// Quote argument tokens for a pytest INI `args` value using POSIX `shlex.split`
+/// semantics, so `split_ini_args(&join_ini_args(args)) == args`.
+pub(crate) fn join_ini_args(args: &[String]) -> String {
+    let mut out = String::new();
+    for (idx, arg) in args.iter().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        out.push('\'');
+        for ch in arg.chars() {
+            if ch == '\'' {
+                // Close the single-quoted segment, add an escaped single quote, then reopen.
+                out.push_str("'\"'\"'");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('\'');
+    }
+    out
+}
+
 /// Split a pytest INI `args` / `paths` value using POSIX `shlex.split` semantics.
 pub(crate) fn split_ini_args(raw: &str) -> Vec<String> {
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1456,6 +1478,21 @@ testpaths = ["ignored"]
         ]);
         let cfg = load_pytest_config_with_overrides(root, None, &overrides);
         assert_eq!(cfg.testpaths, vec!["cli_dir"]);
+    }
+
+    #[test]
+    fn join_ini_args_should_round_trip_split_ini_args() {
+        for case in [
+            vec!["-q"],
+            vec!["-k", "not slow", "--maxfail=1"],
+            vec!["--cov-report=xml:cov.xml"],
+            vec!["it's", "a \"quoted\" arg", ""],
+            vec!["C:\\Program Files\\pytest.exe"],
+        ] {
+            let args: Vec<String> = case.iter().map(|s| (*s).to_string()).collect();
+            let joined = join_ini_args(&args);
+            assert_eq!(split_ini_args(&joined), args, "joined: {joined}");
+        }
     }
 
     #[test]

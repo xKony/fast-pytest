@@ -32,16 +32,16 @@ use planner::{
 use process::is_cancelled;
 use progress::{ProgressReporter, UnitKind};
 use pytest_config::{
-    load_fast_pytest_config_with_source, load_pytest_config_with_overrides, split_ini_args,
-    PytestOverrides,
+    join_ini_args, load_fast_pytest_config_with_source, load_pytest_config_with_overrides,
+    split_ini_args, PytestOverrides,
 };
-use reports::{extract_coverage_config, extract_junitxml_arg};
+use reports::{extract_coverage_config_sources, extract_junitxml_arg, extract_junitxml_sources};
 use runner::{
     dynamic_plan_fallback, has_fail_fast_flag, resolve_dynamic_dispatch, run_plan, DynamicDispatch,
     PytestCmd, RunConfig, RunOutcome, ShardResult,
 };
 use scheduler::{resolve_scheduler_mode, SchedulerMode, SchedulerSelection};
-use worker::pytest_cmd_extra_args;
+use worker::{pytest_cmd_extra_args, with_pytest_cmd_extra_args};
 
 #[derive(Debug)]
 struct CliOptions {
@@ -155,7 +155,7 @@ fn run() -> Result<ExitCode, String> {
     );
 
     let mut resolved_pytest_cmd = opts.pytest_cmd;
-    let dynamic_dispatch = if scheduler_selection.mode == SchedulerMode::Dynamic {
+    let mut dynamic_dispatch = if scheduler_selection.mode == SchedulerMode::Dynamic {
         if let Some(reason) = dynamic_plan_fallback(&plan) {
             DynamicDispatch::Fallback(reason)
         } else {
@@ -191,16 +191,74 @@ fn run() -> Result<ExitCode, String> {
         }
     }
 
-    let pytest_cmd = resolved_pytest_cmd.unwrap_or_else(|| detect_pytest_cmd(&opts.root));
+    let mut pytest_cmd = resolved_pytest_cmd.unwrap_or_else(|| detect_pytest_cmd(&opts.root));
 
-    let junit_output = opts.junit_output;
-    let (coverage, shard_extra_args) = extract_coverage_config(&opts.extra_pytest_args);
+    let env_addopts_raw = env::var("PYTEST_ADDOPTS").ok();
+    let env_addopts_args = env_addopts_raw
+        .as_deref()
+        .map(split_ini_args)
+        .unwrap_or_default();
+    let cmd_pytest_args = pytest_cmd_extra_args(&pytest_cmd);
+    let mut combined_cli_args = Vec::with_capacity(
+        env_addopts_args.len() + cmd_pytest_args.len() + opts.extra_pytest_args.len(),
+    );
+    combined_cli_args.extend(env_addopts_args.iter().cloned());
+    combined_cli_args.extend(cmd_pytest_args.iter().cloned());
+    combined_cli_args.extend(opts.extra_pytest_args.iter().cloned());
+    let combined_overrides = PytestOverrides::from_cli_args(&combined_cli_args);
+    let effective_cfg = load_pytest_config_with_overrides(
+        &opts.root,
+        opts.cached_pyproject.as_deref(),
+        &combined_overrides,
+    );
+    let effective_addopts = effective_cfg.addopts;
+
+    // Effective pytest argument sources in evaluation order: config addopts (including
+    // `-o addopts=...` overrides), PYTEST_ADDOPTS, embedded `pytest_cmd` args, forwarded `--`
+    // args. Isolate coverage/JUnit flags across all of them (#153).
+    let sources = vec![
+        effective_addopts.clone(),
+        env_addopts_args.clone(),
+        cmd_pytest_args.clone(),
+        opts.extra_pytest_args.clone(),
+    ];
+    let (extracted_junit, sources_after_junit) = extract_junitxml_sources(&sources)?;
+    let junit_output = opts
+        .junit_output
+        .or_else(|| extracted_junit.map(|p| resolve_path(Path::new(&p), &opts.root)));
+    let (coverage, mut sanitized_sources) = extract_coverage_config_sources(&sources_after_junit);
+    let forwarded_after = sanitized_sources.pop().unwrap_or_default();
+    let cmd_after = sanitized_sources.pop().unwrap_or_default();
+    let env_after = sanitized_sources.pop().unwrap_or_default();
+    let addopts_after = sanitized_sources.pop().unwrap_or_default();
+
+    if cmd_after != cmd_pytest_args {
+        pytest_cmd = with_pytest_cmd_extra_args(&pytest_cmd, cmd_after);
+        if matches!(dynamic_dispatch, DynamicDispatch::Enabled(_)) {
+            dynamic_dispatch = resolve_dynamic_dispatch(SchedulerMode::Dynamic, &plan, &pytest_cmd);
+        }
+    }
+    let pytest_addopts_env = if env_addopts_raw.is_some() && env_after != env_addopts_args {
+        Some(join_ini_args(&env_after))
+    } else {
+        None
+    };
+
+    let mut shard_extra_args = forwarded_after;
+    if addopts_after != effective_addopts {
+        shard_extra_args.push("-o".to_string());
+        shard_extra_args.push(format!("addopts={}", join_ini_args(&addopts_after)));
+    }
+    if coverage.is_some() {
+        shard_extra_args.push("--cov-report=".to_string());
+    }
+
     let extra_flag_sources = collect_extra_pytest_flag_sources(
         &opts.root,
         opts.cached_pyproject.as_deref(),
         &opts.extra_pytest_args,
         &pytest_cmd,
-        env::var("PYTEST_ADDOPTS").ok().as_deref(),
+        env_addopts_raw.as_deref(),
     );
     let fail_fast = flag_sources_match(&extra_flag_sources, &shard_extra_args, has_fail_fast_flag);
     let record_timings = opts.use_cache
@@ -230,6 +288,7 @@ fn run() -> Result<ExitCode, String> {
             SchedulerMode::Static
         },
         explicit_files,
+        pytest_addopts_env,
     };
 
     let verbose = opts.verbose;
