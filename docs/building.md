@@ -84,3 +84,9 @@ GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 cargo test
 - Synthetic 22-file suite: `bench/run_bench.ps1`
 - 1,000-test Excel suite (Polars, Pandas, openpyxl): `bench/run_excel_bench.ps1`
 - Real-world open-source repo suite: see [`bench/real_repos/README.md`](../bench/real_repos/README.md)
+
+Both PowerShell runners call the shared `bench/bench_telemetry.py` helper (via
+`bench/bench_common.ps1`) to report wall time, process-tree peak/average RAM,
+total CPU time, average CPU utilization %, and an optional `-PerWorker`
+breakdown. See [`bench/README.md`](../bench/README.md) for OS-specific notes
+and limitations.
