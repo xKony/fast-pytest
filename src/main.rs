@@ -1820,10 +1820,90 @@ pytest = "python -m pytest"
     }
 
     #[test]
+    fn build_pytest_config_pin_args_should_pin_root_config_and_isolate_foreign_configs() {
+        let tmp = make_temp_dir();
+        let root = tmp.path();
+        let no_sources: [&[String]; 0] = [];
+        let default_overrides = PytestOverrides::default();
+        let tests = ["tests/test_a.py"];
+
+        let pinned = build_pytest_config_pin_args(
+            root,
+            tests,
+            &default_overrides,
+            Some("pytest.ini"),
+            &no_sources,
+            &[],
+        );
+        assert_eq!(
+            pinned,
+            vec![
+                "-c".to_string(),
+                root.join("pytest.ini").to_string_lossy().into_owned()
+            ]
+        );
+
+        let explicit_config = PytestOverrides {
+            config_file: Some("custom.ini".to_string()),
+            ..Default::default()
+        };
+        assert!(build_pytest_config_pin_args(
+            root,
+            tests,
+            &explicit_config,
+            Some("pytest.ini"),
+            &no_sources,
+            &[]
+        )
+        .is_empty());
+
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(root.join("tests").join("pytest.ini"), "[pytest]\n").unwrap();
+
         let pinned =
             build_pytest_config_pin_args(root, tests, &default_overrides, None, &no_sources, &[]);
+        let no_config = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        assert_eq!(pinned[0], "-c");
+        assert_eq!(pinned[1], no_config);
+        assert!(pinned.contains(&format!("--rootdir={}", root.display())));
+        assert!(pinned.contains(&format!("--confcutdir={}", root.display())));
+
+        let rootdir_args = vec!["--rootdir".to_string(), "custom-root".to_string()];
+        let sources = [rootdir_args.as_slice()];
         let pinned =
             build_pytest_config_pin_args(root, tests, &default_overrides, None, &sources, &[]);
+        assert!(!pinned.iter().any(|arg| arg.starts_with("--rootdir")));
+        assert!(pinned.contains(&"--confcutdir=custom-root".to_string()));
+
+        let addopts = vec!["--confcutdir".to_string(), "from-addopts".to_string()];
+        let pinned = build_pytest_config_pin_args(
+            root,
+            tests,
+            &default_overrides,
+            None,
+            &no_sources,
+            &addopts,
+        );
+        assert!(!pinned.iter().any(|arg| arg.starts_with("--confcutdir")));
+    }
+
+    #[test]
+    fn last_pytest_long_option_value_should_ignore_override_ini_values() {
+        let args = vec![
+            "-o".to_string(),
+            "--rootdir=not-an-option".to_string(),
+            "--rootdir=first".to_string(),
+            "--rootdir".to_string(),
+            "second".to_string(),
+        ];
+        let sources = [args.as_slice()];
+        assert_eq!(
+            last_pytest_long_option_value(&sources, "--rootdir").as_deref(),
+            Some("second")
+        );
+    }
+
+    #[test]
     fn collect_extra_pytest_flag_sources_should_compose_forwarded_cli_overrides() {
         let tmp = make_temp_dir();
         let root = tmp.path();

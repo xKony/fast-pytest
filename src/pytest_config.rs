@@ -1574,15 +1574,83 @@ testpaths = ["ignored"]
     }
 
     #[test]
+    fn explicit_targets_would_discover_foreign_config_should_detect_nested_and_ancestor_roots() {
+        let tmp = crate::process::TempDir::create().expect("create temp dir");
+        let root = tmp.path().join("proj");
+        fs::create_dir_all(root.join("tests")).unwrap();
+        let target = ["tests/test_a.py"];
+
+        assert!(!explicit_targets_would_discover_foreign_config(
+            &root, target
+        ));
+
+        fs::write(root.join("tests/pytest.ini"), "[pytest]\n").unwrap();
+        assert!(explicit_targets_would_discover_foreign_config(
+            &root, target
+        ));
+        fs::remove_file(root.join("tests/pytest.ini")).unwrap();
+
+        // A nested pyproject.toml without pytest config still anchors rootdir.
+        fs::write(
+            root.join("tests/pyproject.toml"),
+            "[project]\nname = \"nested\"\n",
+        )
+        .unwrap();
+        assert!(explicit_targets_would_discover_foreign_config(
+            &root, target
+        ));
+        fs::remove_file(root.join("tests/pyproject.toml")).unwrap();
+
+        fs::write(root.join("tests/setup.py"), "").unwrap();
+        assert!(explicit_targets_would_discover_foreign_config(
+            &root, target
+        ));
+
+        let child = tmp.path().join("parent/child");
+        fs::create_dir_all(child.join("tests")).unwrap();
+        fs::write(tmp.path().join("parent/pytest.ini"), "[pytest]\n").unwrap();
+        assert!(explicit_targets_would_discover_foreign_config(
+            &child,
+            ["tests/test_a.py"]
+        ));
+    }
+
+    #[test]
+    fn load_pytest_config_with_overrides_and_source_should_report_selected_file() {
+        let tmp = crate::process::TempDir::create().expect("create temp dir");
+        let root = tmp.path();
+
+        fs::write(root.join("pytest.ini"), "[pytest]\ntestpaths = tests\n").unwrap();
         let (cfg, source) =
             load_pytest_config_with_overrides_and_source(root, None, &PytestOverrides::default());
+        assert_eq!(source.as_deref(), Some("pytest.ini"));
+        assert_eq!(cfg.testpaths, vec!["tests"]);
+
+        fs::remove_file(root.join("pytest.ini")).unwrap();
+        fs::write(root.join("pyproject.toml"), "[project]\nname = \"x\"\n").unwrap();
         let (_, source) =
             load_pytest_config_with_overrides_and_source(root, None, &PytestOverrides::default());
+        assert_eq!(source, None);
+
+        fs::write(
+            root.join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"unit\"]\n",
+        )
+        .unwrap();
         let (cfg, source) =
             load_pytest_config_with_overrides_and_source(root, None, &PytestOverrides::default());
+        assert_eq!(source.as_deref(), Some("pyproject.toml"));
+        assert_eq!(cfg.testpaths, vec!["unit"]);
+
+        fs::write(root.join("custom.ini"), "[pytest]\ntestpaths = custom\n").unwrap();
         let overrides =
             PytestOverrides::from_cli_args(&["-c".to_string(), "custom.ini".to_string()]);
         let (cfg, source) = load_pytest_config_with_overrides_and_source(root, None, &overrides);
+        assert_eq!(source.as_deref(), Some("custom.ini"));
+        assert_eq!(cfg.testpaths, vec!["custom"]);
+    }
+
+    #[test]
     fn pytest_overrides_should_parse_config_file_and_override_ini_values() {
         let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
         let parsed = PytestOverrides::from_cli_args(&to_vec(&[
