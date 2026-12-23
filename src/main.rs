@@ -209,6 +209,12 @@ fn run() -> Result<ExitCode, String> {
             has_partial_run_flags,
         );
 
+    let explicit_files: Vec<String> = opts
+        .search_paths
+        .iter()
+        .filter(|p| p.is_file())
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
     let config = RunConfig {
         root: opts.root.clone(),
         pytest_cmd,
@@ -222,6 +228,7 @@ fn run() -> Result<ExitCode, String> {
         } else {
             SchedulerMode::Static
         },
+        explicit_files,
     };
 
     let verbose = opts.verbose;

@@ -2217,6 +2217,7 @@ collect_ignore_glob = ["test_glob_*.py"]
         test_junit_merge_cdata_and_nested_suite_regression(
             binary, tmp_dir, pytest_override
         )
+        run_ignore_collect_explicit_target_regression(binary, pytest_override, tmp_dir)
 
         print("All E2E tests passed!")
     finally:
@@ -2343,6 +2344,58 @@ def test_junit_merge_cdata_and_nested_suite_regression(
     assert len(root.findall("testsuite")) == 1, xml_text
     assert "<testsuite name=\"fake\"" not in xml_text, xml_text
     assert "&lt;/testsuite&gt;" in xml_text, xml_text
+
+
+def run_ignore_collect_explicit_target_regression(
+    binary: Path, pytest_override: str, tmp_dir: Path
+) -> None:
+    """#152: explicit target files must run even when pytest_ignore_collect ignores them."""
+    repo = tmp_dir / "ignore-collect-explicit-repo"
+    write_file(
+        repo / "conftest.py",
+        """def pytest_ignore_collect(collection_path, config):
+    return collection_path.name == "test_a.py"
+""",
+    )
+    write_file(repo / "test_a.py", "def test_a():\n    assert True\n")
+    write_file(repo / "test_b.py", "def test_b():\n    assert True\n")
+
+    direct = run_cmd([sys.executable, "-m", "pytest", "-q", "test_a.py"], repo)
+    assert "1 passed" in direct.stdout, direct.stdout
+
+    for scheduler in ("dynamic", "static"):
+        res = run_cmd(
+            [
+                str(binary),
+                "--no-cache",
+                "-j",
+                "2",
+                "--scheduler",
+                scheduler,
+                "--pytest",
+                pytest_override,
+                "test_a.py",
+            ],
+            repo,
+        )
+        assert "PASSED (1 passed)" in res.stdout, (scheduler, res.stdout, res.stderr)
+
+    # Directory-root discovery still honors pytest_ignore_collect.
+    for scheduler in ("dynamic", "static"):
+        res = run_cmd(
+            [
+                str(binary),
+                "--no-cache",
+                "-j",
+                "2",
+                "--scheduler",
+                scheduler,
+                "--pytest",
+                pytest_override,
+            ],
+            repo,
+        )
+        assert "PASSED (1 passed)" in res.stdout, (scheduler, res.stdout, res.stderr)
 
 
 if __name__ == "__main__":
