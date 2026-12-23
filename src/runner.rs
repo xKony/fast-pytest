@@ -1939,6 +1939,7 @@ def main(args, plugins=None):
             coverage: None,
             fail_fast: true,
             scheduler: SchedulerMode::Static,
+            explicit_files: Vec::new(),
         };
         let cancel = AtomicBool::new(false);
         let mut reported = Vec::new();
