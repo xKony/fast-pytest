@@ -780,11 +780,19 @@ impl<'a> FlatJsonParser<'a> {
     }
 
     pub(crate) fn parse_f64_map(&mut self) -> Option<BTreeMap<String, f64>> {
-        self.skip_ws();
-        if self.bump_byte()? != b'{' {
-            return None;
-        }
+        self.parse_f64_map_impl(true)
+    }
+
+    /// Parse a flat `{ "key": number, ... }` object.
+    ///
+    /// In strict mode any malformed input returns `None`; in lenient mode parsing
+    /// stops at the first error and returns the entries collected so far.
+    fn parse_f64_map_impl(&mut self, strict: bool) -> Option<BTreeMap<String, f64>> {
         let mut map = BTreeMap::new();
+        self.skip_ws();
+        if self.bump_byte() != Some(b'{') {
+            return if strict { None } else { Some(map) };
+        }
         loop {
             self.skip_ws();
             match self.peek() {
@@ -793,12 +801,14 @@ impl<'a> FlatJsonParser<'a> {
                     return Some(map);
                 }
                 Some(b'"') => {}
-                _ => return None,
+                _ => return if strict { None } else { Some(map) },
             }
-            let key = self.parse_string()?;
+            let Some(key) = self.parse_string() else {
+                return if strict { None } else { Some(map) };
+            };
             self.skip_ws();
-            if self.bump_byte()? != b':' {
-                return None;
+            if self.bump_byte() != Some(b':') {
+                return if strict { None } else { Some(map) };
             }
             self.skip_ws();
             let val_str = self.parse_number_token();
@@ -811,7 +821,7 @@ impl<'a> FlatJsonParser<'a> {
             match self.bump_byte() {
                 Some(b',') => continue,
                 Some(b'}') => return Some(map),
-                _ => return None,
+                _ => return if strict { None } else { Some(map) },
             }
         }
     }
@@ -828,46 +838,9 @@ fn parse_hex_u16(chars: &mut std::str::CharIndices<'_>) -> Option<u16> {
 }
 
 fn parse_flat_json_map(content: &str) -> TimingCache {
-    let mut map = BTreeMap::new();
-    let mut parser = FlatJsonParser::new(content);
-    parser.skip_ws();
-    if parser.bump_byte() != Some(b'{') {
-        return map;
-    }
-
-    loop {
-        parser.skip_ws();
-        match parser.peek() {
-            Some(b'}') | None => break,
-            Some(b'"') => {}
-            Some(_) => break,
-        }
-
-        let Some(key) = parser.parse_string() else {
-            break;
-        };
-        parser.skip_ws();
-        if parser.bump_byte() != Some(b':') {
-            break;
-        }
-        parser.skip_ws();
-
-        let val_str = parser.parse_number_token();
-        if let Ok(secs) = val_str.parse::<f64>() {
-            if secs.is_finite() && secs >= 0.0 {
-                map.insert(key, secs);
-            }
-        }
-
-        parser.skip_ws();
-        match parser.bump_byte() {
-            Some(b',') => continue,
-            Some(b'}') | None => break,
-            Some(_) => break,
-        }
-    }
-
-    map
+    FlatJsonParser::new(content)
+        .parse_f64_map_impl(false)
+        .unwrap_or_default()
 }
 
 /// Parse per-file and per-test durations from pytest's JUnit XML output.
