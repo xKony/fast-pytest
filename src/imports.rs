@@ -1,194 +1,15 @@
+mod lexer;
+mod stdlib;
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::gui::classify_gui_module;
 
-/// Python standard library modules excluded from third-party import affinity signatures.
-const STDLIB_MODULES: &[&str] = &[
-    "__future__",
-    "abc",
-    "argparse",
-    "array",
-    "ast",
-    "asyncio",
-    "atexit",
-    "base64",
-    "bdb",
-    "binascii",
-    "bisect",
-    "builtins",
-    "bz2",
-    "cProfile",
-    "calendar",
-    "cmath",
-    "cmd",
-    "code",
-    "codecs",
-    "codeop",
-    "collections",
-    "colorsys",
-    "compileall",
-    "concurrent",
-    "configparser",
-    "contextlib",
-    "contextvars",
-    "copy",
-    "copyreg",
-    "csv",
-    "ctypes",
-    "curses",
-    "dataclasses",
-    "datetime",
-    "dbm",
-    "decimal",
-    "difflib",
-    "dis",
-    "doctest",
-    "email",
-    "encodings",
-    "enum",
-    "errno",
-    "faulthandler",
-    "fcntl",
-    "filecmp",
-    "fileinput",
-    "fnmatch",
-    "fractions",
-    "ftplib",
-    "functools",
-    "gc",
-    "getopt",
-    "getpass",
-    "gettext",
-    "glob",
-    "graphlib",
-    "grp",
-    "gzip",
-    "hashlib",
-    "heapq",
-    "hmac",
-    "html",
-    "http",
-    "imaplib",
-    "importlib",
-    "inspect",
-    "io",
-    "ipaddress",
-    "itertools",
-    "json",
-    "keyword",
-    "linecache",
-    "locale",
-    "logging",
-    "lzma",
-    "mailbox",
-    "marshal",
-    "math",
-    "mimetypes",
-    "mmap",
-    "modulefinder",
-    "msvcrt",
-    "multiprocessing",
-    "netrc",
-    "numbers",
-    "operator",
-    "optparse",
-    "os",
-    "pathlib",
-    "pdb",
-    "pickle",
-    "pickletools",
-    "pkgutil",
-    "platform",
-    "plistlib",
-    "poplib",
-    "posix",
-    "posixpath",
-    "pprint",
-    "profile",
-    "pstats",
-    "pty",
-    "pwd",
-    "py_compile",
-    "pyclbr",
-    "pydoc",
-    "pytest",
-    "queue",
-    "quopri",
-    "random",
-    "re",
-    "readline",
-    "reprlib",
-    "resource",
-    "rlcompleter",
-    "runpy",
-    "sched",
-    "secrets",
-    "select",
-    "selectors",
-    "shelve",
-    "shlex",
-    "shutil",
-    "signal",
-    "site",
-    "smtplib",
-    "socket",
-    "socketserver",
-    "sqlite3",
-    "ssl",
-    "stat",
-    "statistics",
-    "string",
-    "stringprep",
-    "struct",
-    "subprocess",
-    "symtable",
-    "sys",
-    "sysconfig",
-    "syslog",
-    "tabnanny",
-    "tarfile",
-    "tempfile",
-    "termios",
-    "textwrap",
-    "threading",
-    "time",
-    "timeit",
-    "tkinter",
-    "token",
-    "tokenize",
-    "tomllib",
-    "trace",
-    "traceback",
-    "tracemalloc",
-    "tty",
-    "turtle",
-    "types",
-    "typing",
-    "unicodedata",
-    "unittest",
-    "urllib",
-    "uuid",
-    "venv",
-    "warnings",
-    "wave",
-    "weakref",
-    "webbrowser",
-    "winreg",
-    "winsound",
-    "wsgiref",
-    "xml",
-    "xmlrpc",
-    "zipapp",
-    "zipfile",
-    "zipimport",
-    "zlib",
-    "zoneinfo",
-];
-
-pub fn is_stdlib(module: &str) -> bool {
-    STDLIB_MODULES.binary_search(&module).is_ok()
-}
+#[cfg(test)]
+pub(crate) use lexer::for_each_logical_code_line;
+pub(crate) use lexer::{for_each_logical_code_line_with_all_strings, split_unquoted_semicolons};
+pub use stdlib::is_stdlib;
 
 /// Canonical Python module path derived from a normalized relative `.py` file key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -383,175 +204,6 @@ pub(crate) fn import_idf_weight(doc_freq: usize, total_docs: usize) -> f64 {
         .max(0.0)
 }
 
-/// Iterate over logical Python code lines with comments, string literals, and
-/// triple-quoted strings stripped, joining trailing `\` line continuations.
-///
-/// Fast-paths lines without `#`, `"`, `'`, or active triple-quoted/continuation state
-/// to avoid copying into a scratch buffer.
-pub(crate) fn for_each_logical_code_line(source: &str, on_line: impl FnMut(&str)) {
-    for_each_logical_code_line_with_all_strings(source, on_line, |_, _| {}, |_, _| {});
-}
-
-/// Iterate over logical Python code lines while also notifying `on_string(code_before, content)`
-/// for each closed single-line string literal outside comments and triple-quoted strings.
-///
-/// `code_before` contains the stripped code preceding the string literal on the current line
-/// (or the accumulated continuation prefix when the literal opens right after a `\` break).
-#[cfg(test)]
-pub(crate) fn for_each_logical_code_line_with_strings(
-    source: &str,
-    on_line: impl FnMut(&str),
-    on_string: impl FnMut(&str, &str),
-) {
-    for_each_logical_code_line_with_all_strings(source, on_line, on_string, |_, _| {});
-}
-
-/// Like [`for_each_logical_code_line_with_strings`], but also invokes `on_triple(code_before,
-/// content)` for closed triple-quoted string literals. `code_before` is the code preceding the
-/// opening triple quote on the line where the literal opened.
-pub(crate) fn for_each_logical_code_line_with_all_strings(
-    source: &str,
-    mut on_line: impl FnMut(&str),
-    mut on_string: impl FnMut(&str, &str),
-    mut on_triple: impl FnMut(&str, &str),
-) {
-    let mut in_triple: Option<u8> = None;
-    let mut continued = String::new();
-    let mut code_chunk = String::new();
-    let mut triple_content = String::new();
-    let mut triple_code_before = String::new();
-
-    for raw_line in source.lines() {
-        let bytes = raw_line.as_bytes();
-        if in_triple.is_none() && !bytes.iter().any(|&b| matches!(b, b'#' | b'"' | b'\'')) {
-            let trimmed_end = raw_line.trim_end_matches([' ', '\t', '\r']);
-            if let Some(without_bs) = trimmed_end.strip_suffix('\\') {
-                continued.push_str(without_bs);
-                continued.push(' ');
-                continue;
-            }
-            if !continued.is_empty() {
-                continued.push_str(raw_line);
-                on_line(&continued);
-                continued.clear();
-            } else {
-                on_line(raw_line);
-            }
-            continue;
-        }
-
-        code_chunk.clear();
-        let len = bytes.len();
-        let mut i = 0;
-        let mut seg_start = 0;
-        let mut hit_comment = false;
-
-        while i < len {
-            if let Some(q) = in_triple {
-                if bytes[i] == b'\\' {
-                    let end = (i + 2).min(len);
-                    triple_content.push_str(&raw_line[i..end]);
-                    i = end;
-                    continue;
-                }
-                if i + 2 < len && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
-                    in_triple = None;
-                    on_triple(&triple_code_before, &triple_content);
-                    triple_content.clear();
-                    triple_code_before.clear();
-                    i += 3;
-                    seg_start = i;
-                    continue;
-                }
-                let ch = raw_line[i..].chars().next().unwrap_or(' ');
-                triple_content.push(ch);
-                i += ch.len_utf8();
-                continue;
-            }
-
-            match bytes[i] {
-                b'#' => {
-                    code_chunk.push_str(&raw_line[seg_start..i]);
-                    seg_start = len;
-                    hit_comment = true;
-                    break;
-                }
-                b'"' | b'\'' => {
-                    let q = bytes[i];
-                    code_chunk.push_str(&raw_line[seg_start..i]);
-                    if i + 2 < len && bytes[i + 1] == q && bytes[i + 2] == q {
-                        in_triple = Some(q);
-                        triple_code_before =
-                            if !continued.is_empty() && code_chunk.trim().is_empty() {
-                                continued.clone()
-                            } else {
-                                code_chunk.clone()
-                            };
-                        triple_content.clear();
-                        i += 3;
-                        seg_start = len;
-                    } else {
-                        // Skip single-line string literal contents while exposing them to `on_string`.
-                        let content_start = i + 1;
-                        let mut content_end = None;
-                        i = content_start;
-                        while i < len {
-                            if bytes[i] == b'\\' {
-                                i = (i + 2).min(len);
-                                continue;
-                            }
-                            if bytes[i] == q {
-                                content_end = Some(i);
-                                i += 1;
-                                break;
-                            }
-                            i += 1;
-                        }
-                        if let Some(end) = content_end {
-                            let code_before =
-                                if !continued.is_empty() && code_chunk.trim().is_empty() {
-                                    continued.as_str()
-                                } else {
-                                    code_chunk.as_str()
-                                };
-                            on_string(code_before, &raw_line[content_start..end]);
-                        }
-                        code_chunk.push(' ');
-                        seg_start = i;
-                    }
-                }
-                _ => {
-                    i += 1;
-                }
-            }
-        }
-
-        if in_triple.is_none() && seg_start < len {
-            code_chunk.push_str(&raw_line[seg_start..]);
-        }
-
-        let trimmed_end = code_chunk.trim_end_matches([' ', '\t', '\r']);
-        if in_triple.is_none() && !hit_comment && trimmed_end.ends_with('\\') {
-            let without_bs = &trimmed_end[..trimmed_end.len() - 1];
-            continued.push_str(without_bs);
-            continued.push(' ');
-            continue;
-        }
-
-        if !continued.is_empty() {
-            continued.push_str(&code_chunk);
-            on_line(&continued);
-            continued.clear();
-        } else {
-            on_line(&code_chunk);
-        }
-    }
-
-    if !continued.is_empty() {
-        on_line(&continued);
-    }
-}
-
 /// Stateful extractor for dotted Python import targets fed one logical code line at a time.
 pub(crate) struct ImportTargetExtractor {
     module_path: Option<ModulePath>,
@@ -653,7 +305,7 @@ impl ImportTargetExtractor {
 /// against `importer_file_key` (e.g. `"rich/progress.py"` -> package `"rich"`).
 pub fn extract_import_targets(source: &str, importer_file_key: &str) -> BTreeSet<String> {
     let mut extractor = ImportTargetExtractor::new(importer_file_key);
-    for_each_logical_code_line(source, |raw_code| extractor.process_line(raw_code));
+    lexer::for_each_logical_code_line(source, |raw_code| extractor.process_line(raw_code));
     extractor.finish()
 }
 
@@ -669,41 +321,6 @@ fn collect_from_imported_names(base: &str, names_chunk: &str, targets: &mut BTre
             targets.insert(format!("{base}.{token}"));
         }
     }
-}
-
-fn split_unquoted_semicolons(line: &str) -> Vec<&str> {
-    let bytes = line.as_bytes();
-    let mut parts = Vec::new();
-    let mut start = 0;
-    let mut i = 0;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        if let Some(q) = quote {
-            if bytes[i] == b'\\' {
-                i = (i + 2).min(bytes.len());
-                continue;
-            }
-            if bytes[i] == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        match bytes[i] {
-            b'\'' | b'"' => {
-                quote = Some(bytes[i]);
-                i += 1;
-            }
-            b';' => {
-                parts.push(&line[start..i]);
-                start = i + 1;
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    parts.push(&line[start..]);
-    parts
 }
 
 fn resolve_relative_module(pkg_parts: &[String], raw_mod: &str) -> Option<String> {
@@ -847,22 +464,6 @@ import alpha, \\
     }
 
     #[test]
-    fn stdlib_modules_should_be_strictly_sorted_in_ascii_order() {
-        for pair in STDLIB_MODULES.windows(2) {
-            assert!(
-                pair[0] < pair[1],
-                "STDLIB_MODULES out of ASCII order: {:?} >= {:?}",
-                pair[0],
-                pair[1]
-            );
-        }
-        assert!(is_stdlib("cProfile"));
-        assert!(is_stdlib("__future__"));
-        assert!(is_stdlib("zoneinfo"));
-        assert!(!is_stdlib("numpy"));
-    }
-
-    #[test]
     fn import_idf_weight_should_zero_ubiquitous_and_rank_rarer_imports_higher() {
         assert_eq!(import_idf_weight(0, 0), 0.0);
         assert_eq!(import_idf_weight(70, 70), 0.0);
@@ -874,36 +475,6 @@ import alpha, \\
         assert!(w_ubiquitous > 0.0 && w_ubiquitous < 0.15);
         assert!(w_common > w_ubiquitous);
         assert!(w_rare > w_common);
-    }
-
-    #[test]
-    fn for_each_logical_code_line_with_strings_should_handle_fast_path_and_continuations() {
-        let src = "\
-import alpha
-x = 'hello' # comment
-y = \"\"\"
-multi
-\"\"\"
-@pytest.fixture(scope = \\
-    \"module\")
-def f(): pass
-";
-        let mut lines = Vec::new();
-        let mut strings = Vec::new();
-        for_each_logical_code_line_with_strings(
-            src,
-            |line| lines.push(line.to_string()),
-            |before, content| strings.push((before.trim().to_string(), content.to_string())),
-        );
-        assert!(lines.contains(&"import alpha".to_string()));
-        assert!(lines.contains(&"def f(): pass".to_string()));
-        assert_eq!(
-            strings,
-            vec![
-                ("x =".to_string(), "hello".to_string()),
-                ("@pytest.fixture(scope =".to_string(), "module".to_string()),
-            ]
-        );
     }
 
     #[test]

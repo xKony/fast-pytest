@@ -1,0 +1,392 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+use crate::cache::{parse_junit_durations, target_file_key, CollectionSample};
+use crate::process::{append_output, run_child_cancellable};
+use crate::progress::LiveCounts;
+use crate::reports::{parse_pytest_summary_counts, TestCounts};
+use crate::worker::{
+    apply_explicit_files_env, parse_timing_payload_json, record_filtered_durations,
+};
+
+use super::{
+    config_has_user_junitxml, config_has_user_junitxml_with_extra, RunContext, RunOutcome,
+    ShardResult,
+};
+
+/// Conservative command-line length budget so invocations stay safely below Windows'
+/// 8,191-char `.bat`/`.cmd` wrapper limit and 32,767-char `CreateProcessW` limit.
+#[cfg(windows)]
+pub(crate) const MAX_CMDLINE_LEN: usize = 7_000;
+#[cfg(not(windows))]
+pub(crate) const MAX_CMDLINE_LEN: usize = 100_000;
+
+/// Split `items` into contiguous chunks so each process invocation stays within `max_cmdline_len`.
+pub(crate) fn chunk_for_cmdline<T>(
+    items: &[T],
+    base_len: usize,
+    max_cmdline_len: usize,
+    item_len: impl Fn(&T) -> usize,
+) -> Vec<&[T]> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    let mut current_len = base_len;
+
+    for (idx, item) in items.iter().enumerate() {
+        // Account for space separator and potential quoting around the argument.
+        let arg_cost = item_len(item) + 3;
+        if idx > start && current_len + arg_cost > max_cmdline_len {
+            chunks.push(&items[start..idx]);
+            start = idx;
+            current_len = base_len + arg_cost;
+        } else {
+            current_len += arg_cost;
+        }
+    }
+    chunks.push(&items[start..]);
+    chunks
+}
+
+pub(super) fn run_shard_process(
+    label: String,
+    shard_id: &str,
+    shard_count: usize,
+    files: &[String],
+    junit_path: &Path,
+    ctx: &RunContext<'_>,
+) -> Result<ShardResult, String> {
+    let config = ctx.config;
+    let static_plugin = ctx.static_plugin.as_ref();
+    let has_user_junit = match static_plugin {
+        Some(plugin) => {
+            config_has_user_junitxml_with_extra(config, &plugin.python_cmd.extra_pytest_args)
+        }
+        None => config_has_user_junitxml(config),
+    };
+    let inject_junit = if static_plugin.is_some() {
+        config.junit_output.is_some() && !has_user_junit
+    } else {
+        (config.record_timings || config.junit_output.is_some()) && !has_user_junit
+    };
+    let summary_base_path = ctx.temp_dir.join(format!("summary-{shard_id}.json"));
+
+    let base_len = if let Some(plugin) = static_plugin {
+        plugin.python_cmd.program.as_os_str().len()
+            + plugin
+                .python_cmd
+                .prefix_args
+                .iter()
+                .map(|a| a.len() + 3)
+                .sum::<usize>()
+            + plugin.script_path.as_os_str().len()
+            + 3
+            + 12 // "--oneshot"
+            + summary_base_path.as_os_str().len()
+            + 16 // room for "-chunk-N"
+            + if config.record_timings { 0 } else { 15 } // "--no-timings"
+            + 5 // "--"
+            + plugin
+                .python_cmd
+                .extra_pytest_args
+                .iter()
+                .map(|a| a.len() + 3)
+                .sum::<usize>()
+    } else {
+        config.pytest_cmd.program.as_os_str().len()
+            + config
+                .pytest_cmd
+                .args
+                .iter()
+                .map(|a| a.len() + 3)
+                .sum::<usize>()
+    } + config.extra_args.iter().map(|a| a.len() + 3).sum::<usize>()
+        + if inject_junit {
+            junit_path.as_os_str().len() + 24
+        } else {
+            0
+        };
+
+    let chunks = chunk_for_cmdline(files, base_len, ctx.max_cmdline_len, String::len);
+    let multi_chunk = chunks.len() > 1;
+
+    let start = Instant::now();
+    let mut outcomes = Vec::with_capacity(chunks.len());
+    let mut combined_stdout = String::new();
+    let mut combined_stderr = String::new();
+    let mut total_counts = TestCounts::default();
+    let mut file_durations = BTreeMap::new();
+    let mut test_durations = BTreeMap::new();
+    let mut startup_overheads = Vec::new();
+    let mut collection_samples = Vec::new();
+    let mut junit_xmls = Vec::new();
+    let mut coverage_files = Vec::new();
+    let mut aborted = false;
+
+    for (chunk_idx, chunk_files) in chunks.into_iter().enumerate() {
+        if ctx.cancel.load(Ordering::SeqCst) {
+            return Err("interrupted by signal".to_string());
+        }
+        if ctx.abort.load(Ordering::SeqCst) {
+            aborted = true;
+            break;
+        }
+
+        let chunk_junit_path = if multi_chunk {
+            let stem = junit_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("junit");
+            junit_path.with_file_name(format!("{stem}-chunk-{chunk_idx}.xml"))
+        } else {
+            junit_path.to_path_buf()
+        };
+        let chunk_summary_path = static_plugin.map(|_| {
+            if multi_chunk {
+                ctx.temp_dir
+                    .join(format!("summary-{shard_id}-chunk-{chunk_idx}.json"))
+            } else {
+                summary_base_path.clone()
+            }
+        });
+
+        let (mut cmd, spawn_program) =
+            if let (Some(plugin), Some(ref summary_path)) = (static_plugin, &chunk_summary_path) {
+                let mut cmd = Command::new(&plugin.python_cmd.program);
+                cmd.args(&plugin.python_cmd.prefix_args);
+                cmd.arg(plugin.script_path);
+                cmd.arg("--oneshot");
+                cmd.arg(summary_path);
+                if !config.record_timings {
+                    cmd.arg("--no-timings");
+                }
+                cmd.arg("--");
+                cmd.args(&plugin.python_cmd.extra_pytest_args);
+                apply_explicit_files_env(&mut cmd, &config.explicit_files);
+                (cmd, plugin.python_cmd.program.as_path())
+            } else {
+                let mut cmd = Command::new(&config.pytest_cmd.program);
+                cmd.args(&config.pytest_cmd.args);
+                (cmd, config.pytest_cmd.program.as_path())
+            };
+
+        cmd.current_dir(&config.root);
+        cmd.env("PYTEST_SHARD_ID", shard_id);
+        cmd.env("PYTEST_SHARD_COUNT", shard_count.to_string());
+        cmd.env("PYTHONUTF8", "1");
+        if let Some(addopts) = &config.pytest_addopts_env {
+            cmd.env("PYTEST_ADDOPTS", addopts);
+        }
+
+        if config.coverage.is_some() {
+            let cov_file = ctx
+                .temp_dir
+                .join(format!("coverage-{shard_id}-{chunk_idx}"));
+            cmd.env("COVERAGE_FILE", &cov_file);
+            coverage_files.push(cov_file);
+        }
+
+        if inject_junit {
+            cmd.arg(format!("--junitxml={}", chunk_junit_path.display()));
+        }
+
+        cmd.args(&config.extra_args);
+        cmd.args(chunk_files);
+
+        if let Some(p) = ctx.progress {
+            let task_label = match chunk_files {
+                [] => label.clone(),
+                [only] => only.clone(),
+                [first, rest @ ..] => format!("{first} (+{} more)", rest.len()),
+            };
+            p.worker_start_task(&label, &task_label);
+        }
+
+        let chunk_start = Instant::now();
+        let Some((status, stdout_bytes, stderr_bytes)) =
+            run_child_cancellable(&mut cmd, &label, spawn_program, ctx.cancel, ctx.abort)?
+        else {
+            aborted = true;
+            break;
+        };
+        let chunk_elapsed = chunk_start.elapsed().as_secs_f64();
+
+        let chunk_outcome = RunOutcome::from_pytest_exit(status.code().unwrap_or(1));
+        outcomes.push(chunk_outcome);
+
+        let chunk_stdout = String::from_utf8_lossy(&stdout_bytes);
+        append_output(&mut combined_stdout, &chunk_stdout);
+        append_output(
+            &mut combined_stderr,
+            &String::from_utf8_lossy(&stderr_bytes),
+        );
+
+        let timing_payload = chunk_summary_path.as_deref().and_then(|summary_path| {
+            let text = fs::read_to_string(summary_path).ok()?;
+            let _ = fs::remove_file(summary_path);
+            parse_timing_payload_json(&text)
+        });
+
+        let mut used_plugin_timings = false;
+        if let Some(payload) = timing_payload {
+            let has_plugin_counts = payload.counts.is_some();
+            if let Some(counts) = payload.counts {
+                total_counts.merge(&counts);
+            } else {
+                total_counts.merge(&parse_pytest_summary_counts(&chunk_stdout));
+            }
+            used_plugin_timings = true;
+            if config.record_timings && chunk_outcome == RunOutcome::Passed {
+                let mut chunk_files_dur = BTreeMap::new();
+                let mut chunk_tests_dur = BTreeMap::new();
+                record_filtered_durations(
+                    chunk_files,
+                    payload.file_durations,
+                    payload.test_durations,
+                    &mut chunk_files_dur,
+                    &mut chunk_tests_dur,
+                );
+                if !chunk_files_dur.is_empty() {
+                    let testcase_sum: f64 = chunk_files_dur.values().sum();
+                    startup_overheads.push((chunk_elapsed - testcase_sum).max(0.0));
+                    for (k, v) in chunk_files_dur {
+                        *file_durations.entry(k).or_insert(0.0) += v;
+                    }
+                    for (k, v) in chunk_tests_dur {
+                        *test_durations.entry(k).or_insert(0.0) += v;
+                    }
+                }
+                if has_plugin_counts {
+                    let chunk_imports: Option<Vec<String>> = if shard_id == "serial" {
+                        // Only emit when all serial files ran in one invocation so the
+                        // aggregated union matches the measured collection step.
+                        ctx.serial_affinity_imports
+                            .filter(|_| !multi_chunk)
+                            .map(<[String]>::to_vec)
+                    } else {
+                        ctx.affinity_by_file.and_then(|affinity_map| {
+                            (!chunk_files.is_empty()
+                                && chunk_files
+                                    .iter()
+                                    .all(|t| affinity_map.contains_key(target_file_key(t))))
+                            .then(|| {
+                                let mut imports: Vec<String> = Vec::new();
+                                for t in chunk_files {
+                                    if let Some(&imps) = affinity_map.get(target_file_key(t)) {
+                                        imports.extend(imps.iter().cloned());
+                                    }
+                                }
+                                imports.sort_unstable();
+                                imports.dedup();
+                                imports
+                            })
+                        })
+                    };
+                    if let Some(imports) = chunk_imports {
+                        collection_samples.push(CollectionSample {
+                            imports,
+                            secs: payload.collection_secs,
+                        });
+                    }
+                }
+            }
+        } else {
+            total_counts.merge(&parse_pytest_summary_counts(&chunk_stdout));
+        }
+
+        if inject_junit {
+            if let Ok(xml) = fs::read_to_string(&chunk_junit_path) {
+                if !used_plugin_timings
+                    && config.record_timings
+                    && chunk_outcome == RunOutcome::Passed
+                {
+                    let parsed = parse_junit_durations(&xml, chunk_files);
+                    if !parsed.file_durations.is_empty() {
+                        let testcase_sum: f64 = parsed.file_durations.values().sum();
+                        startup_overheads.push((chunk_elapsed - testcase_sum).max(0.0));
+                        for (k, v) in parsed.file_durations {
+                            *file_durations.entry(k).or_insert(0.0) += v;
+                        }
+                        for (k, v) in parsed.test_durations {
+                            *test_durations.entry(k).or_insert(0.0) += v;
+                        }
+                    }
+                }
+                if config.junit_output.is_some() {
+                    junit_xmls.push(xml);
+                }
+            }
+        }
+
+        if config.fail_fast && chunk_outcome == RunOutcome::Failed {
+            ctx.abort.store(true, Ordering::SeqCst);
+            break;
+        }
+    }
+
+    let elapsed = start.elapsed();
+    let outcome = RunOutcome::aggregate(&outcomes);
+    if let Some(p) = ctx.progress {
+        let units_done = usize::from(shard_id != "serial" && !aborted);
+        p.worker_finish_task(
+            &label,
+            units_done,
+            LiveCounts::from_test_counts(&total_counts),
+        );
+    }
+    if outcome != RunOutcome::Passed || aborted {
+        file_durations.clear();
+        test_durations.clear();
+        startup_overheads.clear();
+        collection_samples.clear();
+    }
+
+    Ok(ShardResult {
+        label,
+        outcome,
+        elapsed,
+        stdout: combined_stdout,
+        stderr: combined_stderr,
+        counts: total_counts,
+        aborted,
+        file_durations,
+        test_durations,
+        worker_startups: Vec::new(),
+        startup_overheads,
+        collection_samples,
+        junit_xmls,
+        coverage_files,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Split `files` into contiguous chunks so each process invocation stays within `max_cmdline_len`.
+    fn chunk_files_for_cmdline(
+        files: &[String],
+        base_len: usize,
+        max_cmdline_len: usize,
+    ) -> Vec<&[String]> {
+        chunk_for_cmdline(files, base_len, max_cmdline_len, String::len)
+    }
+
+    #[test]
+    fn chunk_files_for_cmdline_should_split_long_lists_within_budget() {
+        let files: Vec<String> = (0..10)
+            .map(|i| format!("tests/subdir/test_module_{i:02}.py"))
+            .collect();
+        // Each file is ~31 chars + 3 = 34 chars; base_len 20 + 2 files = 88 <= 100, 3 files = 122 > 100.
+        let chunks = chunk_files_for_cmdline(&files, 20, 100);
+        assert_eq!(chunks.len(), 5);
+        assert!(chunks.iter().all(|c| c.len() == 2));
+        assert_eq!(chunks.into_iter().flat_map(|c| c.iter()).count(), 10);
+    }
+}
