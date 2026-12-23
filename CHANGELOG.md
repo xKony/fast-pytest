@@ -6,7 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- Process-tree peak/average memory and CPU usage metrics in benchmark scripts (`bench/run_bench.ps1`, `bench/run_excel_bench.ps1`, shared `bench/bench_telemetry.py`) (#64).
+
+### Changed
+- Extracted the embedded worker and coverage finalizer Python scripts into standalone `src/worker_script.py` and `src/coverage_finalize.py` files included via `include_str!`, added Python compile checks to CI, and deduplicated the flat JSON map parser (#80).
+
 ### Fixed
+- Pinned pytest's root config selection on worker invocations (`-c <root config>`), and isolated explicit worker targets from nested or ancestor configs when no root config exists, preventing rootdir/classname drift such as nested `tests/pytest.ini` overriding the root config.
+- Isolated coverage and JUnit flags across config `addopts`, `PYTEST_ADDOPTS`, embedded `--pytest` arguments, and forwarded arguments; honored pytest-cov `--no-cov-on-fail`, `--cov-precision`, markdown reports, and configured data files; fixed coverage no-tests exit behavior, deselect-all `--cov-fail-under`, and dynamic `--cov-append` data handling (#77, #125, #153, #154, #155, #156).
+- Made JUnit XML scanning/merging XML-aware (CDATA, comments, quoted `>`), XML-unescaped durations and attributes, prevented test-printed summary lines from being parsed as pytest summaries, and retained aborted shard counts, JUnit suites, and coverage files (#147, #157, #158, #159).
+- Fixed conftest `collect_ignore` mutations/shadowing, conditional/glob ignores, ancestor conftest GUI imports, fixture scope detection, GUI toolkit detection (`gi`), aliased serial markers, split analyzer default test names, relative import resolution, and positional pytest node IDs (#79, #115, #122, #126, #128, #132, #136, #137, #139, #143).
+- Honored forwarded `-c` custom configs when pre-creating pytest cache directories and avoided stray `.pytest_cache` creation (#165).
+- Skipped ignore filtering for explicit pytest targets, removed redundant `-u` worker flags, memoized `_split_nodeid`, clamped progress units, used display-width/ANSI-sanitized progress rendering, streamed dynamic worker results, bounded leaked-pipe drains, and hardened Windows Job Object attachment against races (#74, #152, #160, #161, #162, #163, #164).
+- Added deterministic changed module precedence, parallelized local-module resolution, cached the changed import graph, optimized data-file matching and planner/scheduler hot paths, and fixed single-unit planner auto-tuning (#108, #140, #141, #142, #148, #149, #150, #151).
 - Labeled non-GUI files folded into the GUI lane separately from detected GUI files in the plan summary (`1 gui lane (K gui + M non-gui file(s))`) and details (`gui lane (K gui + M non-gui file(s)):` with `(folded non-gui)` markers), instead of reporting all folded files as `gui` (#107).
 - Restricted GUI-lane folding to fully cached non-GUI test sets so uncached files keep parallel execution and outlier-splitting eligibility instead of being serialized behind the GUI lane on optimistic cold estimates (#146).
 - Collected partial-run, inspection, and fail-fast flags from `--pytest` arguments, configured `addopts` (including `-o addopts=...` overrides), and `PYTEST_ADDOPTS` before deciding timing-cache updates and fail-fast behavior, so partial runs no longer overwrite or prune cached timings (#144).
