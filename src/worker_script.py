@@ -31,19 +31,6 @@ def _rebind_closed_log_handlers(fallback_err) -> None:
                     handler.stream = fallback_err
 
 
-def _split_nodeid(nodeid):
-    raw_file, sep, rest = nodeid.partition("::")
-    norm_file = raw_file.replace("\\", "/")
-    if norm_file.startswith("./"):
-        norm_file = norm_file[2:]
-    if not sep:
-        return norm_file, None
-    base = rest.split("[", 1)[0].strip()
-    if not base:
-        return norm_file, None
-    return norm_file, f"{norm_file}::{base}"
-
-
 def _is_subtest_report(report) -> bool:
     return type(report).__name__ in ("SubtestReport", "SubTestReport")
 
@@ -150,6 +137,9 @@ class _TimingPlugin:
         self._progress_out = progress_out
         self._explicit_files = explicit_files or set()
         self._last_progress_ts = 0.0
+        self._invocation_dir = os.getcwd()
+        self._rootdir = None
+        self._file_key_cache = {}
         self.counts = {
             "passed": 0,
             "failed": 0,
@@ -170,6 +160,52 @@ class _TimingPlugin:
 
     def pytest_configure(self, config) -> None:
         self.entered = True
+        inv_params = getattr(config, "invocation_params", None)
+        inv_dir = getattr(inv_params, "dir", None) if inv_params is not None else None
+        if inv_dir:
+            self._invocation_dir = os.path.abspath(str(inv_dir))
+        rootpath = getattr(config, "rootpath", None)
+        if rootpath is not None:
+            self._rootdir = os.path.abspath(str(rootpath))
+
+    def _normalize_file_key(self, raw_file: str) -> str:
+        cached = self._file_key_cache.get(raw_file)
+        if cached is not None:
+            return cached
+        norm = raw_file.replace("\\", "/")
+        if norm.startswith("./"):
+            norm = norm[2:]
+        # pytest nodeids are relative to the session rootdir (which can be a
+        # subdirectory such as `tests/`); fast-pytest cache keys are relative
+        # to the invocation directory.
+        if not os.path.isabs(raw_file) and os.path.exists(
+            os.path.join(self._invocation_dir, raw_file)
+        ):
+            self._file_key_cache[raw_file] = norm
+            return norm
+        if os.path.isabs(raw_file):
+            resolved = raw_file
+        else:
+            resolved = os.path.join(self._rootdir or self._invocation_dir, raw_file)
+        try:
+            rel = os.path.relpath(resolved, self._invocation_dir).replace("\\", "/")
+        except ValueError:
+            rel = None
+        if rel and rel != "." and rel != ".." and not rel.startswith("../"):
+            self._file_key_cache[raw_file] = rel
+            return rel
+        self._file_key_cache[raw_file] = norm
+        return norm
+
+    def _split_report_nodeid(self, nodeid: str):
+        raw_file, sep, rest = nodeid.partition("::")
+        norm_file = self._normalize_file_key(raw_file)
+        if not sep:
+            return norm_file, None
+        base = rest.split("[", 1)[0].strip()
+        if not base:
+            return norm_file, None
+        return norm_file, f"{norm_file}::{base}"
 
     def pytest_sessionstart(self, session) -> None:
         self.entered = True
@@ -205,7 +241,7 @@ class _TimingPlugin:
                 if nodeid == self._last_nodeid:
                     file_key, base_node = self._last_split
                 else:
-                    file_key, base_node = _split_nodeid(nodeid)
+                    file_key, base_node = self._split_report_nodeid(nodeid)
                     self._last_nodeid = nodeid
                     self._last_split = (file_key, base_node)
                 if file_key:

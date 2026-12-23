@@ -2354,6 +2354,7 @@ collect_ignore_glob = ["test_glob_*.py"]
         run_coverage_junit_flag_sources_regression(binary, pytest_override, tmp_dir)
         run_changed_graph_cache_regression(binary, pytest_override, tmp_dir)
         run_coverage_semantics_regressions(binary, pytest_override, tmp_dir)
+        run_subdir_rootdir_timing_cache_regression(binary, pytest_override, tmp_dir)
 
         print("All E2E tests passed!")
     finally:
@@ -3065,6 +3066,47 @@ def run_coverage_semantics_regressions(
     assert pid_counts and max(pid_counts.values()) >= 2, batch_log
     cov_json = json.loads((dyn_repo / "cov.json").read_text(encoding="utf-8"))
     assert cov_json["totals"]["percent_covered"] == 100.0, cov_json["totals"]
+
+
+def run_subdir_rootdir_timing_cache_regression(
+    binary: Path, pytest_override: str, tmp_dir: Path
+) -> None:
+    """A pytest config in a subdirectory (e.g. tests/pytest.ini) moves pytest's rootdir
+    there, so nodeids drop the `tests/` prefix. Timing entries must still be recorded
+    against fast-pytest's invocation-root-relative file keys."""
+    print("Subdirectory rootdir timing cache regression...")
+    repo = tmp_dir / "subdir-rootdir-repo"
+    write_file(
+        repo / "tests" / "pytest.ini",
+        "[pytest]\n",
+    )
+    write_file(
+        repo / "tests" / "test_a.py",
+        "def test_a():\n    assert True\n",
+    )
+    write_file(
+        repo / "tests" / "test_b.py",
+        "def test_b():\n    assert True\n",
+    )
+    cache_file = repo / ".timing-cache.json"
+
+    res = run_cmd(
+        [
+            str(binary),
+            "--cache-file",
+            str(cache_file),
+            "--pytest",
+            pytest_override,
+            "-j",
+            "2",
+        ],
+        repo,
+    )
+    assert "PASSED (2 passed)" in res.stdout, (res.stdout, res.stderr)
+    cache = json.loads(cache_file.read_text(encoding="utf-8"))
+    file_keys = [k for k in cache if not k.startswith("__meta__")]
+    assert "tests/test_a.py" in file_keys, cache
+    assert "tests/test_b.py" in file_keys, cache
 
 
 if __name__ == "__main__":
