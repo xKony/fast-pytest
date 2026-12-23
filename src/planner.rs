@@ -207,6 +207,30 @@ fn choose_worker_count_internal<'a>(
     WorkerSelection,
     Option<HashMap<&'a str, Option<SplitCandidate<'a>>>>,
 ) {
+    choose_worker_count_internal_with_mode(
+        tests,
+        cache,
+        explicit_jobs,
+        available_cores,
+        is_windows,
+        split_opts,
+        // `false` keeps the optimized coarse-to-fine path for normal runs.
+        false,
+    )
+}
+
+fn choose_worker_count_internal_with_mode<'a>(
+    tests: &'a [TestFile],
+    cache: &'a TimingCache,
+    explicit_jobs: Option<(usize, JobsSource)>,
+    available_cores: usize,
+    is_windows: bool,
+    split_opts: SplitOptions,
+    #[cfg_attr(not(test), allow(dead_code))] force_full_scan: bool,
+) -> (
+    WorkerSelection,
+    Option<HashMap<&'a str, Option<SplitCandidate<'a>>>>,
+) {
     if let Some((jobs, source)) = explicit_jobs {
         return (
             WorkerSelection {
@@ -423,23 +447,33 @@ fn choose_worker_count_internal<'a>(
             ))
         };
 
-        let mut candidates: Vec<usize> = Vec::new();
         let ideal_p = if spawn_base > 0.0 && total_est > 0.0 {
             ((total_est / (spawn_base * contention.max(1e-6)))
                 .sqrt()
                 .round() as usize)
-                .clamp(2, max_workers)
+                .clamp(2, max_workers.max(2))
         } else {
             max_workers
         };
         let radius = 3usize;
         let lo = ideal_p.saturating_sub(radius).max(2);
         let hi = (ideal_p + radius).min(max_workers);
-        if max_workers <= 64 {
-            candidates.extend(2..=max_workers);
+        let mut coarse_candidates: Vec<usize> = Vec::new();
+        if max_workers < 2 {
+            // Only one work unit exists; there is nothing to parallelize.
+        } else if max_workers <= 64 {
+            // Small core counts are cheap to evaluate exhaustively and keep exact parity.
+            coarse_candidates.extend(2..=max_workers);
         } else {
-            candidates.extend(lo..=hi);
-            // Sample endpoints/quartiles to detect non-unimodal import-cost interactions.
+            coarse_candidates.extend(lo..=hi);
+            // Dense geometric/stratified samples detect non-unimodal import-cost curves.
+            let grid = 24usize;
+            for i in 0..=grid {
+                let p = 2 + ((max_workers - 2) * i) / grid;
+                if p >= 2 && p <= max_workers {
+                    coarse_candidates.push(p);
+                }
+            }
             for p in [
                 2,
                 max_workers / 4,
@@ -447,19 +481,85 @@ fn choose_worker_count_internal<'a>(
                 (3 * max_workers) / 4,
                 max_workers,
             ] {
-                if p >= 2 && p <= max_workers && !candidates.contains(&p) {
-                    candidates.push(p);
+                if p >= 2 && p <= max_workers {
+                    coarse_candidates.push(p);
                 }
             }
-            candidates.sort_unstable();
-            candidates.dedup();
+            coarse_candidates.sort_unstable();
+            coarse_candidates.dedup();
         }
-        for &p in &candidates {
-            let Some((pred, collection_secs)) =
-                evaluate(p, &mut units_p, &mut last_split_count, &mut scratch)
-            else {
-                continue;
-            };
+
+        let mut evaluated: BTreeMap<usize, (f64, f64)> = BTreeMap::new();
+        for &p in &coarse_candidates {
+            if let Some(result) = evaluate(p, &mut units_p, &mut last_split_count, &mut scratch) {
+                evaluated.insert(p, result);
+            }
+        }
+
+        // `max_workers <= 64` performs a full scan above (at most 63 evaluations, kept
+        // exact and deterministic). For larger core counts, verify the sampled coarse
+        // curve is unimodal; when it is not, fall back to an exact scan. When it is,
+        // refine the bracketing interval around the coarse best so no interior optimum
+        // is missed while still evaluating far fewer candidates than 2..=max_workers.
+        if max_workers >= 2 && (force_full_scan || max_workers > 64) {
+            let coarse: Vec<(usize, f64)> =
+                evaluated.iter().map(|(&p, &(pred, _))| (p, pred)).collect();
+            let mut best_idx = 0usize;
+            for i in 1..coarse.len() {
+                if coarse[i].1 < coarse[best_idx].1 {
+                    best_idx = i;
+                }
+            }
+            let mut unimodal = true;
+            for i in 1..coarse.len() {
+                if i <= best_idx && coarse[i].1 > coarse[i - 1].1 {
+                    unimodal = false;
+                    break;
+                }
+                if i > best_idx && coarse[i].1 < coarse[i - 1].1 {
+                    unimodal = false;
+                    break;
+                }
+            }
+            if force_full_scan || !unimodal {
+                for p in 2..=max_workers {
+                    if evaluated.contains_key(&p) {
+                        continue;
+                    }
+                    if let Some(result) =
+                        evaluate(p, &mut units_p, &mut last_split_count, &mut scratch)
+                    {
+                        evaluated.insert(p, result);
+                    }
+                }
+            } else if !force_full_scan {
+                // Refine the full interval between the two coarse samples bracketing the
+                // best point. This interval is at most `max_workers / 24`, so exact
+                // refinement preserves full-scan parity without O(P) evaluations.
+                let refine_lo = if best_idx > 0 {
+                    coarse[best_idx - 1].0 + 1
+                } else {
+                    coarse[best_idx].0
+                };
+                let refine_hi = if best_idx + 1 < coarse.len() {
+                    coarse[best_idx + 1].0.saturating_sub(1)
+                } else {
+                    coarse[best_idx].0
+                };
+                for p in refine_lo..=refine_hi {
+                    if evaluated.contains_key(&p) {
+                        continue;
+                    }
+                    if let Some(result) =
+                        evaluate(p, &mut units_p, &mut last_split_count, &mut scratch)
+                    {
+                        evaluated.insert(p, result);
+                    }
+                }
+            }
+        }
+
+        for (&p, &(pred, collection_secs)) in &evaluated {
             let gain = best_time - pred;
             if gain >= MIN_MARGINAL_GAIN_SECS
                 && best_time > 0.0
@@ -3025,5 +3125,156 @@ mod tests {
             &plan.work_units[1].affinity_imports,
             &plan.work_units[2].affinity_imports
         ));
+    }
+
+    #[test]
+    fn planner_auto_tuning_should_match_full_scan_on_small_and_large_core_counts() {
+        use crate::cache::{BASE_COLLECTION_KEY, IMPORT_COST_PREFIX, WORKER_STARTUP_KEY};
+
+        fn synthetic_suite(files: usize, heavy_family: &str) -> (Vec<TestFile>, TimingCache) {
+            let mut tests = Vec::new();
+            let mut cache = TimingCache::new();
+            for i in 0..files {
+                let key = format!("tests/test_{i:04}.py");
+                let imports = if i % 3 == 0 {
+                    vec![heavy_family.to_string(), "common".to_string()]
+                } else if i % 3 == 1 {
+                    vec!["light".to_string(), "common".to_string()]
+                } else {
+                    vec!["common".to_string()]
+                };
+                tests.push(make_test(
+                    &key,
+                    &imports.iter().map(String::as_str).collect::<Vec<_>>(),
+                    "tests",
+                    false,
+                ));
+                cache.insert(
+                    key,
+                    if i % 5 == 0 {
+                        0.9 + (i % 7) as f64 * 0.07
+                    } else {
+                        0.08 + (i % 11) as f64 * 0.01
+                    },
+                );
+            }
+            cache.insert(WORKER_STARTUP_KEY.to_string(), 0.42);
+            cache.insert(BASE_COLLECTION_KEY.to_string(), 0.05);
+            cache.insert(format!("{IMPORT_COST_PREFIX}common"), 0.01);
+            cache.insert(format!("{IMPORT_COST_PREFIX}light"), 0.12);
+            cache.insert(format!("{IMPORT_COST_PREFIX}{heavy_family}"), 0.95);
+            (tests, cache)
+        }
+
+        let opts = SplitOptions::default();
+        let (tests, cache) = synthetic_suite(180, "pandas");
+        for cores in [8usize, 16, 32, 64] {
+            for is_windows in [false, true] {
+                let optimized =
+                    choose_worker_count_internal(&tests, &cache, None, cores, is_windows, opts);
+                let full = choose_worker_count_internal_with_mode(
+                    &tests, &cache, None, cores, is_windows, opts, true,
+                );
+                assert_eq!(
+                    optimized.0.jobs, full.0.jobs,
+                    "small-core parity mismatch cores={cores} windows={is_windows}"
+                );
+                assert_eq!(optimized.0.predicted_secs, full.0.predicted_secs);
+                assert_eq!(
+                    optimized.0.collection_overhead_secs,
+                    full.0.collection_overhead_secs
+                );
+            }
+        }
+
+        let (large_tests, large_cache) = synthetic_suite(900, "pandas");
+        for cores in [128usize, 256] {
+            let optimized =
+                choose_worker_count_internal(&large_tests, &large_cache, None, cores, false, opts);
+            let full = choose_worker_count_internal_with_mode(
+                &large_tests,
+                &large_cache,
+                None,
+                cores,
+                false,
+                opts,
+                true,
+            );
+            assert_eq!(
+                optimized.0.jobs, full.0.jobs,
+                "large-core parity mismatch cores={cores}"
+            );
+            assert_eq!(optimized.0.predicted_secs, full.0.predicted_secs);
+        }
+    }
+
+    #[test]
+    fn planner_auto_tuning_import_sum_should_be_deterministic_across_repeated_runs() {
+        use crate::cache::{BASE_COLLECTION_KEY, IMPORT_COST_PREFIX, WORKER_STARTUP_KEY};
+        let mut tests = Vec::new();
+        let mut cache = TimingCache::new();
+        for i in 0..120 {
+            let key = format!("tests/test_{i:03}.py");
+            let imports: Vec<String> = vec![
+                format!("lib{}", i % 17),
+                format!("shared{}", i % 5),
+                "common".to_string(),
+            ];
+            let refs: Vec<&str> = imports.iter().map(String::as_str).collect();
+            tests.push(make_test(&key, &refs, "tests", false));
+            cache.insert(key, 0.1 + (i % 9) as f64 * 0.03);
+        }
+        cache.insert(WORKER_STARTUP_KEY.to_string(), 0.45);
+        cache.insert(BASE_COLLECTION_KEY.to_string(), 0.04);
+        cache.insert(format!("{IMPORT_COST_PREFIX}common"), 0.01);
+        for i in 0..17 {
+            cache.insert(
+                format!("{IMPORT_COST_PREFIX}lib{i}"),
+                0.02 + i as f64 * 0.013,
+            );
+        }
+        for i in 0..5 {
+            cache.insert(
+                format!("{IMPORT_COST_PREFIX}shared{i}"),
+                0.07 + i as f64 * 0.017,
+            );
+        }
+        let first =
+            choose_worker_count_internal(&tests, &cache, None, 64, false, SplitOptions::default());
+        for _ in 0..8 {
+            let again = choose_worker_count_internal(
+                &tests,
+                &cache,
+                None,
+                64,
+                false,
+                SplitOptions::default(),
+            );
+            assert_eq!(first.0.jobs, again.0.jobs);
+            assert_eq!(first.0.predicted_secs, again.0.predicted_secs);
+            assert_eq!(
+                first.0.collection_overhead_secs,
+                again.0.collection_overhead_secs
+            );
+        }
+    }
+
+    #[test]
+    fn planner_auto_tuning_should_not_panic_when_max_workers_is_one() {
+        use crate::cache::{BASE_COLLECTION_KEY, IMPORT_COST_PREFIX, WORKER_STARTUP_KEY};
+        let tests = vec![make_test("tests/test_only.py", &["pandas"], "tests", false)];
+        let mut cache = TimingCache::new();
+        cache.insert("tests/test_only.py".to_string(), 1.5);
+        cache.insert(WORKER_STARTUP_KEY.to_string(), 0.4);
+        cache.insert(BASE_COLLECTION_KEY.to_string(), 0.05);
+        cache.insert(format!("{IMPORT_COST_PREFIX}pandas"), 0.9);
+
+        let single_core =
+            choose_worker_count_internal(&tests, &cache, None, 1, false, SplitOptions::default()).0;
+        assert_eq!(single_core.jobs, 1);
+
+        let single_unit_multi_core =
+            choose_worker_count_internal(&tests, &cache, None, 8, false, SplitOptions::default()).0;
+        assert_eq!(single_unit_multi_core.jobs, 1);
     }
 }
