@@ -2351,6 +2351,7 @@ collect_ignore_glob = ["test_glob_*.py"]
         )
         run_ignore_collect_explicit_target_regression(binary, pytest_override, tmp_dir)
         run_discovery_regression_checks(binary, pytest_override, tmp_dir)
+        run_coverage_junit_flag_sources_regression(binary, pytest_override, tmp_dir)
         run_changed_graph_cache_regression(binary, pytest_override, tmp_dir)
         run_coverage_semantics_regressions(binary, pytest_override, tmp_dir)
 
@@ -2531,6 +2532,237 @@ def run_ignore_collect_explicit_target_regression(
             repo,
         )
         assert "PASSED (1 passed)" in res.stdout, (scheduler, res.stdout, res.stderr)
+
+
+def run_coverage_junit_flag_sources_regression(
+    binary: Path, pytest_override: str, tmp_dir: Path
+) -> None:
+    """#153: isolate/merge coverage and JUnit flags from addopts, --pytest, and PYTEST_ADDOPTS."""
+    print("Coverage/JUnit flag sources regression (#153)...")
+    repo = tmp_dir / "flag-sources-repo"
+    write_file(
+        repo / "pyproject.toml",
+        """[tool.pytest.ini_options]
+addopts = "--cov=calc --cov-report=xml:cov.xml"
+""",
+    )
+    write_file(
+        repo / "calc.py",
+        "def add(a, b):\n    return a + b\n",
+    )
+    write_file(
+        repo / "test_a.py",
+        "from calc import add\n\ndef test_a():\n    assert add(1, 2) == 3\n",
+    )
+    write_file(
+        repo / "test_b.py",
+        "from calc import add\n\ndef test_b():\n    assert add(2, 2) == 4\n",
+    )
+
+    has_pytest_cov = (
+        importlib.util.find_spec("pytest_cov") is not None
+        and importlib.util.find_spec("coverage") is not None
+    )
+
+    # 1. Coverage report in pyproject addopts with parallel shards.
+    if has_pytest_cov:
+        for scheduler in ("dynamic", "static"):
+            res = run_cmd(
+                [
+                    str(binary),
+                    "--no-cache",
+                    "-j",
+                    "2",
+                    "--scheduler",
+                    scheduler,
+                    "--pytest",
+                    pytest_override,
+                ],
+                repo,
+            )
+            assert "PASSED (2 passed)" in res.stdout, (scheduler, res.stdout, res.stderr)
+            cov_xml = repo / "cov.xml"
+            assert cov_xml.is_file(), (scheduler, "cov.xml missing from addopts coverage")
+            cov_text = cov_xml.read_text(encoding="utf-8")
+            assert "calc.py" in cov_text, (scheduler, cov_text)
+            assert int(ET.parse(cov_xml).getroot().attrib["lines-valid"]) > 0
+
+        # --cov-fail-under in addopts must be enforced once after combining.
+        write_file(
+            repo / "pyproject.toml",
+            """[tool.pytest.ini_options]
+addopts = "--cov=calc --cov-report=xml:cov-fail.xml --cov-fail-under=100"
+""",
+        )
+        write_file(
+            repo / "calc.py",
+            "def add(a, b):\n    return a + b\n\ndef unused(x):\n    return x\n",
+        )
+        res_fail = run_cmd(
+            [str(binary), "--no-cache", "-j", "2", "--pytest", pytest_override],
+            repo,
+            check=False,
+        )
+        assert res_fail.returncode == 1, (res_fail.stdout, res_fail.stderr)
+
+        # Coverage flags embedded in --pytest command are isolated too.
+        write_file(
+            repo / "pyproject.toml",
+            "[tool.pytest.ini_options]\n",
+        )
+        embedded_cov_cmd = (
+            f'"{sys.executable}" -m pytest '
+            "--cov=calc --cov-report=xml:embedded-cov.xml"
+        )
+        res_embed = run_cmd(
+            [
+                str(binary),
+                "--no-cache",
+                "-j",
+                "2",
+                "--pytest",
+                embedded_cov_cmd,
+            ],
+            repo,
+        )
+        assert "PASSED (2 passed)" in res_embed.stdout, (res_embed.stdout, res_embed.stderr)
+        assert (repo / "embedded-cov.xml").is_file()
+
+        # Coverage flags from PYTEST_ADDOPTS are stripped for shards and finalized once.
+        env_cov = os.environ.copy()
+        env_cov["PYTEST_ADDOPTS"] = "--cov=calc --cov-report=xml:env-cov.xml"
+        for scheduler in ("dynamic", "static"):
+            res_env = run_cmd(
+                [
+                    str(binary),
+                    "--no-cache",
+                    "-j",
+                    "2",
+                    "--scheduler",
+                    scheduler,
+                    "--pytest",
+                    pytest_override,
+                ],
+                repo,
+                env=env_cov,
+            )
+            assert "PASSED (2 passed)" in res_env.stdout, (
+                scheduler,
+                res_env.stdout,
+                res_env.stderr,
+            )
+            assert (repo / "env-cov.xml").is_file(), (scheduler, res_env.stdout)
+        # Coverage in --pytest args must work after addopts were cleared.
+        res_plain_cov = run_cmd(
+            [
+                str(binary),
+                "--no-cache",
+                "-j",
+                "2",
+                "--pytest",
+                embedded_cov_cmd,
+            ],
+            repo,
+        )
+        assert "PASSED (2 passed)" in res_plain_cov.stdout, res_plain_cov.stdout
+        assert (repo / "embedded-cov.xml").is_file()
+
+    # 2. JUnit XML embedded in --pytest must be merged across all shards.
+    junit_embed_cmd = f'"{sys.executable}" -m pytest --junitxml=reports/user.xml'
+    res_junit = run_cmd(
+        [
+            str(binary),
+            "--no-cache",
+            "-j",
+            "2",
+            "--pytest",
+            junit_embed_cmd,
+        ],
+        repo,
+    )
+    assert "PASSED (2 passed)" in res_junit.stdout, (res_junit.stdout, res_junit.stderr)
+    user_xml = repo / "reports" / "user.xml"
+    assert user_xml.is_file(), "JUnit XML from --pytest args was not written"
+    xml_text = user_xml.read_text(encoding="utf-8")
+    assert "test_a" in xml_text and "test_b" in xml_text, xml_text
+    root = ET.parse(user_xml).getroot()
+    assert root.tag == "testsuites", xml_text
+    assert int(root.attrib["tests"]) == 2, root.attrib
+
+    # 3. JUnit XML in pyproject addopts must be merged across all shards.
+    write_file(
+        repo / "pyproject.toml",
+        """[tool.pytest.ini_options]
+addopts = "--junitxml=reports/from-addopts.xml"
+""",
+    )
+    res_addopts_junit = run_cmd(
+        [str(binary), "--no-cache", "-j", "2", "--pytest", pytest_override],
+        repo,
+    )
+    assert "PASSED (2 passed)" in res_addopts_junit.stdout, (
+        res_addopts_junit.stdout,
+        res_addopts_junit.stderr,
+    )
+    addopts_xml = repo / "reports" / "from-addopts.xml"
+    assert addopts_xml.is_file(), "JUnit XML from addopts was not written"
+    addopts_text = addopts_xml.read_text(encoding="utf-8")
+    assert "test_a" in addopts_text and "test_b" in addopts_text, addopts_text
+    root = ET.parse(addopts_xml).getroot()
+    assert root.tag == "testsuites", addopts_text
+    assert int(root.attrib["tests"]) == 2, root.attrib
+
+    # 4. JUnit XML from PYTEST_ADDOPTS must also be merged, not raced.
+    write_file(repo / "pyproject.toml", "[tool.pytest.ini_options]\n")
+    env_junit = os.environ.copy()
+    env_junit["PYTEST_ADDOPTS"] = "--junitxml=reports/from-env.xml"
+    res_env_junit = run_cmd(
+        [str(binary), "--no-cache", "-j", "2", "--pytest", pytest_override],
+        repo,
+        env=env_junit,
+    )
+    assert "PASSED (2 passed)" in res_env_junit.stdout, (
+        res_env_junit.stdout,
+        res_env_junit.stderr,
+    )
+    env_xml = repo / "reports" / "from-env.xml"
+    assert env_xml.is_file(), "JUnit XML from PYTEST_ADDOPTS was not written"
+    env_text = env_xml.read_text(encoding="utf-8")
+    assert "test_a" in env_text and "test_b" in env_text, env_text
+    root = ET.parse(env_xml).getroot()
+    assert int(root.attrib["tests"]) == 2, root.attrib
+
+    # 5. `-o addopts=...` overrides must also be scanned and isolated.
+    write_file(
+        repo / "pyproject.toml",
+        """[tool.pytest.ini_options]
+addopts = "-q"
+""",
+    )
+    res_override = run_cmd(
+        [
+            str(binary),
+            "--no-cache",
+            "-j",
+            "2",
+            "--pytest",
+            pytest_override,
+            "--",
+            "-o",
+            "addopts=--junitxml=reports/from-override.xml",
+        ],
+        repo,
+    )
+    assert "PASSED (2 passed)" in res_override.stdout, (
+        res_override.stdout,
+        res_override.stderr,
+    )
+    override_xml = repo / "reports" / "from-override.xml"
+    assert override_xml.is_file(), "JUnit XML from -o addopts override was not written"
+    override_text = override_xml.read_text(encoding="utf-8")
+    assert "test_a" in override_text and "test_b" in override_text, override_text
+    root = ET.parse(override_xml).getroot()
+    assert int(root.attrib["tests"]) == 2, root.attrib
 
 
 def run_changed_graph_cache_regression(

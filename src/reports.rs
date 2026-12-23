@@ -284,6 +284,24 @@ pub fn extract_junitxml_arg(
     Ok((extracted, remaining))
 }
 
+/// Extract `--junitxml` / `--junit-xml` across every effective pytest argument source
+/// in evaluation order (later sources win), returning the selected path and each source
+/// with the flag stripped so shards never write to a shared report path.
+pub fn extract_junitxml_sources(
+    sources: &[Vec<String>],
+) -> Result<(Option<String>, Vec<Vec<String>>), String> {
+    let mut extracted = None;
+    let mut sanitized = Vec::with_capacity(sources.len());
+    for source in sources {
+        let (path, remaining) = extract_junitxml_arg(source)?;
+        if path.is_some() {
+            extracted = path;
+        }
+        sanitized.push(remaining);
+    }
+    Ok((extracted, sanitized))
+}
+
 /// Merge multiple shard JUnit XML documents into a single valid `<testsuites>` XML document.
 ///
 /// Each shard's `<testsuite ...>...</testsuite>` element is preserved verbatim inside a
@@ -676,6 +694,7 @@ pub struct CoverageConfig {
 /// - Injects `--cov-report=` into per-shard arguments so `pytest-cov` only records its
 ///   isolated `COVERAGE_FILE` data.
 /// - Returns a `CoverageConfig` describing how to combine and report after all shards finish.
+#[allow(dead_code)]
 pub fn extract_coverage_config(extra_args: &[String]) -> (Option<CoverageConfig>, Vec<String>) {
     let has_no_cov = extra_args.iter().any(|a| a == "--no-cov");
     let has_cov = !has_no_cov
@@ -771,6 +790,114 @@ pub fn extract_coverage_config(extra_args: &[String]) -> (Option<CoverageConfig>
             precision,
         }),
         shard_args,
+    )
+}
+
+/// Resolve `pytest-cov` configuration across every effective pytest argument source.
+///
+/// Sources are passed in pytest evaluation order (config `addopts`, `PYTEST_ADDOPTS`,
+/// embedded `pytest_cmd` args, forwarded `--` args). When coverage is enabled in any
+/// source (and not disabled by a later `--no-cov`), report/fail-under flags are stripped
+/// from every source and the merged configuration is returned with each source sanitized.
+/// When coverage is not active, sources are returned unchanged.
+pub fn extract_coverage_config_sources(
+    sources: &[Vec<String>],
+) -> (Option<CoverageConfig>, Vec<Vec<String>>) {
+    let has_cov = sources
+        .iter()
+        .flat_map(|s| s.iter())
+        .any(|a| a == "--cov" || a.starts_with("--cov="));
+    let has_no_cov = sources
+        .iter()
+        .flat_map(|s| s.iter())
+        .any(|a| a == "--no-cov");
+    if !has_cov || has_no_cov {
+        return (None, sources.to_vec());
+    }
+
+    let mut reports = Vec::new();
+    let mut fail_under = None;
+    let mut append = false;
+    let mut rcfile = None;
+    let mut no_cov_on_fail = false;
+    let mut precision = None;
+    let mut saw_explicit_report = false;
+    let mut sanitized = Vec::with_capacity(sources.len());
+
+    for source in sources {
+        let mut shard_args = Vec::with_capacity(source.len());
+        let mut iter = source.iter();
+        while let Some(arg) = iter.next() {
+            if let Some(val) = arg.strip_prefix("--cov-report=") {
+                saw_explicit_report = true;
+                if !val.trim().is_empty() {
+                    reports.push(val.to_string());
+                }
+            } else if arg == "--cov-report" {
+                saw_explicit_report = true;
+                if let Some(val) = iter.next() {
+                    if !val.trim().is_empty() {
+                        reports.push(val.clone());
+                    }
+                }
+            } else if let Some(val) = arg.strip_prefix("--cov-fail-under=") {
+                if !val.trim().is_empty() {
+                    fail_under = Some(val.to_string());
+                }
+            } else if arg == "--cov-fail-under" {
+                if let Some(val) = iter.next() {
+                    if !val.trim().is_empty() {
+                        fail_under = Some(val.clone());
+                    }
+                }
+            } else if let Some(val) = arg.strip_prefix("--cov-precision=") {
+                if !val.trim().is_empty() {
+                    precision = Some(val.to_string());
+                }
+            } else if arg == "--cov-precision" {
+                if let Some(val) = iter.next() {
+                    if !val.trim().is_empty() {
+                        precision = Some(val.clone());
+                    }
+                }
+            } else if arg == "--cov-append" {
+                append = true;
+            } else if arg == "--no-cov-on-fail" {
+                no_cov_on_fail = true;
+            } else if let Some(val) = arg.strip_prefix("--cov-config=") {
+                if !val.trim().is_empty() {
+                    rcfile = Some(val.to_string());
+                }
+                shard_args.push(arg.clone());
+            } else if arg == "--cov-config" {
+                shard_args.push(arg.clone());
+                if let Some(val) = iter.next() {
+                    if !val.trim().is_empty() {
+                        rcfile = Some(val.clone());
+                    }
+                    shard_args.push(val.clone());
+                }
+            } else {
+                shard_args.push(arg.clone());
+            }
+        }
+        sanitized.push(shard_args);
+    }
+
+    if !saw_explicit_report {
+        reports.push("term".to_string());
+    }
+
+    (
+        Some(CoverageConfig {
+            reports,
+            fail_under,
+            append,
+            rcfile,
+            no_cov_on_fail,
+            precision,
+        }),
+        sanitized,
     )
 }
 
@@ -1852,6 +1979,66 @@ F                                                                        [100%]
             resolve_target_coverage_file(root, None),
             root.join("py.cov")
         );
+    }
+
+    #[test]
+    fn extract_junitxml_sources_should_strip_and_take_last_across_sources() {
+        let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let sources = vec![
+            to_vec(&["--junitxml=from-addopts.xml", "-q"]),
+            to_vec(&["--junitxml", "from-cmd.xml"]),
+            to_vec(&["-x"]),
+        ];
+        let (path, sanitized) = extract_junitxml_sources(&sources).expect("extract sources");
+        assert_eq!(path.as_deref(), Some("from-cmd.xml"));
+        assert_eq!(
+            sanitized,
+            vec![to_vec(&["-q"]), to_vec(&[]), to_vec(&["-x"])]
+        );
+
+        let err =
+            extract_junitxml_sources(&[to_vec(&["--junitxml=ok.xml"]), to_vec(&["--junitxml"])])
+                .expect_err("missing value must error");
+        assert_eq!(err, "missing value for --junitxml");
+    }
+
+    #[test]
+    fn extract_coverage_config_sources_should_merge_and_sanitize_all_sources() {
+        let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let sources = vec![
+            to_vec(&["--cov=pkg", "--cov-report=xml:cov.xml", "-q"]),
+            to_vec(&["--cov-report=term-missing"]),
+            to_vec(&["--cov-fail-under=90", "-n", "auto"]),
+            to_vec(&["--cov-append"]),
+        ];
+        let (cfg, sanitized) = extract_coverage_config_sources(&sources);
+        let cfg = cfg.expect("coverage config");
+        assert_eq!(cfg.reports, vec!["xml:cov.xml", "term-missing"]);
+        assert_eq!(cfg.fail_under.as_deref(), Some("90"));
+        assert!(cfg.append);
+        assert_eq!(
+            sanitized,
+            vec![
+                to_vec(&["--cov=pkg", "-q"]),
+                to_vec(&[]),
+                to_vec(&["-n", "auto"]),
+                to_vec(&[])
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_coverage_config_sources_should_disable_when_no_cov_present() {
+        let sources = vec![
+            vec![
+                "--cov=pkg".to_string(),
+                "--cov-report=xml:cov.xml".to_string(),
+            ],
+            vec!["--no-cov".to_string()],
+        ];
+        let (cfg, sanitized) = extract_coverage_config_sources(&sources);
+        assert!(cfg.is_none());
+        assert_eq!(sanitized, sources);
     }
 
     #[test]

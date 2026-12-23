@@ -24,9 +24,9 @@ use crate::reports::{
 };
 use crate::scheduler::{select_serial_bucket, SchedulerMode};
 use crate::worker::{
-    apply_explicit_files_env, parse_timing_payload_json, record_filtered_durations,
-    resolve_python_worker_cmd, run_dynamic_pool, run_static_bucket_warm, write_worker_script,
-    DynamicPoolOptions, PythonWorkerCmd, WarmWorker,
+    apply_explicit_files_env, parse_timing_payload_json, pytest_cmd_extra_args,
+    record_filtered_durations, resolve_python_worker_cmd, run_dynamic_pool, run_static_bucket_warm,
+    write_worker_script, DynamicPoolOptions, PythonWorkerCmd, WarmWorker,
 };
 
 /// Outcome of checking whether dynamic work-stealing can run for a plan and pytest command.
@@ -176,6 +176,30 @@ pub struct RunConfig {
     pub scheduler: SchedulerMode,
     /// Absolute paths of explicit CLI file targets (bypass runtime ignore filtering, #152).
     pub explicit_files: Vec<String>,
+    /// Sanitized `PYTEST_ADDOPTS` value for workers when the inherited environment
+    /// contained coverage/JUnit flags that were stripped for shard isolation (#153).
+    pub pytest_addopts_env: Option<String>,
+}
+
+/// Returns true if pytest arguments passed by `config` (forwarded args or embedded
+/// `pytest_cmd` args) or an additional `PythonWorkerCmd.extra_pytest_args` source
+/// already configure `--junitxml`.
+pub(crate) fn config_has_user_junitxml_with_extra(
+    config: &RunConfig,
+    extra_pytest_args: &[String],
+) -> bool {
+    let cmd_args = pytest_cmd_extra_args(&config.pytest_cmd);
+    has_junitxml_arg_in_sources([
+        config.extra_args.as_slice(),
+        cmd_args.as_slice(),
+        extra_pytest_args,
+    ])
+}
+
+/// Returns true if pytest arguments passed by `config` (forwarded args or embedded
+/// `pytest_cmd` args) already configure `--junitxml`.
+pub(crate) fn config_has_user_junitxml(config: &RunConfig) -> bool {
+    config_has_user_junitxml_with_extra(config, &[])
 }
 
 /// Output captured from a single shard (parallel bucket or serial lane).
@@ -803,6 +827,11 @@ pub fn has_junitxml_arg(extra_args: &[String]) -> bool {
     })
 }
 
+/// Returns true if any of the given pytest argument sources configures `--junitxml`.
+pub fn has_junitxml_arg_in_sources<'a>(sources: impl IntoIterator<Item = &'a [String]>) -> bool {
+    sources.into_iter().any(has_junitxml_arg)
+}
+
 /// Returns true if pytest `extra_args` request fail-fast behavior (`-x`, bundled short
 /// flags such as `-qx`, `--exitfirst`, `--maxfail=1` / `--maxfail 1`, or stepwise
 /// modes `--sw` / `--stepwise` / `--sw-reset` / `--stepwise-reset`).
@@ -1029,7 +1058,12 @@ fn run_shard_process(
 ) -> Result<ShardResult, String> {
     let config = ctx.config;
     let static_plugin = ctx.static_plugin.as_ref();
-    let has_user_junit = has_junitxml_arg(&config.extra_args);
+    let has_user_junit = match static_plugin {
+        Some(plugin) => {
+            config_has_user_junitxml_with_extra(config, &plugin.python_cmd.extra_pytest_args)
+        }
+        None => config_has_user_junitxml(config),
+    };
     let inject_junit = if static_plugin.is_some() {
         config.junit_output.is_some() && !has_user_junit
     } else {
@@ -1140,6 +1174,9 @@ fn run_shard_process(
         cmd.env("PYTEST_SHARD_ID", shard_id);
         cmd.env("PYTEST_SHARD_COUNT", shard_count.to_string());
         cmd.env("PYTHONUTF8", "1");
+        if let Some(addopts) = &config.pytest_addopts_env {
+            cmd.env("PYTEST_ADDOPTS", addopts);
+        }
 
         if config.coverage.is_some() {
             let cov_file = ctx
@@ -1371,6 +1408,65 @@ mod tests {
     }
 
     #[test]
+    fn has_junitxml_arg_in_sources_should_consider_multiple_sources() {
+        let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let forwarded = to_vec(&["-q"]);
+        let embedded = to_vec(&["--junitxml=user.xml"]);
+        assert!(has_junitxml_arg_in_sources([
+            forwarded.as_slice(),
+            embedded.as_slice()
+        ]));
+        assert!(!has_junitxml_arg_in_sources([forwarded.as_slice()]));
+    }
+
+    #[test]
+    fn config_has_user_junitxml_should_consider_python_worker_extra_args() {
+        let tmp = TempDir::create().expect("create test temp dir");
+        let config = RunConfig {
+            root: tmp.path().to_path_buf(),
+            pytest_cmd: PytestCmd::new("python", vec!["-m".to_string(), "pytest".to_string()]),
+            extra_args: vec![],
+            record_timings: false,
+            junit_output: None,
+            coverage: None,
+            fail_fast: false,
+            scheduler: SchedulerMode::Static,
+            explicit_files: Vec::new(),
+            pytest_addopts_env: None,
+        };
+        assert!(!config_has_user_junitxml(&config));
+        assert!(config_has_user_junitxml_with_extra(
+            &config,
+            &["--junitxml=reports/user.xml".to_string()]
+        ));
+    }
+
+    #[test]
+    fn config_has_user_junitxml_should_consider_embedded_pytest_cmd_args() {
+        let tmp = TempDir::create().expect("create test temp dir");
+        let config = RunConfig {
+            root: tmp.path().to_path_buf(),
+            pytest_cmd: PytestCmd::new(
+                "python",
+                vec![
+                    "-m".to_string(),
+                    "pytest".to_string(),
+                    "--junitxml=reports/user.xml".to_string(),
+                ],
+            ),
+            extra_args: vec![],
+            record_timings: false,
+            junit_output: None,
+            coverage: None,
+            fail_fast: false,
+            scheduler: SchedulerMode::Static,
+            explicit_files: Vec::new(),
+            pytest_addopts_env: None,
+        };
+        assert!(config_has_user_junitxml(&config));
+    }
+
+    #[test]
     fn has_junitxml_arg_should_detect_user_junit_flags() {
         let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
         assert!(has_junitxml_arg(&to_vec(&["--junitxml=report.xml"])));
@@ -1512,6 +1608,7 @@ exit "$EXIT_CODE"
             fail_fast: false,
             scheduler: SchedulerMode::Static,
             explicit_files: Vec::new(),
+            pytest_addopts_env: None,
         };
         let cancel = AtomicBool::new(false);
         let mut streamed_labels = Vec::new();
@@ -1547,6 +1644,7 @@ exit "$EXIT_CODE"
             fail_fast: false,
             scheduler: SchedulerMode::Static,
             explicit_files: Vec::new(),
+            pytest_addopts_env: None,
         };
         let files = vec![
             "tests/test_pass.py".to_string(),
@@ -1595,6 +1693,7 @@ exit "$EXIT_CODE"
             fail_fast: false,
             scheduler: SchedulerMode::Static,
             explicit_files: Vec::new(),
+            pytest_addopts_env: None,
         };
         let files = vec!["tests/test_a.py".to_string()];
         let junit_path = tmp.path().join("junit-shard-0.xml");
@@ -1655,6 +1754,7 @@ exit "$EXIT_CODE"
             fail_fast: false,
             scheduler: SchedulerMode::Static,
             explicit_files: Vec::new(),
+            pytest_addopts_env: None,
         };
         let cancel = AtomicBool::new(true);
         let mut callbacks = 0;
@@ -1812,6 +1912,7 @@ exit "$EXIT_CODE"
             fail_fast: true,
             scheduler: SchedulerMode::Static,
             explicit_files: Vec::new(),
+            pytest_addopts_env: None,
         };
         let cancel = AtomicBool::new(false);
         let mut streamed_labels = Vec::new();
@@ -1961,6 +2062,7 @@ def main(args, plugins=None):
             fail_fast: true,
             scheduler: SchedulerMode::Static,
             explicit_files: Vec::new(),
+            pytest_addopts_env: None,
         };
         let cancel = AtomicBool::new(false);
         let mut reported = Vec::new();
@@ -2121,6 +2223,7 @@ def main(args):
             fail_fast: true,
             scheduler: SchedulerMode::Dynamic,
             explicit_files: Vec::new(),
+            pytest_addopts_env: None,
         };
         let cancel = AtomicBool::new(false);
         let mut reported = Vec::new();
@@ -2257,6 +2360,7 @@ def main(args):
             fail_fast: true,
             scheduler: SchedulerMode::Dynamic,
             explicit_files: Vec::new(),
+            pytest_addopts_env: None,
         };
         let cancel = AtomicBool::new(false);
         let mut reported_count = 0usize;
@@ -2456,6 +2560,7 @@ def main(args):
             fail_fast: false,
             scheduler: SchedulerMode::Static,
             explicit_files: Vec::new(),
+            pytest_addopts_env: None,
         };
         let cancel = AtomicBool::new(false);
         let start = Instant::now();
@@ -2546,6 +2651,7 @@ def main(args):
             fail_fast: false,
             scheduler: SchedulerMode::Dynamic,
             explicit_files: Vec::new(),
+            pytest_addopts_env: None,
         };
         let cancel = AtomicBool::new(false);
         let start = Instant::now();
@@ -2623,6 +2729,7 @@ def main(args, plugins=None):
             fail_fast: false,
             scheduler: SchedulerMode::Static,
             explicit_files: Vec::new(),
+            pytest_addopts_env: None,
         };
         let cancel = AtomicBool::new(false);
 
@@ -2761,6 +2868,7 @@ def main(args, plugins=None):
             fail_fast: false,
             scheduler,
             explicit_files: Vec::new(),
+            pytest_addopts_env: None,
         };
         let cancel = AtomicBool::new(false);
 
@@ -2892,6 +3000,7 @@ def main(args, plugins=None):
             fail_fast: false,
             scheduler: SchedulerMode::Static,
             explicit_files: Vec::new(),
+            pytest_addopts_env: None,
         };
         let cancel = AtomicBool::new(false);
 
@@ -3013,6 +3122,7 @@ def main(args, plugins=None):
             fail_fast: true,
             scheduler: SchedulerMode::Dynamic,
             explicit_files: Vec::new(),
+            pytest_addopts_env: None,
         };
         let cancel = AtomicBool::new(false);
         let start = std::time::Instant::now();
