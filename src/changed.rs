@@ -12,7 +12,7 @@ use crate::cache::FlatJsonParser;
 use crate::discovery::{
     analyze_conftest, analyze_python_source, discover_test_files_with_config,
     find_nearest_conftest, has_ancestor_in, map_maybe_parallel, matches_python_files,
-    normalize_rel_path, read_python_source, resolve_walk_roots, walk_files, wildcard_match,
+    normalize_rel_path, read_python_source, resolve_walk_targets, walk_files, wildcard_match,
     ConftestIgnoreRules, ConftestMetadata, TestFile, PARALLEL_READ_THRESHOLD,
 };
 use crate::imports::{expand_affinity_and_gui_imports, extract_import_targets, ModulePath};
@@ -39,7 +39,7 @@ fn changed_graph_cache_path(cache_file: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-const CHANGED_GRAPH_CACHE_VERSION: u32 = 1;
+const CHANGED_GRAPH_CACHE_VERSION: u32 = 2;
 
 #[derive(Clone)]
 struct CachedTestMeta {
@@ -53,6 +53,7 @@ struct CachedConftestMeta {
     blocks_splitting: bool,
     collect_ignore: Vec<String>,
     collect_ignore_glob: Vec<String>,
+    gui_imports: BTreeSet<String>,
 }
 
 #[derive(Clone)]
@@ -153,6 +154,8 @@ fn serialize_changed_graph_cache(files: &BTreeMap<String, ChangedGraphFileEntry>
                 write_string_slice_array(&mut out, &meta.collect_ignore);
                 out.push_str(", \"collect_ignore_glob\": ");
                 write_string_slice_array(&mut out, &meta.collect_ignore_glob);
+                out.push_str(", \"gui_imports\": ");
+                write_string_array(&mut out, meta.gui_imports.iter().cloned());
                 out.push('}');
             }
         }
@@ -302,6 +305,7 @@ fn parse_cached_conftest_meta(parser: &mut FlatJsonParser<'_>) -> Option<CachedC
     let mut blocks_splitting = None;
     let mut collect_ignore = None;
     let mut collect_ignore_glob = None;
+    let mut gui_imports = None;
     loop {
         parser.skip_ws();
         match parser.peek()? {
@@ -319,6 +323,9 @@ fn parse_cached_conftest_meta(parser: &mut FlatJsonParser<'_>) -> Option<CachedC
             "blocks_splitting" => blocks_splitting = Some(parse_bool(parser)?),
             "collect_ignore" => collect_ignore = Some(parse_string_list(parser)?),
             "collect_ignore_glob" => collect_ignore_glob = Some(parse_string_list(parser)?),
+            "gui_imports" => {
+                gui_imports = Some(parse_string_list(parser)?.into_iter().collect());
+            }
             _ => return None,
         }
         parser.skip_ws();
@@ -332,6 +339,7 @@ fn parse_cached_conftest_meta(parser: &mut FlatJsonParser<'_>) -> Option<CachedC
         blocks_splitting: blocks_splitting?,
         collect_ignore: collect_ignore?,
         collect_ignore_glob: collect_ignore_glob?,
+        gui_imports: gui_imports?,
     })
 }
 
@@ -646,17 +654,21 @@ pub fn discover_changed_tests_with_overrides_and_cache(
         return discover_test_files_with_config(root, search_paths, serial_patterns, &pytest_cfg);
     }
 
-    let roots_to_walk = resolve_walk_roots(root, search_paths, &pytest_cfg)?;
+    let roots_to_walk = resolve_walk_targets(root, search_paths, &pytest_cfg)?;
     let mut explicit_file_keys: HashSet<String> = HashSet::new();
     let mut explicit_dir_roots: Vec<PathBuf> = Vec::new();
     let mut explicit_dir_keys: BTreeSet<String> = BTreeSet::new();
     let mut dir_prefixes: Vec<String> = Vec::new();
+    let mut node_targets: BTreeMap<String, String> = BTreeMap::new();
     let mut walk_all_dirs = false;
-    for r in &roots_to_walk {
+    for (r, node_suffix) in &roots_to_walk {
         let rel = r.strip_prefix(root).unwrap_or(r);
         let norm = normalize_rel_path(rel);
         if r.is_file() {
-            explicit_file_keys.insert(norm);
+            explicit_file_keys.insert(norm.clone());
+            if let Some(node_suffix) = node_suffix {
+                node_targets.insert(norm.clone(), format!("{norm}{node_suffix}"));
+            }
         } else if norm.is_empty() {
             walk_all_dirs = true;
             explicit_dir_keys.insert(norm);
@@ -845,6 +857,7 @@ pub fn discover_changed_tests_with_overrides_and_cache(
                 blocks_splitting: meta.blocks_splitting,
                 collect_ignore: meta.collect_ignore,
                 collect_ignore_glob: meta.collect_ignore_glob,
+                gui_imports: meta.gui_imports,
             });
         }
         let test_meta = if cand.is_test_in_scope && pattern_serial {
@@ -870,6 +883,7 @@ pub fn discover_changed_tests_with_overrides_and_cache(
                 blocks_splitting: meta.blocks_splitting,
                 collect_ignore: meta.collect_ignore.clone(),
                 collect_ignore_glob: meta.collect_ignore_glob.clone(),
+                gui_imports: meta.gui_imports.clone(),
             }),
         });
 
@@ -974,6 +988,7 @@ pub fn discover_changed_tests_with_overrides_and_cache(
     // The reverse-import graph in `module_imports` is already complete, so expansion can run
     // in parallel across selected tests while preserving sorted deterministic output order.
     let mut blocked_conftest_dirs: BTreeSet<String> = BTreeSet::new();
+    let mut conftest_gui_imports: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut ignore_rules = ConftestIgnoreRules::default();
     let mut checked_dirs: HashSet<String> = HashSet::new();
     for &id in &selected_ids {
@@ -988,13 +1003,16 @@ pub fn discover_changed_tests_with_overrides_and_cache(
                 if meta.blocks_splitting {
                     blocked_conftest_dirs.insert(norm_dir.clone());
                 }
+                if !meta.gui_imports.is_empty() {
+                    conftest_gui_imports.insert(norm_dir.clone(), meta.gui_imports.clone());
+                }
                 ignore_rules.push(&norm_dir, &meta.collect_ignore, &meta.collect_ignore_glob);
             }
             cursor = dir.parent();
         }
     }
-
     struct PendingSelected {
+        original_key: String,
         key: String,
         meta: TestMetadata,
         import_targets: Arc<BTreeSet<String>>,
@@ -1014,9 +1032,16 @@ pub fn discover_changed_tests_with_overrides_and_cache(
             continue;
         };
         let conftest_dir = find_nearest_conftest(key, &conftest_dirs);
-        let split_safe = meta.split_safe && !has_ancestor_in(key, &blocked_conftest_dirs);
+        let split_safe = meta.split_safe
+            && !has_ancestor_in(key, &blocked_conftest_dirs)
+            && !node_targets.contains_key(key);
+        let final_key = node_targets
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| key.to_string());
         pending.push(PendingSelected {
-            key: key.to_string(),
+            original_key: key.to_string(),
+            key: final_key,
             meta,
             import_targets,
             conftest_dir,
@@ -1025,10 +1050,18 @@ pub fn discover_changed_tests_with_overrides_and_cache(
     }
 
     let results = map_maybe_parallel(&pending, PARALLEL_READ_THRESHOLD, |item| {
-        let (affinity_imports, gui_imports) =
+        let (affinity_imports, mut gui_imports) =
             expand_affinity_and_gui_imports(&item.import_targets, |target| {
                 module_imports.get(target).map(|(_, rc)| Arc::clone(rc))
             });
+        let mut cursor = Path::new(&item.original_key).parent();
+        while let Some(dir) = cursor {
+            let norm_dir = normalize_rel_path(dir);
+            if let Some(imports) = conftest_gui_imports.get(&norm_dir) {
+                gui_imports.extend(imports.iter().cloned());
+            }
+            cursor = dir.parent();
+        }
         TestFile {
             key: item.key.clone(),
             affinity_imports,
@@ -2973,6 +3006,7 @@ mod tests {
                     blocks_splitting: true,
                     collect_ignore: vec!["ignored.py".to_string()],
                     collect_ignore_glob: vec!["*_skip.py".to_string()],
+                    gui_imports: BTreeSet::from(["tkinter".to_string()]),
                 }),
             },
         );

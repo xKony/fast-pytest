@@ -184,6 +184,138 @@ def test_serial_lane_env():
     run_cmd(["git", "commit", "-q", "-m", "initial"], repo)
 
 
+def run_discovery_regression_checks(
+    binary: Path, pytest_override: str, tmp_dir: Path
+) -> None:
+    # #115: positional pytest node IDs are accepted and forwarded.
+    node_repo = tmp_dir / "discovery-node-id"
+    write_file(
+        node_repo / "tests" / "test_a.py",
+        "def test_ok():\n    assert True\n\ndef test_other():\n    assert False\n",
+    )
+    res_node = run_cmd(
+        [
+            str(binary),
+            "tests/test_a.py::test_ok",
+            "--dry-run",
+            "-v",
+            "--no-cache",
+            "--pytest",
+            pytest_override,
+        ],
+        node_repo,
+    )
+    assert "tests/test_a.py::test_ok" in res_node.stdout, res_node.stdout
+    assert "test_other" not in res_node.stdout, res_node.stdout
+    res_node_run = run_cmd(
+        [
+            str(binary),
+            "tests/test_a.py::test_ok",
+            "--no-cache",
+            "--pytest",
+            pytest_override,
+        ],
+        node_repo,
+    )
+    assert "PASSED (1 passed)" in res_node_run.stdout, res_node_run.stdout
+
+    # #128: function-local collect_ignore reassignment must not clear module list.
+    ignore_repo = tmp_dir / "discovery-collect-ignore-local"
+    write_file(
+        ignore_repo / "conftest.py",
+        "collect_ignore = ['tests/test_a.py']\ndef helper():\n    collect_ignore = ['local']\n",
+    )
+    write_file(
+        ignore_repo / "tests" / "test_a.py",
+        "def test_a():\n    assert False, 'ignored by collect_ignore'\n",
+    )
+    write_file(
+        ignore_repo / "tests" / "test_b.py",
+        "def test_b():\n    assert True\n",
+    )
+    res_ignore = run_cmd(
+        [str(binary), "--no-cache", "--pytest", pytest_override], ignore_repo
+    )
+    assert "PASSED (1 passed)" in res_ignore.stdout, res_ignore.stdout
+
+    # #132: GUI imports in ancestor conftest.py route tests to GUI lane.
+    conftest_gui_repo = tmp_dir / "discovery-conftest-gui"
+    write_file(
+        conftest_gui_repo / "tests" / "conftest.py",
+        "import pytest\nimport PySide6\n\n@pytest.fixture\ndef qapp():\n    return PySide6\n",
+    )
+    for name in ("test_a.py", "test_b.py"):
+        write_file(
+            conftest_gui_repo / "tests" / name,
+            "def test_uses_qapp(qapp):\n    assert qapp is not None\n",
+        )
+    live_env = os.environ.copy()
+    live_env["QT_QPA_PLATFORM"] = "xcb"
+    res_conftest_gui = run_cmd(
+        [str(binary), "-j", "4", "--dry-run", "-v", "--no-cache", "--pytest", pytest_override],
+        conftest_gui_repo,
+        env=live_env,
+    )
+    assert "grouped 2 GUI test file(s) (PySide6)" in res_conftest_gui.stdout, (
+        res_conftest_gui.stdout
+    )
+
+    # #165: forwarded -c custom.ini cache_dir is pre-created without stray .pytest_cache.
+    cache_repo = tmp_dir / "discovery-custom-config-cache"
+    write_file(
+        cache_repo / "custom.ini",
+        "[pytest]\ncache_dir = .customcache\n",
+    )
+    for name in ("test_a.py", "test_b.py"):
+        write_file(
+            cache_repo / name,
+            f"def test_{name[5]}():\n    assert True\n",
+        )
+    res_cache = run_cmd(
+        [
+            str(binary),
+            "-j",
+            "2",
+            "--no-cache",
+            "--pytest",
+            pytest_override,
+            "--",
+            "-c",
+            "custom.ini",
+        ],
+        cache_repo,
+    )
+    assert "PASSED (2 passed)" in res_cache.stdout, res_cache.stdout
+    assert (cache_repo / ".customcache").is_dir(), "configured cache dir missing"
+    assert not (cache_repo / ".pytest_cache").exists(), "stray .pytest_cache created"
+
+    # #79 item 4: positional path outside --root errors clearly.
+    outside_parent = tmp_dir / "discovery-outside-root"
+    outside_repo = outside_parent / "repo"
+    outside_file = outside_parent / "test_outside.py"
+    write_file(
+        outside_repo / "tests" / "test_in.py",
+        "def test_in():\n    assert True\n",
+    )
+    write_file(outside_file, "def test_outside():\n    assert True\n")
+    res_outside = run_cmd(
+        [
+            str(binary),
+            "--root",
+            str(outside_repo),
+            str(outside_file),
+            "--dry-run",
+            "--no-cache",
+            "--pytest",
+            pytest_override,
+        ],
+        outside_parent,
+        check=False,
+    )
+    assert res_outside.returncode == 2, (res_outside.returncode, res_outside.stderr)
+    assert "outside --root" in res_outside.stderr, res_outside.stderr
+
+
 def main() -> None:
     binary = resolve_binary(sys.argv)
     pytest_override = f'"{sys.executable}" -m pytest'
@@ -2218,6 +2350,7 @@ collect_ignore_glob = ["test_glob_*.py"]
             binary, tmp_dir, pytest_override
         )
         run_ignore_collect_explicit_target_regression(binary, pytest_override, tmp_dir)
+        run_discovery_regression_checks(binary, pytest_override, tmp_dir)
         run_changed_graph_cache_regression(binary, pytest_override, tmp_dir)
 
         print("All E2E tests passed!")
@@ -2450,7 +2583,7 @@ def run_changed_graph_cache_regression(
     )
     assert "tests/test_helper.py" in res_corrupt.stdout, res_corrupt.stdout
     reparsed = json.loads(graph_cache.read_text(encoding="utf-8"))
-    assert reparsed.get("version") == 1, reparsed
+    assert isinstance(reparsed.get("version"), int) and reparsed["version"] >= 1, reparsed
     assert "files" in reparsed, reparsed
 
     # Sidecar must not be reported as a changed file that triggers a full run.

@@ -3270,13 +3270,11 @@ mod tests {
         cache.insert(format!("{IMPORT_COST_PREFIX}pandas"), 0.9);
 
         let single_core =
-            choose_worker_count_internal(&tests, &cache, None, 1, false, SplitOptions::default())
-                .0;
+            choose_worker_count_internal(&tests, &cache, None, 1, false, SplitOptions::default()).0;
         assert_eq!(single_core.jobs, 1);
 
         let single_unit_multi_core =
-            choose_worker_count_internal(&tests, &cache, None, 8, false, SplitOptions::default())
-                .0;
+            choose_worker_count_internal(&tests, &cache, None, 8, false, SplitOptions::default()).0;
         assert_eq!(single_unit_multi_core.jobs, 1);
     }
 }
