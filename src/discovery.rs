@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -208,8 +209,8 @@ pub(crate) fn should_skip_dir(
     if is_virtualenv_dir(dir) {
         return true;
     }
-    let rel = dir.strip_prefix(root).unwrap_or(dir);
-    let rel_key = normalize_rel_path(rel);
+    let rel = relative_to_root(root, dir).unwrap_or(Cow::Borrowed(dir));
+    let rel_key = normalize_rel_path(&rel);
     norecursedirs
         .iter()
         .any(|pattern| path_matches_pattern(pattern, name, &rel_key))
@@ -218,7 +219,7 @@ pub(crate) fn should_skip_dir(
 /// Returns true if `dir` (or any directory between `root` and `dir`, inclusive) would be
 /// pruned by `norecursedirs` when walking from `root`.
 pub(crate) fn dir_is_pruned_from_root(root: &Path, dir: &Path, norecursedirs: &[String]) -> bool {
-    let Ok(rel) = dir.strip_prefix(root) else {
+    let Some(rel) = relative_to_root(root, dir) else {
         return false;
     };
     let mut current = root.to_path_buf();
@@ -317,6 +318,7 @@ pub fn resolve_walk_targets(
             if !path_is_within_root(root, &full) {
                 return Err(format!("search path is outside --root: {}", p.display()));
             }
+            let full = rebase_path_under_root(root, &full);
             explicit.push((full, node_suffix.map(str::to_string)));
         }
         Ok(explicit)
@@ -357,7 +359,7 @@ pub fn discover_test_files_with_cached_pyproject(
     )
 }
 
-fn path_is_within_root(root: &Path, full: &Path) -> bool {
+fn lexical_path_is_within_root(root: &Path, full: &Path) -> bool {
     let Ok(rel) = full.strip_prefix(root) else {
         return false;
     };
@@ -375,6 +377,39 @@ fn path_is_within_root(root: &Path, full: &Path) -> bool {
         }
     }
     true
+}
+
+/// True when `full` is `root` or lies beneath it. Existing paths are compared after
+/// canonicalization so symlink aliases (e.g. macOS `/var` vs `/private/var`) match; when
+/// either path cannot be canonicalized, fall back to a lexical comparison.
+fn path_is_within_root(root: &Path, full: &Path) -> bool {
+    if let (Ok(canon_root), Ok(canon_full)) = (fs::canonicalize(root), fs::canonicalize(full)) {
+        return lexical_path_is_within_root(&canon_root, &canon_full);
+    }
+    lexical_path_is_within_root(root, full)
+}
+
+/// Compute `path` relative to `root`, resolving symlink/canonicalization differences
+/// (such as macOS `/var` vs `/private/var`) when lexical stripping fails.
+pub(crate) fn relative_to_root<'a>(root: &Path, path: &'a Path) -> Option<Cow<'a, Path>> {
+    if let Ok(rel) = path.strip_prefix(root) {
+        return Some(Cow::Borrowed(rel));
+    }
+    let canon_root = fs::canonicalize(root).ok()?;
+    let canon_path = fs::canonicalize(path).ok()?;
+    canon_path
+        .strip_prefix(&canon_root)
+        .ok()
+        .map(|rel| Cow::Owned(rel.to_path_buf()))
+}
+
+/// Re-express `full` under `root`'s spelling after validation so downstream
+/// `strip_prefix(root)` and `root.join(...)` stay consistent across symlink aliases.
+fn rebase_path_under_root(root: &Path, full: &Path) -> PathBuf {
+    match relative_to_root(root, full) {
+        Some(rel) => root.join(rel.as_ref()),
+        None => full.to_path_buf(),
+    }
 }
 
 /// Split a positional pytest target into `(filesystem_part, node_suffix)` when it is a
@@ -422,14 +457,14 @@ pub fn discover_test_files_with_config(
             .iter()
             .map(|(p, _)| p)
             .filter(|p| p.is_dir())
-            .filter_map(|p| p.strip_prefix(root).ok().map(normalize_rel_path))
+            .filter_map(|p| relative_to_root(root, p).map(|rel| normalize_rel_path(&rel)))
             .collect()
     };
 
     for (walk_root, node_suffix) in &roots_to_walk {
         if walk_root.is_file() {
-            let rel = walk_root.strip_prefix(root).unwrap_or(walk_root);
-            let key = normalize_rel_path(rel);
+            let rel = relative_to_root(root, walk_root).unwrap_or(Cow::Borrowed(walk_root));
+            let key = normalize_rel_path(&rel);
             explicit_files.insert(key.clone());
             if let Some(node_suffix) = node_suffix {
                 node_targets.insert(key.clone(), format!("{key}{node_suffix}"));
@@ -440,16 +475,16 @@ pub fn discover_test_files_with_config(
         walk_files(root, walk_root, &norecursedirs, &mut |path, name| {
             if name == "conftest.py" {
                 if let Some(dir) = path.parent() {
-                    if let Ok(rel_dir) = dir.strip_prefix(root) {
-                        let norm_dir = normalize_rel_path(rel_dir);
+                    if let Some(rel_dir) = relative_to_root(root, dir) {
+                        let norm_dir = normalize_rel_path(&rel_dir);
                         conftest_dirs.insert(norm_dir.clone());
                         conftest_files
                             .entry(norm_dir)
                             .or_insert_with(|| path.to_path_buf());
                     }
                 }
-            } else if let Ok(rel) = path.strip_prefix(root) {
-                let key = normalize_rel_path(rel);
+            } else if let Some(rel) = relative_to_root(root, path) {
+                let key = normalize_rel_path(&rel);
                 if matches_python_files(&python_files, name, &key) {
                     discovered.entry(key).or_insert_with(|| path.to_path_buf());
                 }
@@ -3488,6 +3523,42 @@ def helper():
         )
         .expect_err("escaped path should error");
         assert!(err.contains("outside --root"), "unexpected error: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_should_accept_absolute_target_through_symlinked_root_alias() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = crate::process::TempDir::create().expect("create temp dir");
+        let root = tmp.path().join("real-proj");
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(root.join("tests/test_a.py"), "def test_ok(): pass\n").unwrap();
+        let alias = tmp.path().join("alias-proj");
+        symlink(&root, &alias).unwrap();
+
+        let alias_target = alias.join("tests/test_a.py");
+        assert!(path_is_within_root(&root, &alias_target));
+
+        let tests = discover_test_files_with_config(
+            &root,
+            std::slice::from_ref(&alias_target),
+            &[],
+            &PytestConfig::default(),
+        )
+        .expect("discover via symlinked root alias");
+        assert_eq!(tests.len(), 1);
+        assert_eq!(tests[0].key, "tests/test_a.py");
+
+        let reverse_alias = discover_test_files_with_config(
+            &alias,
+            &[root.join("tests/test_a.py")],
+            &[],
+            &PytestConfig::default(),
+        )
+        .expect("discover with symlinked root and real target");
+        assert_eq!(reverse_alias.len(), 1);
+        assert_eq!(reverse_alias[0].key, "tests/test_a.py");
     }
 
     #[test]

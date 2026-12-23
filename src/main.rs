@@ -24,7 +24,9 @@ use cache::{
     update_import_costs, update_startup_overhead, update_worker_startup,
 };
 use changed::discover_changed_tests_with_overrides_and_cache;
-use discovery::{available_cores, discover_test_files_with_overrides, split_node_id_target};
+use discovery::{
+    available_cores, discover_test_files_with_overrides, relative_to_root, split_node_id_target,
+};
 use gui::{apply_live_display_gui_guard, DisplayEnv};
 use planner::{
     choose_workers_and_build_plan, ExecutionPlan, JobsSource, SplitOptions, DEFAULT_SPLIT_THRESHOLD,
@@ -286,6 +288,10 @@ fn run() -> Result<ExitCode, String> {
         .search_paths
         .iter()
         .filter(|p| p.is_file())
+        .map(|p| match relative_to_root(&opts.root, p) {
+            Some(rel) => opts.root.join(rel.as_ref()),
+            None => p.clone(),
+        })
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
     let config = RunConfig {

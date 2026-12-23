@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
@@ -628,10 +629,8 @@ pub fn discover_changed_tests_with_overrides_and_cache(
     overrides: &PytestOverrides,
     use_persistent_cache: bool,
 ) -> Result<Vec<TestFile>, String> {
-    let ignored_cache_keys = cache_file
-        .strip_prefix(root)
-        .ok()
-        .map(normalize_rel_path)
+    let ignored_cache_keys = relative_to_root(root, cache_file)
+        .map(|rel| normalize_rel_path(&rel))
         .filter(|s| !s.is_empty())
         .map(|key| {
             let mut graph = key.clone();
@@ -662,8 +661,8 @@ pub fn discover_changed_tests_with_overrides_and_cache(
     let mut node_targets: BTreeMap<String, String> = BTreeMap::new();
     let mut walk_all_dirs = false;
     for (r, node_suffix) in &roots_to_walk {
-        let rel = r.strip_prefix(root).unwrap_or(r);
-        let norm = normalize_rel_path(rel);
+        let rel = relative_to_root(root, r).unwrap_or(Cow::Borrowed(r.as_path()));
+        let norm = normalize_rel_path(&rel);
         if r.is_file() {
             explicit_file_keys.insert(norm.clone());
             if let Some(node_suffix) = node_suffix {
@@ -718,8 +717,8 @@ pub fn discover_changed_tests_with_overrides_and_cache(
         let mut conftest_dir = None;
         if name == "conftest.py" {
             if let Some(dir) = path.parent() {
-                if let Ok(rel_dir) = dir.strip_prefix(root) {
-                    let norm_dir = normalize_rel_path(rel_dir);
+                if let Some(rel_dir) = relative_to_root(root, dir) {
+                    let norm_dir = normalize_rel_path(&rel_dir);
                     conftest_dirs.insert(norm_dir.clone());
                     conftest_dir = Some(norm_dir);
                 }
@@ -728,10 +727,10 @@ pub fn discover_changed_tests_with_overrides_and_cache(
         if !name.ends_with(".py") {
             return;
         }
-        let Ok(rel) = path.strip_prefix(root) else {
+        let Some(rel) = relative_to_root(root, path) else {
             return;
         };
-        let key = normalize_rel_path(rel);
+        let key = normalize_rel_path(&rel);
         if !candidate_keys.insert(key.clone()) {
             return;
         }
