@@ -1713,6 +1713,23 @@ exit "$EXIT_CODE"
     }
 
     #[test]
+    fn prepare_pytest_cache_dir_should_honor_forwarded_custom_config_file() {
+        let tmp = TempDir::create().expect("create test temp dir");
+        let root = tmp.path();
+        fs::write(
+            root.join("custom.ini"),
+            "[pytest]\ncache_dir = .customcache\n",
+        )
+        .unwrap();
+        prepare_pytest_cache_dir(root, &["-c".to_string(), "custom.ini".to_string()], false);
+        assert!(root.join(".customcache/CACHEDIR.TAG").is_file());
+        assert!(
+            !root.join(".pytest_cache").exists(),
+            "must not create stray .pytest_cache"
+        );
+    }
+
+    #[test]
     fn run_plan_should_merge_junit_xml_and_skip_serial_lane_on_fail_fast() {
         let tmp = TempDir::create().expect("create test temp dir");
         let pytest_cmd = create_stub_pytest(tmp.path());

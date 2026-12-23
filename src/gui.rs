@@ -24,6 +24,7 @@ const GUI_MODULES: &[(&str, GuiToolkit)] = &[
     ("PySide6", GuiToolkit::Qt),
     ("customtkinter", GuiToolkit::Other),
     ("dearpygui", GuiToolkit::Other),
+    ("gi", GuiToolkit::Other),
     ("kivy", GuiToolkit::Other),
     ("pyautogui", GuiToolkit::Other),
     ("pygame", GuiToolkit::Sdl),
@@ -238,6 +239,7 @@ mod tests {
             );
         }
         assert_eq!(classify_gui_module("PySide6"), Some(GuiToolkit::Qt));
+        assert_eq!(classify_gui_module("gi"), Some(GuiToolkit::Other));
         assert_eq!(classify_gui_module("pytestqt"), Some(GuiToolkit::Qt));
         assert_eq!(classify_gui_module("pygame"), Some(GuiToolkit::Sdl));
         assert_eq!(classify_gui_module("tkinter"), Some(GuiToolkit::Other));

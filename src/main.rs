@@ -24,7 +24,7 @@ use cache::{
     update_startup_overhead, update_worker_startup,
 };
 use changed::discover_changed_tests_with_overrides;
-use discovery::{available_cores, discover_test_files_with_overrides};
+use discovery::{available_cores, discover_test_files_with_overrides, split_node_id_target};
 use gui::{apply_live_display_gui_guard, DisplayEnv};
 use planner::{
     choose_workers_and_build_plan, ExecutionPlan, JobsSource, SplitOptions, DEFAULT_SPLIT_THRESHOLD,
@@ -707,7 +707,17 @@ where
                 ));
             }
             _ => {
-                search_paths.push(resolve_path(Path::new(&arg), cwd));
+                let (path_part, node_suffix) = split_node_id_target(&arg);
+                let resolved = resolve_path(Path::new(path_part), cwd);
+                if let Some(node_suffix) = node_suffix {
+                    search_paths.push(PathBuf::from(format!(
+                        "{}{}",
+                        resolved.to_string_lossy(),
+                        node_suffix
+                    )));
+                } else {
+                    search_paths.push(resolved);
+                }
             }
         }
     }

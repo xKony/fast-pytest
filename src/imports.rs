@@ -389,7 +389,7 @@ pub(crate) fn import_idf_weight(doc_freq: usize, total_docs: usize) -> f64 {
 /// Fast-paths lines without `#`, `"`, `'`, or active triple-quoted/continuation state
 /// to avoid copying into a scratch buffer.
 pub(crate) fn for_each_logical_code_line(source: &str, on_line: impl FnMut(&str)) {
-    for_each_logical_code_line_with_strings(source, on_line, |_, _| {});
+    for_each_logical_code_line_with_all_strings(source, on_line, |_, _| {}, |_, _| {});
 }
 
 /// Iterate over logical Python code lines while also notifying `on_string(code_before, content)`
@@ -397,14 +397,29 @@ pub(crate) fn for_each_logical_code_line(source: &str, on_line: impl FnMut(&str)
 ///
 /// `code_before` contains the stripped code preceding the string literal on the current line
 /// (or the accumulated continuation prefix when the literal opens right after a `\` break).
+#[cfg(test)]
 pub(crate) fn for_each_logical_code_line_with_strings(
+    source: &str,
+    on_line: impl FnMut(&str),
+    on_string: impl FnMut(&str, &str),
+) {
+    for_each_logical_code_line_with_all_strings(source, on_line, on_string, |_, _| {});
+}
+
+/// Like [`for_each_logical_code_line_with_strings`], but also invokes `on_triple(code_before,
+/// content)` for closed triple-quoted string literals. `code_before` is the code preceding the
+/// opening triple quote on the line where the literal opened.
+pub(crate) fn for_each_logical_code_line_with_all_strings(
     source: &str,
     mut on_line: impl FnMut(&str),
     mut on_string: impl FnMut(&str, &str),
+    mut on_triple: impl FnMut(&str, &str),
 ) {
     let mut in_triple: Option<u8> = None;
     let mut continued = String::new();
     let mut code_chunk = String::new();
+    let mut triple_content = String::new();
+    let mut triple_code_before = String::new();
 
     for raw_line in source.lines() {
         let bytes = raw_line.as_bytes();
@@ -434,16 +449,23 @@ pub(crate) fn for_each_logical_code_line_with_strings(
         while i < len {
             if let Some(q) = in_triple {
                 if bytes[i] == b'\\' {
-                    i = (i + 2).min(len);
+                    let end = (i + 2).min(len);
+                    triple_content.push_str(&raw_line[i..end]);
+                    i = end;
                     continue;
                 }
                 if i + 2 < len && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
                     in_triple = None;
+                    on_triple(&triple_code_before, &triple_content);
+                    triple_content.clear();
+                    triple_code_before.clear();
                     i += 3;
                     seg_start = i;
                     continue;
                 }
-                i += 1;
+                let ch = raw_line[i..].chars().next().unwrap_or(' ');
+                triple_content.push(ch);
+                i += ch.len_utf8();
                 continue;
             }
 
@@ -459,6 +481,13 @@ pub(crate) fn for_each_logical_code_line_with_strings(
                     code_chunk.push_str(&raw_line[seg_start..i]);
                     if i + 2 < len && bytes[i + 1] == q && bytes[i + 2] == q {
                         in_triple = Some(q);
+                        triple_code_before =
+                            if !continued.is_empty() && code_chunk.trim().is_empty() {
+                                continued.clone()
+                            } else {
+                                code_chunk.clone()
+                            };
+                        triple_content.clear();
                         i += 3;
                         seg_start = len;
                     } else {
@@ -541,6 +570,15 @@ impl ImportTargetExtractor {
 
     pub(crate) fn process_line(&mut self, raw_code: &str) {
         let line = raw_code.trim();
+        if line.is_empty() {
+            return;
+        }
+        for statement in split_unquoted_semicolons(line) {
+            self.process_statement(statement.trim());
+        }
+    }
+
+    fn process_statement(&mut self, line: &str) {
         if line.is_empty() {
             return;
         }
@@ -633,13 +671,48 @@ fn collect_from_imported_names(base: &str, names_chunk: &str, targets: &mut BTre
     }
 }
 
+fn split_unquoted_semicolons(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        if let Some(q) = quote {
+            if bytes[i] == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if bytes[i] == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'\'' | b'"' => {
+                quote = Some(bytes[i]);
+                i += 1;
+            }
+            b';' => {
+                parts.push(&line[start..i]);
+                start = i + 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    parts.push(&line[start..]);
+    parts
+}
+
 fn resolve_relative_module(pkg_parts: &[String], raw_mod: &str) -> Option<String> {
     let dots = raw_mod.bytes().take_while(|&b| b == b'.').count();
     if dots == 0 {
         return None;
     }
     let up = dots - 1;
-    if up > pkg_parts.len() {
+    if up >= pkg_parts.len() {
         return None;
     }
     let mut base: Vec<&str> = pkg_parts[..pkg_parts.len() - up]
@@ -949,7 +1022,40 @@ def f(): pass
     }
 
     #[test]
-    fn expand_affinity_and_gui_imports_should_detect_direct_stdlib_and_transitive_gui() {
+    fn resolve_relative_module_should_reject_imports_beyond_top_level_package() {
+        let pkg = vec!["pkg".to_string(), "sub".to_string()];
+        assert!(resolve_relative_module(&pkg, "..").is_some());
+        assert!(resolve_relative_module(&pkg, ".").is_some());
+        assert!(resolve_relative_module(&pkg, "...").is_none());
+        assert!(resolve_relative_module(&pkg, "...x").is_none());
+        assert!(resolve_relative_module(&[], ".").is_none());
+
+        let src = "from ... import z\nfrom . import x\n";
+        let targets = extract_import_targets(src, "pkg/sub/mod.py");
+        assert!(!targets.contains("z"));
+        assert!(targets.contains("pkg.sub"));
+        assert!(targets.contains("pkg.sub.x"));
+
+        let top_level = extract_import_targets("from . import x\n", "mod.py");
+        assert!(!top_level.contains("x"));
+    }
+
+    #[test]
+    fn extract_import_targets_should_parse_semicolon_separated_imports() {
+        let src =
+            "import sys; import pandas\nfrom pkg import a; import b\nfrom pkg2 import c; d = 1\n";
+        let targets = extract_import_targets(src, "tests/test_semi.py");
+        assert!(targets.contains("sys"));
+        assert!(targets.contains("pandas"));
+        assert!(targets.contains("pkg"));
+        assert!(targets.contains("pkg.a"));
+        assert!(targets.contains("b"));
+        assert!(targets.contains("pkg2.c"));
+        assert!(!targets.contains("d"));
+    }
+
+    #[test]
+    fn expand_affinity_and_gui_imports_should_detect_stdlib_and_transitive_gui() {
         let mut graph: std::collections::HashMap<&str, Rc<BTreeSet<String>>> =
             std::collections::HashMap::new();
         graph.insert(

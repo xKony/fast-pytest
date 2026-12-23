@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::discovery::{
     analyze_conftest, analyze_python_source, discover_test_files_with_config,
     find_nearest_conftest, has_ancestor_in, map_maybe_parallel, matches_python_files,
-    normalize_rel_path, read_python_source, resolve_walk_roots, walk_files, wildcard_match,
+    normalize_rel_path, read_python_source, resolve_walk_targets, walk_files, wildcard_match,
     ConftestIgnoreRules, ConftestMetadata, TestFile, PARALLEL_READ_THRESHOLD,
 };
 use crate::imports::{expand_affinity_and_gui_imports, extract_import_targets, ModulePath};
@@ -129,17 +129,21 @@ pub fn discover_changed_tests_with_overrides(
         return discover_test_files_with_config(root, search_paths, serial_patterns, &pytest_cfg);
     }
 
-    let roots_to_walk = resolve_walk_roots(root, search_paths, &pytest_cfg)?;
+    let roots_to_walk = resolve_walk_targets(root, search_paths, &pytest_cfg)?;
     let mut explicit_file_keys: HashSet<String> = HashSet::new();
     let mut explicit_dir_roots: Vec<PathBuf> = Vec::new();
     let mut explicit_dir_keys: BTreeSet<String> = BTreeSet::new();
     let mut dir_prefixes: Vec<String> = Vec::new();
+    let mut node_targets: BTreeMap<String, String> = BTreeMap::new();
     let mut walk_all_dirs = false;
-    for r in &roots_to_walk {
+    for (r, node_suffix) in &roots_to_walk {
         let rel = r.strip_prefix(root).unwrap_or(r);
         let norm = normalize_rel_path(rel);
         if r.is_file() {
-            explicit_file_keys.insert(norm);
+            explicit_file_keys.insert(norm.clone());
+            if let Some(node_suffix) = node_suffix {
+                node_targets.insert(norm.clone(), format!("{norm}{node_suffix}"));
+            }
         } else if norm.is_empty() {
             walk_all_dirs = true;
             explicit_dir_keys.insert(norm);
@@ -341,6 +345,7 @@ pub fn discover_changed_tests_with_overrides(
 
     // Phase 2: reuse Phase 1 conftest and test metadata with zero disk re-reads or re-lexing.
     let mut blocked_conftest_dirs: BTreeSet<String> = BTreeSet::new();
+    let mut conftest_gui_imports: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut ignore_rules = ConftestIgnoreRules::default();
     let mut checked_dirs: HashSet<String> = HashSet::new();
     for &id in &selected_ids {
@@ -355,12 +360,14 @@ pub fn discover_changed_tests_with_overrides(
                 if meta.blocks_splitting {
                     blocked_conftest_dirs.insert(norm_dir.clone());
                 }
+                if !meta.gui_imports.is_empty() {
+                    conftest_gui_imports.insert(norm_dir.clone(), meta.gui_imports.clone());
+                }
                 ignore_rules.push(&norm_dir, &meta.collect_ignore, &meta.collect_ignore_glob);
             }
             cursor = dir.parent();
         }
     }
-
     let mut results = Vec::with_capacity(selected_ids.len());
     for id in selected_ids {
         let key = interner.key(id);
@@ -374,12 +381,25 @@ pub fn discover_changed_tests_with_overrides(
         };
         let conftest_dir = find_nearest_conftest(key, &conftest_dirs);
         let split_safe = meta.split_safe && !has_ancestor_in(key, &blocked_conftest_dirs);
-        let (affinity_imports, gui_imports) =
+        let (affinity_imports, mut gui_imports) =
             expand_affinity_and_gui_imports(&import_targets, |target| {
                 module_imports.get(target).map(|(_, rc)| Rc::clone(rc))
             });
+        let mut cursor = Path::new(key).parent();
+        while let Some(dir) = cursor {
+            let norm_dir = normalize_rel_path(dir);
+            if let Some(imports) = conftest_gui_imports.get(&norm_dir) {
+                gui_imports.extend(imports.iter().cloned());
+            }
+            cursor = dir.parent();
+        }
+        let target = node_targets
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| key.to_string());
+        let split_safe = split_safe && !node_targets.contains_key(key);
         results.push(TestFile {
-            key: key.to_string(),
+            key: target,
             affinity_imports,
             gui_imports,
             is_gui_serial: false,
