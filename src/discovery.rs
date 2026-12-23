@@ -2648,6 +2648,76 @@ class TestGroup:
     }
 
     #[test]
+    fn prewarm_transitive_local_modules_should_match_serial_expansion_across_parallel_bfs_levels() {
+        let guard = crate::process::TempDir::create().expect("create temp dir");
+        let root = guard.path();
+        // 24 direct modules each chaining through 2 more hops to 72 local files, so the
+        // BFS level batches cross PARALLEL_READ_THRESHOLD (16) and run on worker threads.
+        fs::create_dir_all(root.join("pkg")).unwrap();
+        for i in 0..24 {
+            let direct = format!("pkg.d{i}");
+            let mid = format!("pkg.m{i}");
+            let leaf = format!("pkg.l{i}");
+            fs::write(root.join(format!("pkg/d{i}.py")), format!("import {mid}\n")).unwrap();
+            fs::write(
+                root.join(format!("pkg/m{i}.py")),
+                format!("import {leaf}\n"),
+            )
+            .unwrap();
+            fs::write(
+                root.join(format!("pkg/l{i}.py")),
+                format!("import heavy_{i}\nfrom pkg import shared\n"),
+            )
+            .unwrap();
+            let _ = (direct, leaf);
+        }
+        fs::write(root.join("pkg/__init__.py"), "import shared_top\n").unwrap();
+
+        fs::create_dir_all(root.join("tests")).unwrap();
+        for i in 0..24 {
+            fs::write(
+                root.join(format!("tests/test_{i}.py")),
+                format!("import pkg.d{i}\ndef test_{i}(): pass\n"),
+            )
+            .unwrap();
+        }
+
+        // Serial oracle expansion using a fresh resolver with no prewarm.
+        let seeds: Vec<BTreeSet<String>> = (0..24)
+            .map(|i| BTreeSet::from([format!("pkg.d{i}")]))
+            .collect();
+        let mut serial_resolver = LocalModuleResolver::new(root, &[]);
+        let serial_results: Vec<(BTreeSet<String>, BTreeSet<String>)> = seeds
+            .iter()
+            .map(|seed| {
+                expand_affinity_and_gui_imports(seed, |target| serial_resolver.lookup(target))
+            })
+            .collect();
+
+        let norecursedirs: Vec<String> = Vec::new();
+        let mut prewarm_resolver = LocalModuleResolver::new(root, &norecursedirs);
+        let seed_sets: Vec<BTreeSet<String>> = seeds;
+        let seed_refs: Vec<&BTreeSet<String>> = seed_sets.iter().collect();
+        prewarm_transitive_local_modules(&mut prewarm_resolver, &seed_refs);
+        let parallel_results: Vec<(BTreeSet<String>, BTreeSet<String>)> = seed_sets
+            .iter()
+            .map(|seed| {
+                expand_affinity_and_gui_imports(seed, |target| prewarm_resolver.lookup(target))
+            })
+            .collect();
+
+        assert_eq!(parallel_results, serial_results);
+        for (i, (affinity, gui)) in parallel_results.iter().enumerate() {
+            assert!(
+                affinity.contains(&format!("heavy_{i}")),
+                "missing transitive third-party import for {i}: {affinity:?}"
+            );
+            assert!(!affinity.contains(&format!("heavy_{}", (i + 1) % 24)));
+            assert!(gui.is_empty());
+        }
+    }
+
+    #[test]
     fn local_module_resolver_should_respect_norecursedirs_and_probe_directly() {
         let guard = crate::process::TempDir::create().expect("create temp dir");
         let root = guard.path();

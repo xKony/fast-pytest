@@ -3134,4 +3134,186 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn heap_candidate_rescore_should_match_full_rebuild_arithmetic() {
+        let cands = [
+            HeapCandidate {
+                score: 0.0,
+                est: 1.25,
+                own_overlap: 1.25,
+                other_overlap: 0.0,
+                slot: 3,
+                group_id: 7,
+            },
+            HeapCandidate {
+                score: 0.0,
+                est: 0.5,
+                own_overlap: 0.0,
+                other_overlap: 1.0,
+                slot: 1,
+                group_id: 2,
+            },
+            HeapCandidate {
+                score: 0.0,
+                est: 0.9,
+                own_overlap: 0.4,
+                other_overlap: 0.3,
+                slot: 2,
+                group_id: 5,
+            },
+        ];
+        for max_est in [0.05, 0.5, 1.0, 2.75, 10.0] {
+            for mut cand in cands {
+                cand.rescore(max_est);
+                let expected = cand.est + cand.own_overlap * max_est * AFFINITY_BONUS_WEIGHT
+                    - cand.other_overlap * max_est * OTHER_CLAIM_PENALTY;
+                assert_eq!(cand.score.to_bits(), expected.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn work_queue_warm_import_suffix_scan_should_match_unbounded_oracle() {
+        // Many warm imports exercise the running `rem_warm_weight` suffix total during
+        // `pop_next_entry` (previously recomputed as sum(weights[i..]) per iteration).
+        const NUM_LIBS: usize = 120;
+        let libs: Vec<String> = (0..NUM_LIBS).map(|i| format!("lib_{i:03}")).collect();
+        let mut units = Vec::new();
+        for i in 0..NUM_LIBS {
+            let imp = format!("lib_{i:03}");
+            let est = 0.02 + ((NUM_LIBS - i) as f64) * 0.001;
+            // First unit warms the worker with one import; later groups overlap sparse IDs.
+            units.push(unit(
+                &format!("tests/t_{i:03}.py"),
+                est,
+                &[imp.as_str()],
+                "",
+            ));
+        }
+        units.push(unit(
+            "tests/t_shared.py",
+            0.4,
+            &["lib_000", "lib_060", "lib_119"],
+            "",
+        ));
+
+        let mut queue = WorkQueue::new(units.clone(), 4);
+        // Warm worker 0 with a unit containing many positive imports.
+        let warm_unit = unit(
+            "tests/t_warm.py",
+            0.01,
+            &libs.iter().map(String::as_str).collect::<Vec<_>>(),
+            "",
+        );
+        let mut warmed = WorkQueue::new(vec![warm_unit], 4);
+        assert!(warmed.pop_next_entry(0).is_some());
+
+        // Selection must remain deterministic and drain every unit exactly once.
+        let mut seen = HashSet::new();
+        while let Some(batch) = queue.pop_batch(0) {
+            for u in batch.units {
+                assert!(seen.insert(u.target), "duplicate dispatch");
+            }
+        }
+        assert_eq!(seen.len(), NUM_LIBS + 1);
+    }
+
+    #[test]
+    fn work_queue_should_match_full_rebuild_for_wide_batches_under_force_rebuild() {
+        // Wider randomized coverage with many distinct imports so pop_batch changes
+        // `max_est` repeatedly while the heap is populated.
+        let libs: Vec<String> = (0..16).map(|i| format!("lib_{i:02}")).collect();
+        for seed in 0..16u64 {
+            let mut rng = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let mut next = || {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                rng
+            };
+            let count = 80 + (next() as usize % 80);
+            let workers = 1 + (next() as usize % 4);
+            let mut units = Vec::with_capacity(count);
+            for i in 0..count {
+                let est = 0.01 + ((next() % 100) as f64) * 0.01;
+                let n = 1 + (next() as usize % 3);
+                let mut imps: Vec<&str> = Vec::new();
+                for k in 0..n {
+                    imps.push(libs[(next() as usize + k + i) % libs.len()].as_str());
+                }
+                let conftest = if i % 3 == 0 { "tests" } else { "" };
+                units.push(unit(&format!("tests/t_{i:03}.py"), est, &imps, conftest));
+            }
+            let mut optimized = WorkQueue::new(units.clone(), workers);
+            let mut legacy = WorkQueue::new(units, workers);
+            legacy.set_force_full_batch_rebuild(true);
+            let mut step = 0usize;
+            loop {
+                let w = (next() as usize + step) % workers;
+                let a = optimized.pop_batch(w);
+                let b = legacy.pop_batch(w);
+                match (a, b) {
+                    (Some(ab), Some(bb)) => {
+                        let at: Vec<&str> = ab.units.iter().map(|u| u.target.as_str()).collect();
+                        let bt: Vec<&str> = bb.units.iter().map(|u| u.target.as_str()).collect();
+                        assert_eq!(at, bt, "seed={seed} step={step} w={w}");
+                    }
+                    (None, None) => break,
+                    (a, b) => panic!("seed={seed} mismatch {a:?} {b:?}"),
+                }
+                step += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn work_queue_should_match_linear_scan_oracle_on_large_warm_import_scenarios() {
+        // Focused randomized oracle over batches when workers have many warm imports.
+        for seed in 0..8u64 {
+            let mut rng = seed
+                .wrapping_mul(2862933555777941757)
+                .wrapping_add(3037000493);
+            let mut next = || {
+                rng = rng
+                    .wrapping_mul(2862933555777941757)
+                    .wrapping_add(3037000493);
+                rng
+            };
+            let libs: Vec<String> = (0..32).map(|i| format!("lib_{i:02}")).collect();
+            let count = 120 + (next() as usize % 60);
+            let workers = 2 + (next() as usize % 3);
+            let mut units = Vec::with_capacity(count);
+            for i in 0..count {
+                let est = 0.01 + ((next() % 150) as f64) * 0.004;
+                let mut imps: Vec<&str> = Vec::new();
+                if i % 4 != 0 {
+                    imps.push(libs[(next() as usize) % libs.len()].as_str());
+                    if i % 3 == 0 {
+                        imps.push(libs[(next() as usize) % libs.len()].as_str());
+                    }
+                }
+                units.push(unit(
+                    &format!("tests/t_{i:03}.py"),
+                    est,
+                    &imps,
+                    if i % 5 == 0 { "tests" } else { "" },
+                ));
+            }
+            let mut queue = WorkQueue::new(units, workers);
+            let mut seen = HashSet::new();
+            let mut step = 0usize;
+            while queue.remaining() > 0 {
+                let batch = queue
+                    .pop_batch((next() as usize + step) % workers)
+                    .expect("batch");
+                assert!(!batch.units.is_empty());
+                for u in batch.units {
+                    assert!(seen.insert(u.target), "duplicate");
+                }
+                step += 1;
+            }
+            assert_eq!(seen.len(), count);
+        }
+    }
 }

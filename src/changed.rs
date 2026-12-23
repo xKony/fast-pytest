@@ -971,6 +971,8 @@ pub fn discover_changed_tests_with_overrides_and_cache(
     selected_ids.sort_by(|a, b| interner.key(*a).cmp(interner.key(*b)));
 
     // Phase 2: reuse Phase 1 conftest and test metadata with zero disk re-reads or re-lexing.
+    // The reverse-import graph in `module_imports` is already complete, so expansion can run
+    // in parallel across selected tests while preserving sorted deterministic output order.
     let mut blocked_conftest_dirs: BTreeSet<String> = BTreeSet::new();
     let mut ignore_rules = ConftestIgnoreRules::default();
     let mut checked_dirs: HashSet<String> = HashSet::new();
@@ -992,7 +994,15 @@ pub fn discover_changed_tests_with_overrides_and_cache(
         }
     }
 
-    let mut results = Vec::with_capacity(selected_ids.len());
+    struct PendingSelected {
+        key: String,
+        meta: TestMetadata,
+        import_targets: Arc<BTreeSet<String>>,
+        conftest_dir: String,
+        split_safe: bool,
+    }
+
+    let mut pending: Vec<PendingSelected> = Vec::with_capacity(selected_ids.len());
     for id in selected_ids {
         let key = interner.key(id);
         if !explicit_file_keys.contains(key)
@@ -1005,21 +1015,31 @@ pub fn discover_changed_tests_with_overrides_and_cache(
         };
         let conftest_dir = find_nearest_conftest(key, &conftest_dirs);
         let split_safe = meta.split_safe && !has_ancestor_in(key, &blocked_conftest_dirs);
-        let (affinity_imports, gui_imports) =
-            expand_affinity_and_gui_imports(&import_targets, |target| {
-                module_imports.get(target).map(|(_, rc)| Arc::clone(rc))
-            });
-        results.push(TestFile {
+        pending.push(PendingSelected {
             key: key.to_string(),
-            affinity_imports,
-            gui_imports,
-            is_gui_serial: false,
+            meta,
+            import_targets,
             conftest_dir,
-            is_serial: meta.is_serial,
-            test_nodes: meta.test_nodes,
             split_safe,
         });
     }
+
+    let results = map_maybe_parallel(&pending, PARALLEL_READ_THRESHOLD, |item| {
+        let (affinity_imports, gui_imports) =
+            expand_affinity_and_gui_imports(&item.import_targets, |target| {
+                module_imports.get(target).map(|(_, rc)| Arc::clone(rc))
+            });
+        TestFile {
+            key: item.key.clone(),
+            affinity_imports,
+            gui_imports,
+            is_gui_serial: false,
+            conftest_dir: item.conftest_dir.clone(),
+            is_serial: item.meta.is_serial,
+            test_nodes: item.meta.test_nodes.clone(),
+            split_safe: item.split_safe,
+        }
+    });
 
     Ok(results)
 }
@@ -2791,6 +2811,58 @@ mod tests {
     }
 
     #[test]
+    fn changed_data_matcher_should_match_all_extension_groups_in_single_pass() {
+        let mut changed = BTreeSet::new();
+        for i in 0..4 {
+            changed.insert(format!("data/input_{i}.csv"));
+            changed.insert(format!("data/input_{i}.json"));
+            changed.insert(format!("data/input_{i}.xlsx"));
+        }
+        // Mixed fallback-direct and template-prefix files across extensions.
+        changed.insert("data/my report.csv".to_string());
+        changed.insert("data/dotted.v2.json".to_string());
+        changed.insert("data/a.b.xlsx".to_string());
+        changed.insert("data/ledger_2024.csv".to_string());
+        changed.insert("data/ledger_2024.json".to_string());
+
+        let matcher = ChangedDataMatcher::from_changed_files(&changed);
+        let mut direct = Vec::new();
+        let mut dir = Vec::new();
+        let src = concat!(
+            "a = 'input_0.csv'; b = 'input_1.json'; c = 'input_2.xlsx'; ",
+            "d = f'ledger_{year}.csv'; e = f'ledger_{year}.json'; ",
+            "g = 'my report.csv'; h = 'dotted.v2.json'; i = 'a.b.xlsx'",
+        );
+        matcher.match_source(src, &mut direct, &mut dir);
+        // Every single extension group must be marked present and its stems matched.
+        for expected in [
+            "data/input_0.csv",
+            "data/input_1.json",
+            "data/input_2.xlsx",
+            "data/ledger_2024.csv",
+            "data/ledger_2024.json",
+            "data/my report.csv",
+            "data/dotted.v2.json",
+            "data/a.b.xlsx",
+        ] {
+            let idx = ChangedDataFile::from_changed_path(expected)
+                .and_then(|df| {
+                    changed
+                        .iter()
+                        .position(|path| *path == expected)
+                        .map(|pos| (df, pos))
+                })
+                .map(|(_, pos)| pos)
+                .expect("changed path");
+            assert!(
+                direct.contains(&idx),
+                "single-pass matcher missed {expected}; direct={direct:?}, changed={changed:?}"
+            );
+        }
+        assert!(dir.is_empty(), "no directory fallback expected: {dir:?}");
+    }
+
+    #[test]
     fn changed_data_matcher_should_skip_dir_fallback_once_direct_hit_exists() {
         let changed = BTreeSet::from(["golden_sheets/case_01.xlsx".to_string()]);
         let matcher = ChangedDataMatcher::from_changed_files(&changed);
@@ -2855,6 +2927,264 @@ mod tests {
         let tests = discover_changed_tests(&repo_root, &[], &[], None, &cache).unwrap();
         let keys: Vec<String> = tests.into_iter().map(|t| t.key).collect();
         assert_eq!(keys, vec!["tests/suite/test_kept.py".to_string()]);
+    }
+
+    #[test]
+    fn changed_data_matcher_should_match_fallback_tokens_across_multiple_extensions() {
+        let mut changed = BTreeSet::new();
+        changed.insert("data/my report.csv".to_string());
+        changed.insert("data/dotted.v2.json".to_string());
+        changed.insert("data/a.b.xlsx".to_string());
+        changed.insert("data/ledger_2024.csv".to_string());
+        changed.insert("data/ledger_2024.json".to_string());
+        changed.insert("data/other_2024.xlsx".to_string());
+        let matcher = ChangedDataMatcher::from_changed_files(&changed);
+
+        let mut direct = Vec::new();
+        let mut dir = Vec::new();
+        let src = concat!(
+            "p1 = 'my report.csv'\np2 = 'dotted.v2.json'\np3 = 'a.b.xlsx'\n",
+            "p4 = f'ledger_{year}.csv'\np5 = f'ledger_{year}.json'\n",
+            "p6 = f'other_{year}.xlsx'\n",
+        );
+        matcher.match_source(src, &mut direct, &mut dir);
+        direct.sort_unstable();
+        direct.dedup();
+        let expected: Vec<usize> = (0..changed.len()).collect();
+        assert_eq!(direct, expected);
+        assert!(dir.is_empty());
+    }
+
+    #[test]
+    fn changed_graph_cache_should_roundtrip_parse_and_reject_corruption() {
+        let mut cache_files = BTreeMap::new();
+        cache_files.insert(
+            "pkg/mod.py".to_string(),
+            ChangedGraphFileEntry {
+                size: 123,
+                mtime_ns: 456,
+                imports: BTreeSet::from(["pandas".to_string(), "pkg.helper".to_string()]),
+                test_meta: Some(CachedTestMeta {
+                    is_serial: true,
+                    test_nodes: BTreeSet::from(["tests/test_x.py::test_a".to_string()]),
+                    split_safe: false,
+                }),
+                conftest_meta: Some(CachedConftestMeta {
+                    blocks_splitting: true,
+                    collect_ignore: vec!["ignored.py".to_string()],
+                    collect_ignore_glob: vec!["*_skip.py".to_string()],
+                }),
+            },
+        );
+        let serialized = serialize_changed_graph_cache(&cache_files);
+        let parsed = parse_changed_graph_cache(&serialized).expect("valid cache");
+        let entry = parsed.files.get("pkg/mod.py").expect("entry");
+        assert_eq!(entry.size, 123);
+        assert_eq!(entry.mtime_ns, 456);
+        assert_eq!(
+            entry.imports,
+            BTreeSet::from(["pandas".to_string(), "pkg.helper".to_string()])
+        );
+        let test = entry.test_meta.as_ref().expect("test meta");
+        assert!(test.is_serial);
+        assert!(!test.split_safe);
+        assert_eq!(
+            test.test_nodes,
+            BTreeSet::from(["tests/test_x.py::test_a".to_string()])
+        );
+        let conftest = entry.conftest_meta.as_ref().expect("conftest meta");
+        assert!(conftest.blocks_splitting);
+        assert_eq!(conftest.collect_ignore, vec!["ignored.py".to_string()]);
+        assert_eq!(conftest.collect_ignore_glob, vec!["*_skip.py".to_string()]);
+
+        for bad in [
+            "",
+            "{",
+            "{\"version\":999,\"files\":{}}",
+            "{\"version\":1,\"files\":{\"a.py\":{\"size\":1,\"mtime_ns\":2,\"imports\":[],\"test\":null,\"conftest\":{\"blocks_splitting\":true,\"collect_ignore\":[],\"collect_ignore_glob\":[],\"extra\":1}}}}",
+            "{\"version\":1,\"files\":{\"a.py\":{\"size\":1,\"mtime_ns\":2,\"imports\":[\"x\"],\"test\":null}}} trailing",
+        ] {
+            assert!(
+                parse_changed_graph_cache(bad).is_none(),
+                "expected invalid cache to be rejected: {bad:?}"
+            );
+        }
+        assert!(load_changed_graph_cache(Path::new("definitely-missing-changed-graph")).is_none());
+    }
+
+    #[test]
+    fn discover_changed_tests_should_reuse_changed_graph_cache_and_invalidate_on_mtime_or_size() {
+        let repo = crate::process::TempDir::create().expect("create temp repo");
+        let repo_root = repo.path().to_path_buf();
+        run_test_git(&repo_root, &["init", "-q"]);
+        run_test_git(&repo_root, &["config", "user.name", "Test User"]);
+        run_test_git(&repo_root, &["config", "user.email", "test@example.com"]);
+
+        fs::create_dir_all(repo_root.join("pkg")).unwrap();
+        fs::create_dir_all(repo_root.join("tests")).unwrap();
+        fs::write(repo_root.join("pkg/__init__.py"), "").unwrap();
+        fs::write(repo_root.join("pkg/helper.py"), "VALUE = 1\n").unwrap();
+        fs::write(
+            repo_root.join("tests/test_helper.py"),
+            "import pkg.helper\ndef test_h(): pass\n",
+        )
+        .unwrap();
+        run_test_git(&repo_root, &["add", "."]);
+        run_test_git(&repo_root, &["commit", "-q", "-m", "init"]);
+
+        fs::write(repo_root.join("pkg/helper.py"), "VALUE = 2\n").unwrap();
+        let cache_file = repo_root.join(".fast-pytest-cache.json");
+        let graph_path = changed_graph_cache_path(&cache_file);
+        let prefs = PytestOverrides {
+            norecursedirs: None,
+            ..Default::default()
+        };
+
+        let first = discover_changed_tests_with_overrides_and_cache(
+            &repo_root,
+            &[],
+            &[],
+            None,
+            &cache_file,
+            None,
+            &prefs,
+            true,
+        )
+        .expect("first discovery");
+        assert_eq!(first.len(), 1);
+        assert!(first[0].affinity_imports.contains("pkg"));
+        let first_cache = load_changed_graph_cache(&graph_path).expect("cache written");
+        let first_entry = first_cache
+            .files
+            .get("pkg/helper.py")
+            .expect("helper entry");
+        let first_mtime = first_entry.mtime_ns;
+
+        // Warm hit: unchanged file stamps reuse cache; result stays identical.
+        let second = discover_changed_tests_with_overrides_and_cache(
+            &repo_root,
+            &[],
+            &[],
+            None,
+            &cache_file,
+            None,
+            &prefs,
+            true,
+        )
+        .expect("warm discovery");
+        assert_eq!(
+            first.iter().map(|t| &t.key).collect::<Vec<_>>(),
+            second.iter().map(|t| &t.key).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            load_changed_graph_cache(&graph_path)
+                .unwrap()
+                .files
+                .get("pkg/helper.py")
+                .unwrap()
+                .mtime_ns,
+            first_mtime
+        );
+
+        // Touch with same content/size but new mtime -> cache entry refreshes (miss on stamp,
+        // re-parse succeeds, second run uses the new stamp).
+        fs::write(
+            repo_root.join("pkg/helper.py"),
+            "VALUE = 2 # timestamp bump\n",
+        )
+        .unwrap();
+        let third = discover_changed_tests_with_overrides_and_cache(
+            &repo_root,
+            &[],
+            &[],
+            None,
+            &cache_file,
+            None,
+            &prefs,
+            true,
+        )
+        .expect("mtime-invalidated discovery");
+        assert_eq!(third.len(), 1);
+        let third_entry = load_changed_graph_cache(&graph_path)
+            .unwrap()
+            .files
+            .get("pkg/helper.py")
+            .cloned()
+            .expect("updated helper entry");
+        assert_ne!(third_entry.mtime_ns, first_mtime);
+
+        // Corrupt the sidecar cache: --changed discovery must fall back to a full scan.
+        fs::write(&graph_path, "{not valid json").unwrap();
+        let fourth = discover_changed_tests_with_overrides_and_cache(
+            &repo_root,
+            &[],
+            &[],
+            None,
+            &cache_file,
+            None,
+            &prefs,
+            true,
+        )
+        .expect("corrupt cache fallback discovery");
+        assert_eq!(fourth.len(), 1);
+        assert!(load_changed_graph_cache(&graph_path).is_some());
+
+        // Disabling persistent cache must neither read nor write the sidecar.
+        fs::remove_file(&graph_path).unwrap();
+        let _ = discover_changed_tests_with_overrides_and_cache(
+            &repo_root,
+            &[],
+            &[],
+            None,
+            &cache_file,
+            None,
+            &prefs,
+            false,
+        )
+        .expect("disabled cache discovery");
+        assert!(!graph_path.exists());
+    }
+
+    #[test]
+    fn changed_file_ignoring_should_skip_cache_and_graph_sidecar_paths() {
+        let keys = vec![
+            ".fast-pytest-cache.json".to_string(),
+            ".fast-pytest-cache.json.changed-graph".to_string(),
+        ];
+        assert!(is_ignored_changed_file(".fast-pytest-cache.json", &keys));
+        assert!(is_ignored_changed_file(
+            ".fast-pytest-cache.json.changed-graph",
+            &keys
+        ));
+        assert!(is_ignored_changed_file(
+            "backend/.fast-pytest-cache.json",
+            &keys
+        ));
+        assert!(!is_ignored_changed_file("src/module.py", &keys));
+    }
+
+    #[test]
+    fn collect_git_changed_files_should_ignore_changed_graph_sidecar() {
+        let repo = crate::process::TempDir::create().expect("create temp repo");
+        let repo_root = repo.path().to_path_buf();
+        run_test_git(&repo_root, &["init", "-q"]);
+        run_test_git(&repo_root, &["config", "user.name", "Test User"]);
+        run_test_git(&repo_root, &["config", "user.email", "test@example.com"]);
+        fs::write(repo_root.join("a.py"), "x = 1\n").unwrap();
+        run_test_git(&repo_root, &["add", "."]);
+        run_test_git(&repo_root, &["commit", "-q", "-m", "init"]);
+        let ignored = vec![
+            ".fast-pytest-cache.json".to_string(),
+            ".fast-pytest-cache.json.changed-graph".to_string(),
+        ];
+        fs::write(
+            repo_root.join(".fast-pytest-cache.json.changed-graph"),
+            "{}",
+        )
+        .unwrap();
+        fs::write(repo_root.join(".fast-pytest-cache.json"), "{}").unwrap();
+        let changed = collect_git_changed_files(&repo_root, None, &ignored).unwrap();
+        assert!(changed.is_empty(), "sidecar must be ignored: {changed:?}");
     }
 
     #[test]
