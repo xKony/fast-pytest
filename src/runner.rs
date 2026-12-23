@@ -24,9 +24,9 @@ use crate::reports::{
 };
 use crate::scheduler::{select_serial_bucket, SchedulerMode};
 use crate::worker::{
-    parse_timing_payload_json, record_filtered_durations, resolve_python_worker_cmd,
-    run_dynamic_pool, run_static_bucket_warm, write_worker_script, DynamicPoolOptions,
-    PythonWorkerCmd, WarmWorker,
+    apply_explicit_files_env, parse_timing_payload_json, record_filtered_durations,
+    resolve_python_worker_cmd, run_dynamic_pool, run_static_bucket_warm, write_worker_script,
+    DynamicPoolOptions, PythonWorkerCmd, WarmWorker,
 };
 
 /// Outcome of checking whether dynamic work-stealing can run for a plan and pytest command.
@@ -174,6 +174,8 @@ pub struct RunConfig {
     pub coverage: Option<CoverageConfig>,
     pub fail_fast: bool,
     pub scheduler: SchedulerMode,
+    /// Absolute paths of explicit CLI file targets (bypass runtime ignore filtering, #152).
+    pub explicit_files: Vec<String>,
 }
 
 /// Output captured from a single shard (parallel bucket or serial lane).
@@ -279,6 +281,24 @@ impl RunAccumulator {
         }
         self.junit_xmls.extend(sr.junit_xmls);
         self.coverage_files.extend(sr.coverage_files);
+    }
+
+    fn merge(&mut self, mut other: RunAccumulator) {
+        self.outcomes.append(&mut other.outcomes);
+        self.counts.merge(&other.counts);
+        for (k, v) in other.updated_timings {
+            *self.updated_timings.entry(k).or_insert(0.0) += v;
+        }
+        for (k, v) in other.updated_test_timings {
+            *self.updated_test_timings.entry(k).or_insert(0.0) += v;
+        }
+        self.failed_files.extend(other.failed_files);
+        self.worker_startups.append(&mut other.worker_startups);
+        self.startup_overheads.append(&mut other.startup_overheads);
+        self.collection_samples
+            .append(&mut other.collection_samples);
+        self.junit_xmls.append(&mut other.junit_xmls);
+        self.coverage_files.append(&mut other.coverage_files);
     }
 
     fn mark_failed_targets(&mut self, targets: &[String]) {
@@ -448,6 +468,7 @@ where
                 .collect();
             let serial_imports_opt = (!plan.serial_files.is_empty()).then_some(&serial_imports);
             let mut gui_res: Option<Result<ShardResult, String>> = None;
+            let mut dynamic_acc: Option<RunAccumulator> = None;
             let pool_res = thread::scope(|s| {
                 let ctx_ref = &ctx;
                 let gui_handle = has_gui_lane.then(|| {
@@ -468,18 +489,29 @@ where
                     })
                 });
 
-                let pool_res = run_dynamic_pool(
-                    &plan.work_units,
-                    parallel_count,
-                    py_cmd,
-                    script,
-                    DynamicPoolOptions {
-                        serial_imports: serial_imports_opt,
-                        enable_cold_calibration: plan.has_cold_estimates,
-                    },
-                    ctx_ref,
-                    &mut on_shard_finish,
-                );
+                // Record each worker result directly into the accumulator via the streaming
+                // callback so captured stdout/stderr is dropped as workers finish instead of
+                // being retained until pool completion (#163).
+                let mut pool_acc = RunAccumulator::with_capacity(total_shards);
+                let pool_res = {
+                    let mut on_worker_finish = |sr: ShardResult| {
+                        on_shard_finish(&sr);
+                        pool_acc.record(sr);
+                    };
+                    run_dynamic_pool(
+                        &plan.work_units,
+                        parallel_count,
+                        py_cmd,
+                        script,
+                        DynamicPoolOptions {
+                            serial_imports: serial_imports_opt,
+                            enable_cold_calibration: plan.has_cold_estimates,
+                        },
+                        ctx_ref,
+                        &mut on_worker_finish,
+                    )
+                };
+                dynamic_acc = Some(pool_acc);
                 if pool_res.is_err() {
                     ctx_ref.abort.store(true, Ordering::SeqCst);
                 }
@@ -496,8 +528,8 @@ where
             let pool = pool_res?;
             serial_worker = pool.serial_worker;
             acc.failed_files.extend(pool.failed_files);
-            for sr in pool.results {
-                acc.record(sr);
+            if let Some(pool_acc) = dynamic_acc {
+                acc.merge(pool_acc);
             }
             if let Some(res) = gui_res {
                 let mut first_err: Option<String> = None;
@@ -1006,7 +1038,6 @@ fn run_shard_process(
                 .iter()
                 .map(|a| a.len() + 3)
                 .sum::<usize>()
-            + 5 // "-u"
             + plugin.script_path.as_os_str().len()
             + 3
             + 12 // "--oneshot"
@@ -1082,7 +1113,6 @@ fn run_shard_process(
             if let (Some(plugin), Some(ref summary_path)) = (static_plugin, &chunk_summary_path) {
                 let mut cmd = Command::new(&plugin.python_cmd.program);
                 cmd.args(&plugin.python_cmd.prefix_args);
-                cmd.arg("-u");
                 cmd.arg(plugin.script_path);
                 cmd.arg("--oneshot");
                 cmd.arg(summary_path);
@@ -1091,6 +1121,7 @@ fn run_shard_process(
                 }
                 cmd.arg("--");
                 cmd.args(&plugin.python_cmd.extra_pytest_args);
+                apply_explicit_files_env(&mut cmd, &config.explicit_files);
                 (cmd, plugin.python_cmd.program.as_path())
             } else {
                 let mut cmd = Command::new(&config.pytest_cmd.program);
@@ -1473,6 +1504,7 @@ exit "$EXIT_CODE"
             coverage: None,
             fail_fast: false,
             scheduler: SchedulerMode::Static,
+            explicit_files: Vec::new(),
         };
         let cancel = AtomicBool::new(false);
         let mut streamed_labels = Vec::new();
@@ -1507,6 +1539,7 @@ exit "$EXIT_CODE"
             coverage: None,
             fail_fast: false,
             scheduler: SchedulerMode::Static,
+            explicit_files: Vec::new(),
         };
         let files = vec![
             "tests/test_pass.py".to_string(),
@@ -1554,6 +1587,7 @@ exit "$EXIT_CODE"
             coverage: None,
             fail_fast: false,
             scheduler: SchedulerMode::Static,
+            explicit_files: Vec::new(),
         };
         let files = vec!["tests/test_a.py".to_string()];
         let junit_path = tmp.path().join("junit-shard-0.xml");
@@ -1613,6 +1647,7 @@ exit "$EXIT_CODE"
             coverage: None,
             fail_fast: false,
             scheduler: SchedulerMode::Static,
+            explicit_files: Vec::new(),
         };
         let cancel = AtomicBool::new(true);
         let mut callbacks = 0;
@@ -1752,6 +1787,7 @@ exit "$EXIT_CODE"
             coverage: None,
             fail_fast: true,
             scheduler: SchedulerMode::Static,
+            explicit_files: Vec::new(),
         };
         let cancel = AtomicBool::new(false);
         let mut streamed_labels = Vec::new();
@@ -1907,6 +1943,7 @@ def main(args):
             coverage: None,
             fail_fast: true,
             scheduler: SchedulerMode::Dynamic,
+            explicit_files: Vec::new(),
         };
         let cancel = AtomicBool::new(false);
         let mut reported = Vec::new();
@@ -2042,6 +2079,7 @@ def main(args):
             coverage: None,
             fail_fast: true,
             scheduler: SchedulerMode::Dynamic,
+            explicit_files: Vec::new(),
         };
         let cancel = AtomicBool::new(false);
         let mut reported_count = 0usize;
@@ -2240,6 +2278,7 @@ def main(args):
             coverage: None,
             fail_fast: false,
             scheduler: SchedulerMode::Static,
+            explicit_files: Vec::new(),
         };
         let cancel = AtomicBool::new(false);
         let start = Instant::now();
@@ -2329,6 +2368,7 @@ def main(args):
             coverage: None,
             fail_fast: false,
             scheduler: SchedulerMode::Dynamic,
+            explicit_files: Vec::new(),
         };
         let cancel = AtomicBool::new(false);
         let start = Instant::now();
@@ -2405,6 +2445,7 @@ def main(args, plugins=None):
             coverage: None,
             fail_fast: false,
             scheduler: SchedulerMode::Static,
+            explicit_files: Vec::new(),
         };
         let cancel = AtomicBool::new(false);
 
@@ -2542,6 +2583,7 @@ def main(args, plugins=None):
             coverage: None,
             fail_fast: false,
             scheduler,
+            explicit_files: Vec::new(),
         };
         let cancel = AtomicBool::new(false);
 
@@ -2672,6 +2714,7 @@ def main(args, plugins=None):
             coverage: None,
             fail_fast: false,
             scheduler: SchedulerMode::Static,
+            explicit_files: Vec::new(),
         };
         let cancel = AtomicBool::new(false);
 
@@ -2792,6 +2835,7 @@ def main(args, plugins=None):
             coverage: None,
             fail_fast: true,
             scheduler: SchedulerMode::Dynamic,
+            explicit_files: Vec::new(),
         };
         let cancel = AtomicBool::new(false);
         let start = std::time::Instant::now();

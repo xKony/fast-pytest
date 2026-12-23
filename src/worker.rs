@@ -70,7 +70,29 @@ def _is_subtest_report(report) -> bool:
     return type(report).__name__ in ("SubtestReport", "SubTestReport")
 
 
-def _filter_ignored_args(session) -> None:
+def _path_key(path) -> str:
+    return os.path.normcase(os.path.normpath(str(path)))
+
+
+def _load_explicit_targets() -> set:
+    raw = os.environ.pop("FAST_PYTEST_EXPLICIT_FILES", None)
+    if not raw:
+        return set()
+    try:
+        values = json.loads(raw)
+    except Exception:
+        return set()
+    if not isinstance(values, list):
+        return set()
+    return {_path_key(v) for v in values if isinstance(v, str)}
+
+
+def _filter_ignored_args(session, explicit_files) -> None:
+    # Fast-pytest invokes pytest with individual discovered files, which makes them
+    # initial paths and bypasses pytest_ignore_collect for directory-root discovery.
+    # Filter those discovered paths as pytest would, but never filter targets that the
+    # user explicitly passed (#152): direct pytest runs explicit initial paths even when
+    # a hook would ignore them.
     config = getattr(session, "config", None)
     if config is None:
         return
@@ -88,20 +110,24 @@ def _filter_ignored_args(session) -> None:
     if rootpath is None or inv_dir is None:
         return
 
-    root = Path(os.path.abspath(str(rootpath)))
-    base_dir = Path(os.path.abspath(str(inv_dir)))
+    root = os.path.abspath(str(rootpath))
+    base_dir = os.path.abspath(str(inv_dir))
     ignore_cache = {}
     kept = []
 
     for arg in args:
         raw_path = arg.split("::", 1)[0]
-        cand = Path(os.path.abspath(os.path.join(str(base_dir), raw_path)))
-        if not cand.exists():
+        cand = os.path.join(base_dir, raw_path)
+        if not os.path.exists(cand):
+            kept.append(arg)
+            continue
+        cand_key = _path_key(cand)
+        if cand_key in explicit_files:
             kept.append(arg)
             continue
 
         try:
-            rel = os.path.relpath(str(cand), str(root))
+            rel = os.path.relpath(cand, root)
         except ValueError:
             chain = [cand]
         else:
@@ -111,7 +137,7 @@ def _filter_ignored_args(session) -> None:
                 chain = []
                 cur = root
                 for part in Path(rel).parts:
-                    cur = cur / part
+                    cur = os.path.join(cur, part)
                     chain.append(cur)
 
         ignored = False
@@ -119,9 +145,11 @@ def _filter_ignored_args(session) -> None:
             cached = ignore_cache.get(p)
             if cached is None:
                 try:
-                    ihook = session.gethookproxy(p.parent)
+                    ihook = session.gethookproxy(Path(p).parent)
                     cached = bool(
-                        ihook.pytest_ignore_collect(collection_path=p, config=config)
+                        ihook.pytest_ignore_collect(
+                            collection_path=Path(p), config=config
+                        )
                     )
                 except Exception:
                     # Let pytest's normal collection surface any conftest import error.
@@ -138,10 +166,11 @@ def _filter_ignored_args(session) -> None:
 
 
 class _TimingPlugin:
-    def __init__(self, record_timings: bool, progress_out=None) -> None:
+    def __init__(self, record_timings: bool, progress_out=None, explicit_files=None) -> None:
         self.entered = False
         self.record_timings = record_timings
         self._progress_out = progress_out
+        self._explicit_files = explicit_files or set()
         self._last_progress_ts = 0.0
         self.counts = {
             "passed": 0,
@@ -158,13 +187,15 @@ class _TimingPlugin:
         self.test_durations = {}
         self._collect_start = None
         self.collection_secs = 0.0
+        self._last_nodeid = None
+        self._last_split = ("", None)
 
     def pytest_configure(self, config) -> None:
         self.entered = True
 
     def pytest_sessionstart(self, session) -> None:
         self.entered = True
-        _filter_ignored_args(session)
+        _filter_ignored_args(session, self._explicit_files)
         self._collect_start = time.monotonic()
 
     def pytest_collection_finish(self, session) -> None:
@@ -192,7 +223,13 @@ class _TimingPlugin:
             except (TypeError, ValueError):
                 dur = 0.0
             if dur >= 0.0 and dur == dur and dur != float("inf"):
-                file_key, base_node = _split_nodeid(getattr(report, "nodeid", ""))
+                nodeid = getattr(report, "nodeid", "")
+                if nodeid == self._last_nodeid:
+                    file_key, base_node = self._last_split
+                else:
+                    file_key, base_node = _split_nodeid(nodeid)
+                    self._last_nodeid = nodeid
+                    self._last_split = (file_key, base_node)
                 if file_key:
                     self.file_durations[file_key] = self.file_durations.get(file_key, 0.0) + dur
                 if base_node:
@@ -254,8 +291,19 @@ class _TimingPlugin:
         }
 
 
-def _invoke_pytest(pytest_mod, args, record_timings: bool, err_stream=None, progress_out=None):
-    plugin = _TimingPlugin(record_timings=record_timings, progress_out=progress_out)
+def _invoke_pytest(
+    pytest_mod,
+    args,
+    record_timings: bool,
+    err_stream=None,
+    progress_out=None,
+    explicit_files=None,
+):
+    plugin = _TimingPlugin(
+        record_timings=record_timings,
+        progress_out=progress_out,
+        explicit_files=explicit_files,
+    )
     plugin_used = True
     exit_code = 1
     try:
@@ -328,6 +376,8 @@ def _main() -> None:
     if initial_cwd not in sys.path:
         sys.path.insert(0, initial_cwd)
 
+    explicit_files = _load_explicit_targets()
+
     import pytest
 
     proto_out.write("READY\n")
@@ -397,6 +447,7 @@ def _main() -> None:
                     record_timings,
                     err_stream=persistent_err,
                     progress_out=proto_out,
+                    explicit_files=explicit_files,
                 )
             finally:
                 for stream in (sys.stdout, sys.stderr, persistent_out, persistent_err):
@@ -457,9 +508,13 @@ def _run_oneshot(argv) -> int:
     if initial_cwd not in sys.path:
         sys.path.insert(0, initial_cwd)
 
+    explicit_files = _load_explicit_targets()
+
     import pytest
 
-    exit_code, active_plugin = _invoke_pytest(pytest, args, record_timings)
+    exit_code, active_plugin = _invoke_pytest(
+        pytest, args, record_timings, explicit_files=explicit_files
+    )
     if active_plugin is not None:
         payload = json.dumps(
             active_plugin.to_payload(),
@@ -955,12 +1010,12 @@ fn spawn_warm_worker(
     let spawn_start = Instant::now();
     let mut cmd = Command::new(&python_cmd.program);
     cmd.args(&python_cmd.prefix_args);
-    cmd.arg("-u");
     cmd.arg(script_path);
     cmd.current_dir(&config.root);
     cmd.env("PYTEST_SHARD_ID", worker_id.to_string());
     cmd.env("PYTEST_SHARD_COUNT", worker_count.to_string());
     cmd.env("PYTHONUTF8", "1");
+    apply_explicit_files_env(&mut cmd, &config.explicit_files);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1209,6 +1264,23 @@ pub struct WorkerRunOutcome {
     pub(crate) serial_worker: Option<WarmWorker>,
 }
 
+/// Publish explicit CLI file targets to the worker script so it does not filter them
+/// through `pytest_ignore_collect` (#152).
+pub(crate) fn apply_explicit_files_env(cmd: &mut Command, explicit_files: &[String]) {
+    if explicit_files.is_empty() {
+        return;
+    }
+    let mut json = String::from("[");
+    for (i, path) in explicit_files.iter().enumerate() {
+        if i > 0 {
+            json.push(',');
+        }
+        push_json_string(&mut json, path);
+    }
+    json.push(']');
+    cmd.env("FAST_PYTEST_EXPLICIT_FILES", json);
+}
+
 /// Write the embedded Python worker/timing-plugin script into `temp_dir` and return its path.
 pub(crate) fn write_worker_script(temp_dir: &Path) -> Result<PathBuf, String> {
     let script_path = temp_dir.join("fast_pytest_worker.py");
@@ -1260,7 +1332,6 @@ fn sum_matching_file_durations(
 
 /// Outcome returned by [`run_dynamic_pool`] after all parallel worker processes exit.
 pub(crate) struct DynamicPoolOutcome {
-    pub results: Vec<ShardResult>,
     pub failed_files: HashSet<String>,
     pub serial_worker: Option<WarmWorker>,
 }
@@ -1286,7 +1357,7 @@ pub(crate) fn run_dynamic_pool<F>(
     mut on_worker_finish: F,
 ) -> Result<DynamicPoolOutcome, String>
 where
-    F: FnMut(&ShardResult),
+    F: FnMut(ShardResult),
 {
     let enable_cold_calibration = options.enable_cold_calibration;
     let mut work_queue = WorkQueue::new_with_serial_imports(
@@ -1298,7 +1369,6 @@ where
         work_queue.enable_cold_calibration();
     }
     let queue = Mutex::new(work_queue);
-    let mut results = Vec::with_capacity(worker_count);
     let mut failed_files = HashSet::new();
     let mut serial_worker: Option<WarmWorker> = None;
     let mut first_err: Option<String> = None;
@@ -1337,8 +1407,9 @@ where
                         if ctx.config.fail_fast && sr.outcome == RunOutcome::Failed {
                             ctx.abort.store(true, Ordering::SeqCst);
                         }
-                        on_worker_finish(&sr);
-                        results.push(sr);
+                        // Stream the result to the accumulator immediately instead of retaining
+                        // every worker's captured stdout/stderr until the pool finishes (#163).
+                        on_worker_finish(sr);
                     }
                 }
                 Err(err) => {
@@ -1365,7 +1436,6 @@ where
     }
 
     Ok(DynamicPoolOutcome {
-        results,
         failed_files,
         serial_worker,
     })
