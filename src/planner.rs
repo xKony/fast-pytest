@@ -424,7 +424,9 @@ fn choose_worker_count_internal<'a>(
         };
 
         let mut candidates: Vec<usize> = Vec::new();
-        let ideal_p = if spawn_base > 0.0 && total_est > 0.0 {
+        let ideal_p = if max_workers < 2 {
+            1
+        } else if spawn_base > 0.0 && total_est > 0.0 {
             ((total_est / (spawn_base * contention.max(1e-6)))
                 .sqrt()
                 .round() as usize)

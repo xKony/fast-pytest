@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
@@ -662,14 +663,16 @@ pub struct CoverageConfig {
     pub fail_under: Option<String>,
     pub append: bool,
     pub rcfile: Option<String>,
+    pub no_cov_on_fail: bool,
+    pub precision: Option<String>,
 }
 
 /// Inspect `extra_args` for `pytest-cov` flags (`--cov`, `--cov=...`).
 ///
 /// When coverage is active (and `--no-cov` is not present):
-/// - Strips `--cov-report` and `--cov-fail-under` from per-shard arguments so parallel
-///   workers don't overwrite report files (`coverage.xml`, `htmlcov/`) or fail on partial
-///   shard coverage.
+/// - Strips `--cov-report`, `--cov-fail-under`, `--cov-append`, `--no-cov-on-fail`, and
+///   `--cov-precision` from per-shard arguments so parallel workers don't overwrite report
+///   files (`coverage.xml`, `htmlcov/`) or fail on partial shard coverage.
 /// - Injects `--cov-report=` into per-shard arguments so `pytest-cov` only records its
 ///   isolated `COVERAGE_FILE` data.
 /// - Returns a `CoverageConfig` describing how to combine and report after all shards finish.
@@ -688,6 +691,8 @@ pub fn extract_coverage_config(extra_args: &[String]) -> (Option<CoverageConfig>
     let mut fail_under = None;
     let mut append = false;
     let mut rcfile = None;
+    let mut no_cov_on_fail = false;
+    let mut precision = None;
     let mut shard_args = Vec::with_capacity(extra_args.len() + 1);
     let mut saw_explicit_report = false;
 
@@ -715,9 +720,22 @@ pub fn extract_coverage_config(extra_args: &[String]) -> (Option<CoverageConfig>
                     fail_under = Some(val.clone());
                 }
             }
+        } else if let Some(val) = arg.strip_prefix("--cov-precision=") {
+            if !val.trim().is_empty() {
+                precision = Some(val.to_string());
+            }
+        } else if arg == "--cov-precision" {
+            if let Some(val) = iter.next() {
+                if !val.trim().is_empty() {
+                    precision = Some(val.clone());
+                }
+            }
         } else if arg == "--cov-append" {
             append = true;
-            // Don't pass --cov-append to shards since each shard writes to its own temp file.
+            // Don't pass --cov-append to shards since each batch writes to its own temp file.
+        } else if arg == "--no-cov-on-fail" {
+            no_cov_on_fail = true;
+            // Only the finalizer needs to know whether to skip reports on test failure.
         } else if let Some(val) = arg.strip_prefix("--cov-config=") {
             if !val.trim().is_empty() {
                 rcfile = Some(val.to_string());
@@ -749,6 +767,8 @@ pub fn extract_coverage_config(extra_args: &[String]) -> (Option<CoverageConfig>
             fail_under,
             append,
             rcfile,
+            no_cov_on_fail,
+            precision,
         }),
         shard_args,
     )
@@ -789,6 +809,7 @@ import os
 import sys
 
 FAIL_UNDER_EXIT_CODE = 2
+NO_DATA_WARNING = "\nWARNING: Failed to generate report: No data to report.\n\n"
 
 
 def check_fail_under(total, fail_under, cov):
@@ -804,11 +825,19 @@ def check_fail_under(total, fail_under, cov):
 def main():
     payload = json.loads(sys.stdin.read())
     data_files = payload.get("data_files", [])
-    target_file = payload["target_file"]
     append = bool(payload.get("append", False))
     rcfile = payload.get("rcfile")
     reports = payload.get("reports", [])
     raw_fail_under = payload.get("fail_under")
+    raw_precision = payload.get("precision")
+
+    precision = None
+    if raw_precision is not None:
+        try:
+            precision = int(raw_precision)
+        except (TypeError, ValueError):
+            sys.stderr.write(f"invalid --cov-precision value: {raw_precision!r}\n")
+            return 1
 
     fail_under = None
     if raw_fail_under is not None:
@@ -820,17 +849,31 @@ def main():
 
     try:
         import coverage
+        try:
+            from coverage.exceptions import NoDataError
+        except Exception:
+            try:
+                from coverage.misc import NoDataError
+            except Exception:
+                class NoDataError(Exception):
+                    pass
     except Exception as exc:
         sys.stderr.write(f"failed to import coverage: {exc}\n")
         return 1
 
     config_file = rcfile if rcfile else True
     try:
-        cov = coverage.Coverage(data_file=target_file, config_file=config_file)
-        if append and os.path.exists(target_file):
+        # Do not pass data_file so coverage resolves COVERAGE_FILE / rcfile data_file itself.
+        cov = coverage.Coverage(config_file=config_file)
+        if precision is not None:
+            cov.config.precision = precision
+        if append and os.path.exists(cov.config.data_file):
             cov.load()
         cov.combine(data_paths=data_files, strict=True, keep=False)
         cov.save()
+    except NoDataError:
+        sys.stdout.write(NO_DATA_WARNING)
+        return 0
     except Exception as exc:
         sys.stderr.write(f"coverage combine failed: {exc}\n")
         return 1
@@ -856,20 +899,41 @@ def main():
                     kwargs["show_missing"] = True
                 if target == "skip-covered":
                     kwargs["skip_covered"] = True
+                if precision is not None:
+                    kwargs["precision"] = precision
                 total = cov.report(**kwargs)
                 if fail_under is not None:
                     checked_fail_under = True
-                    ok, precision = check_fail_under(total, fail_under, cov)
+                    ok, precision_digits = check_fail_under(total, fail_under, cov)
                     if not ok:
                         passed_threshold = False
                         sys.stdout.write(
-                            f"Coverage failure: total of {total:.{precision}f} is less than fail-under={fail_under:.2f}\n"
+                            f"Coverage failure: total of {total:.{precision_digits}f} is less than fail-under={fail_under:.2f}\n"
+                        )
+            elif kind in ("markdown", "markdown-append"):
+                report_path = target or "coverage.md"
+                mode = "a" if kind == "markdown-append" else "w"
+                kwargs = {"output_format": "markdown"}
+                if precision is not None:
+                    kwargs["precision"] = precision
+                with open(report_path, mode, encoding="utf-8") as fh:
+                    kwargs["file"] = fh
+                    total = cov.report(**kwargs)
+                if fail_under is not None:
+                    checked_fail_under = True
+                    ok, precision_digits = check_fail_under(total, fail_under, cov)
+                    if not ok:
+                        passed_threshold = False
+                        sys.stdout.write(
+                            f"Coverage failure: total of {total:.{precision_digits}f} is less than fail-under={fail_under:.2f}\n"
                         )
             elif kind == "xml":
                 kwargs = {"outfile": target} if target else {}
                 cov.xml_report(**kwargs)
             elif kind == "html":
                 kwargs = {"directory": target} if target else {}
+                if precision is not None:
+                    kwargs["precision"] = precision
                 cov.html_report(**kwargs)
             elif kind == "json":
                 kwargs = {"outfile": target} if target else {}
@@ -880,6 +944,9 @@ def main():
             elif kind == "annotate":
                 kwargs = {"directory": target} if target else {}
                 cov.annotate(**kwargs)
+        except NoDataError:
+            sys.stdout.write(NO_DATA_WARNING)
+            return 0
         except Exception as exc:
             sys.stderr.write(f"coverage {kind} failed: {exc}\n")
             return 1
@@ -887,17 +954,23 @@ def main():
     if fail_under is not None and not checked_fail_under:
         buf = io.StringIO()
         try:
-            total = cov.report(file=buf)
+            kwargs = {"file": buf}
+            if precision is not None:
+                kwargs["precision"] = precision
+            total = cov.report(**kwargs)
+        except NoDataError:
+            sys.stdout.write(NO_DATA_WARNING)
+            return 0
         except Exception as exc:
             sys.stderr.write(f"failed to check coverage threshold: {exc}\n")
             return 1
-        ok, precision = check_fail_under(total, fail_under, cov)
+        ok, precision_digits = check_fail_under(total, fail_under, cov)
         if not ok:
             text = buf.getvalue()
             if text.strip():
                 sys.stdout.write(text)
             sys.stdout.write(
-                f"Coverage failure: total of {total:.{precision}f} is less than fail-under={fail_under:.2f}\n"
+                f"Coverage failure: total of {total:.{precision_digits}f} is less than fail-under={fail_under:.2f}\n"
             )
             passed_threshold = False
 
@@ -908,11 +981,7 @@ if __name__ == "__main__":
     sys.exit(main())
 "#;
 
-fn encode_coverage_payload(
-    cov_cfg: &CoverageConfig,
-    data_files: &[&PathBuf],
-    target_cov_file: &Path,
-) -> String {
+fn encode_coverage_payload(cov_cfg: &CoverageConfig, data_files: &[&PathBuf]) -> String {
     let mut json = String::with_capacity(256 + data_files.len() * 64);
     json.push_str(r#"{"data_files":["#);
     for (i, path) in data_files.iter().enumerate() {
@@ -921,9 +990,7 @@ fn encode_coverage_payload(
         }
         push_json_string(&mut json, &path.to_string_lossy());
     }
-    json.push_str(r#"],"target_file":"#);
-    push_json_string(&mut json, &target_cov_file.to_string_lossy());
-    json.push_str(r#","append":"#);
+    json.push_str(r#"],"append":"#);
     json.push_str(if cov_cfg.append { "true" } else { "false" });
     json.push_str(r#","rcfile":"#);
     match &cov_cfg.rcfile {
@@ -933,6 +1000,11 @@ fn encode_coverage_payload(
     json.push_str(r#","fail_under":"#);
     match &cov_cfg.fail_under {
         Some(min) => push_json_string(&mut json, min),
+        None => json.push_str("null"),
+    }
+    json.push_str(r#","precision":"#);
+    match &cov_cfg.precision {
+        Some(p) => push_json_string(&mut json, p),
         None => json.push_str("null"),
     }
     json.push_str(r#","reports":["#);
@@ -961,7 +1033,6 @@ fn finalize_coverage_single_process(
     py_cmd: &PythonWorkerCmd,
     cov_cfg: &CoverageConfig,
     existing: &[&PathBuf],
-    target_cov_file: &Path,
     root: &Path,
     temp_dir: &Path,
     cancel: &AtomicBool,
@@ -974,13 +1045,12 @@ fn finalize_coverage_single_process(
         )
     })?;
 
-    let payload = encode_coverage_payload(cov_cfg, existing, target_cov_file);
+    let payload = encode_coverage_payload(cov_cfg, existing);
 
     let mut cmd = Command::new(&py_cmd.program);
     cmd.args(&py_cmd.prefix_args);
     cmd.arg(&script_path);
     cmd.current_dir(root);
-    cmd.env("COVERAGE_FILE", target_cov_file);
     cmd.env("PYTHONUTF8", "1");
 
     let abort = AtomicBool::new(false);
@@ -1005,7 +1075,7 @@ fn finalize_coverage_single_process(
         eprintln!("{}", stderr.trim_end());
     }
 
-    if status.success() {
+    if status.success() || is_coverage_no_data_message(&format!("{stderr} {stdout}")) {
         return Ok(true);
     }
     if status.code() == Some(COVERAGE_FAIL_UNDER_EXIT_CODE) {
@@ -1042,10 +1112,10 @@ pub fn finalize_coverage(
 ) -> Result<bool, String> {
     let existing: Vec<&PathBuf> = data_files.iter().filter(|p| p.is_file()).collect();
     if existing.is_empty() {
+        println!("\nWARNING: Failed to generate report: No data to report.\n");
         return Ok(true);
     }
 
-    let target_cov_file = resolve_target_coverage_file(root);
     let owned_py;
     let py_cmd = match resolved_python {
         Some(cmd) => Some(cmd),
@@ -1056,16 +1126,11 @@ pub fn finalize_coverage(
     };
     if let Some(py_cmd) = py_cmd {
         return finalize_coverage_single_process(
-            py_cmd,
-            cov_cfg,
-            &existing,
-            &target_cov_file,
-            root,
-            temp_dir,
-            cancel,
+            py_cmd, cov_cfg, &existing, root, temp_dir, cancel,
         );
     }
 
+    let target_cov_file = resolve_target_coverage_file(root, cov_cfg.rcfile.as_deref());
     finalize_coverage_cli_with_budget(
         cov_cfg,
         &existing,
@@ -1077,12 +1142,150 @@ pub fn finalize_coverage(
     )
 }
 
-fn resolve_target_coverage_file(root: &Path) -> PathBuf {
-    env::var("COVERAGE_FILE")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root.join(".coverage"))
+fn resolve_target_coverage_file(root: &Path, rcfile: Option<&str>) -> PathBuf {
+    if let Ok(v) = env::var("COVERAGE_FILE") {
+        if !v.trim().is_empty() {
+            return PathBuf::from(v);
+        }
+    }
+    if let Some(configured) = configured_coverage_data_file(root, rcfile) {
+        return root.join(configured);
+    }
+    root.join(".coverage")
+}
+
+fn configured_coverage_data_file(root: &Path, rcfile: Option<&str>) -> Option<String> {
+    // pytest-cov passes `.coveragerc` by default, which coverage.py treats as "search"
+    // (COVERAGE_RCFILE still wins in that case).
+    let explicit_rcfile = rcfile.filter(|rc| *rc != ".coveragerc");
+    if let Some(rc) = explicit_rcfile {
+        let path = root.join(rc);
+        return if path.is_file() {
+            read_coverage_data_file_from_config(&path)
+        } else {
+            None
+        };
+    }
+    if let Ok(env_rc) = env::var("COVERAGE_RCFILE") {
+        if !env_rc.trim().is_empty() {
+            let path = root.join(env_rc.trim());
+            return if path.is_file() {
+                read_coverage_data_file_from_config(&path)
+            } else {
+                None
+            };
+        }
+    }
+    for path in coverage_rcfile_candidates(root) {
+        if !path.is_file() || !config_file_is_selected(&path) {
+            continue;
+        }
+        // coverage.py stops at the first config file selected by its search.
+        return read_coverage_data_file_from_config(&path);
+    }
+    None
+}
+
+fn coverage_rcfile_candidates(root: &Path) -> Vec<PathBuf> {
+    vec![
+        root.join(".coveragerc"),
+        root.join(".coveragerc.toml"),
+        root.join("setup.cfg"),
+        root.join("tox.ini"),
+        root.join("pyproject.toml"),
+    ]
+}
+
+fn config_file_is_selected(path: &Path) -> bool {
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if name == ".coveragerc" || name == ".coveragerc.toml" {
+        return true;
+    }
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    if name == "pyproject.toml" {
+        return text
+            .lines()
+            .any(|line| line.trim().starts_with("[tool.coverage."));
+    }
+    text.lines()
+        .any(|line| line.trim().starts_with("[coverage:"))
+}
+
+fn read_coverage_data_file_from_config(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if name.ends_with(".toml") {
+        return parse_toml_coverage_data_file(&text);
+    }
+    let section = if name == "setup.cfg" || name == "tox.ini" {
+        "coverage:run"
+    } else {
+        "run"
+    };
+    let mut in_section = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_section = line[1..line.len() - 1].trim() == section;
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=').or_else(|| line.split_once(':')) {
+            if k.trim() == "data_file" {
+                let v = v
+                    .split('#')
+                    .next()
+                    .unwrap_or(v)
+                    .trim()
+                    .trim_matches(['"', '\'']);
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_toml_coverage_data_file(text: &str) -> Option<String> {
+    let mut in_section = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let header = line[1..line.len() - 1].trim();
+            in_section = matches!(header, "run" | "tool.coverage.run");
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim() == "data_file" {
+                let v = v.trim().trim_matches(['"', '\'']);
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_coverage_no_data_message(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("no data to report")
+        || lower.contains("no data to combine")
+        || lower.contains("no usable data files")
 }
 
 #[cfg(test)]
@@ -1097,7 +1300,7 @@ fn finalize_coverage_with_budget(
     if existing.is_empty() {
         return Ok(true);
     }
-    let target_cov_file = resolve_target_coverage_file(root);
+    let target_cov_file = resolve_target_coverage_file(root, cov_cfg.rcfile.as_deref());
     let cancel = AtomicBool::new(false);
     finalize_coverage_cli_with_budget(
         cov_cfg,
@@ -1158,6 +1361,10 @@ fn finalize_coverage_cli_with_budget(
         if !combine_status.success() {
             let stderr = String::from_utf8_lossy(&combine_stderr);
             let stdout = String::from_utf8_lossy(&combine_stdout);
+            if is_coverage_no_data_message(&format!("{stderr} {stdout}")) {
+                println!("\nWARNING: Failed to generate report: No data to report.\n");
+                return Ok(true);
+            }
             return Err(format!(
                 "coverage combine failed: {}{}",
                 stderr.trim(),
@@ -1195,9 +1402,18 @@ fn finalize_coverage_cli_with_budget(
                 if target == Some("skip-covered") {
                     cmd.arg("--skip-covered");
                 }
+                if let Some(p) = &cov_cfg.precision {
+                    cmd.arg(format!("--precision={p}"));
+                }
                 if let Some(min) = &cov_cfg.fail_under {
                     cmd.arg(format!("--fail-under={min}"));
                     checked_fail_under = true;
+                }
+            }
+            "markdown" | "markdown-append" => {
+                cmd.arg("report").arg("--format=markdown");
+                if let Some(p) = &cov_cfg.precision {
+                    cmd.arg(format!("--precision={p}"));
                 }
             }
             "xml" => {
@@ -1245,7 +1461,24 @@ fn finalize_coverage_cli_with_budget(
         };
         let stdout = String::from_utf8_lossy(&stdout_bytes);
         let stderr = String::from_utf8_lossy(&stderr_bytes);
-        if !stdout.trim().is_empty() {
+        if is_coverage_no_data_message(&format!("{stderr} {stdout}")) {
+            println!("\nWARNING: Failed to generate report: No data to report.\n");
+            return Ok(true);
+        }
+        if matches!(kind, "markdown" | "markdown-append") && status.success() {
+            let report_path = target.unwrap_or("coverage.md");
+            let write_result = if kind == "markdown-append" {
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(root.join(report_path))
+                    .and_then(|mut f| f.write_all(stdout.as_bytes()))
+            } else {
+                fs::write(root.join(report_path), stdout.as_bytes())
+            };
+            write_result
+                .map_err(|e| format!("failed to write markdown report {report_path}: {e}"))?;
+        } else if !stdout.trim().is_empty() {
             println!("{}", stdout.trim_end());
         }
         if !stderr.trim().is_empty() {
@@ -1272,7 +1505,7 @@ fn finalize_coverage_cli_with_budget(
             cmd.current_dir(root);
             cmd.env("COVERAGE_FILE", target_cov_file);
             cmd.env("PYTHONUTF8", "1");
-            let Some((status, stdout_bytes, _)) = run_child_cancellable(
+            let Some((status, stdout_bytes, stderr_bytes)) = run_child_cancellable(
                 &mut cmd,
                 "coverage threshold check",
                 &cov_prog,
@@ -1282,8 +1515,13 @@ fn finalize_coverage_cli_with_budget(
             else {
                 return Err("coverage threshold check aborted".to_string());
             };
+            let stdout = String::from_utf8_lossy(&stdout_bytes);
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
+            if is_coverage_no_data_message(&format!("{stderr} {stdout}")) {
+                println!("\nWARNING: Failed to generate report: No data to report.\n");
+                return Ok(true);
+            }
             if !status.success() {
-                let stdout = String::from_utf8_lossy(&stdout_bytes);
                 if !stdout.trim().is_empty() {
                     println!("{}", stdout.trim_end());
                 }
@@ -1520,7 +1758,9 @@ F                                                                        [100%]
             "--cov-report".to_string(),
             "xml:cov.xml".to_string(),
             "--cov-fail-under=80".to_string(),
+            "--cov-precision=2".to_string(),
             "--cov-append".to_string(),
+            "--no-cov-on-fail".to_string(),
             "--cov-config=.coveragerc".to_string(),
             "-q".to_string(),
         ];
@@ -1530,6 +1770,8 @@ F                                                                        [100%]
         assert_eq!(cfg.fail_under.as_deref(), Some("80"));
         assert!(cfg.append);
         assert_eq!(cfg.rcfile.as_deref(), Some(".coveragerc"));
+        assert_eq!(cfg.precision.as_deref(), Some("2"));
+        assert!(cfg.no_cov_on_fail);
         assert_eq!(
             shard_args,
             vec![
@@ -1538,6 +1780,77 @@ F                                                                        [100%]
                 "-q",
                 "--cov-report="
             ]
+        );
+    }
+
+    #[test]
+    fn extract_coverage_config_should_keep_no_cov_on_fail_enabled_for_coverage() {
+        let args = vec!["--cov=mypkg".to_string(), "--no-cov-on-fail".to_string()];
+        let (cfg, shard_args) = extract_coverage_config(&args);
+        let cfg = cfg.expect("coverage must remain enabled");
+        assert!(cfg.no_cov_on_fail);
+        assert_eq!(cfg.reports, vec!["term"]);
+        assert_eq!(shard_args, vec!["--cov=mypkg", "--cov-report="]);
+    }
+
+    #[test]
+    fn coverage_data_file_resolution_should_honor_config_precedence() {
+        let temp_dir = crate::process::TempDir::create().expect("create temp dir");
+        let root = temp_dir.path();
+        assert_eq!(
+            resolve_target_coverage_file(root, None),
+            root.join(".coverage")
+        );
+
+        fs::write(root.join(".coveragerc"), "[run]\ndata_file = custom.cov\n")
+            .expect("write .coveragerc");
+        assert_eq!(
+            resolve_target_coverage_file(root, None),
+            root.join("custom.cov")
+        );
+        assert_eq!(
+            resolve_target_coverage_file(root, Some(".coveragerc")),
+            root.join("custom.cov")
+        );
+
+        fs::write(root.join("custom_rc"), "[run]\ndata_file = explicit.cov\n")
+            .expect("write custom rcfile");
+        assert_eq!(
+            resolve_target_coverage_file(root, Some("custom_rc")),
+            root.join("explicit.cov")
+        );
+
+        // COVERAGE_FILE env overrides config data_file.
+        let prev = env::var_os("COVERAGE_FILE");
+        env::set_var("COVERAGE_FILE", root.join("env.cov"));
+        assert_eq!(
+            resolve_target_coverage_file(root, Some("custom_rc")),
+            root.join("env.cov")
+        );
+        match prev {
+            Some(v) => env::set_var("COVERAGE_FILE", v),
+            None => env::remove_var("COVERAGE_FILE"),
+        }
+
+        // pyproject.toml fallback when .coveragerc is absent.
+        fs::remove_file(root.join(".coveragerc")).expect("remove .coveragerc");
+        fs::write(
+            root.join("pyproject.toml"),
+            "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+        )
+        .expect("write unrelated pyproject");
+        assert_eq!(
+            resolve_target_coverage_file(root, None),
+            root.join(".coverage")
+        );
+        fs::write(
+            root.join("pyproject.toml"),
+            "[tool.coverage.run]\ndata_file = \"py.cov\"\n",
+        )
+        .expect("write coverage pyproject");
+        assert_eq!(
+            resolve_target_coverage_file(root, None),
+            root.join("py.cov")
         );
     }
 
@@ -1609,6 +1922,8 @@ F                                                                        [100%]
             fail_under: None,
             append: false,
             rcfile: None,
+            no_cov_on_fail: false,
+            precision: None,
         };
         let pytest_cmd = PytestCmd::new(&stub, vec!["-m".to_string(), "pytest".to_string()]);
 
@@ -1750,14 +2065,16 @@ F                                                                        [100%]
             fail_under: Some("80".to_string()),
             append: true,
             rcfile: Some("pyproject.toml".to_string()),
+            no_cov_on_fail: false,
+            precision: Some("2".to_string()),
         };
 
-        let json = encode_coverage_payload(&cfg, &refs, Path::new(r"C:\repo\.coverage"));
+        let json = encode_coverage_payload(&cfg, &refs);
         assert!(json.contains(r#""data_files":["C:\\tmp\\cov-0","C:\\tmp\\cov \"1\""]"#));
-        assert!(json.contains(r#""target_file":"C:\\repo\\.coverage""#));
         assert!(json.contains(r#""append":true"#));
         assert!(json.contains(r#""rcfile":"pyproject.toml""#));
         assert!(json.contains(r#""fail_under":"80""#));
+        assert!(json.contains(r#""precision":"2""#));
         assert!(json.contains(r#"{"kind":"term-missing","target":"skip-covered"}"#));
         assert!(json.contains(r#"{"kind":"xml","target":"reports/cov.xml"}"#));
         assert!(json.contains(r#"{"kind":"html","target":null}"#));
@@ -1790,10 +2107,10 @@ F                                                                        [100%]
 
 class Coverage:
     def __init__(self, data_file=None, config_file=True):
-        self.data_file = data_file
+        self.data_file = data_file or ".coverage"
         self.config_file = config_file
         cfg_fail_under = float(os.environ.get("FAKE_COV_CONFIG_FAIL_UNDER", "0"))
-        self.config = types.SimpleNamespace(precision=1, fail_under=cfg_fail_under)
+        self.config = types.SimpleNamespace(precision=1, fail_under=cfg_fail_under, data_file=self.data_file)
         self.calls = []
         self._total = float(os.environ.get("FAKE_COV_TOTAL", "85.0"))
 
@@ -1813,18 +2130,27 @@ class Coverage:
     def save(self):
         self._record("save")
 
-    def report(self, file=None, show_missing=False, skip_covered=False):
-        self._record("report", show_missing=show_missing, skip_covered=skip_covered)
+    def report(self, file=None, show_missing=False, skip_covered=False, precision=None, output_format=None):
+        self._record(
+            "report",
+            show_missing=show_missing,
+            skip_covered=skip_covered,
+            precision=precision,
+            output_format=output_format,
+        )
         if file is not None:
-            file.write(f"TOTAL {self._total:.1f}%\n")
+            if output_format == "markdown":
+                file.write("| Name | Stmts | Miss | Cover |\n")
+            else:
+                file.write(f"TOTAL {self._total:.1f}%\n")
         return self._total
 
     def xml_report(self, outfile=None):
         self._record("xml_report", outfile=outfile)
         return self._total
 
-    def html_report(self, directory=None):
-        self._record("html_report", directory=directory)
+    def html_report(self, directory=None, precision=None):
+        self._record("html_report", directory=directory, precision=precision)
         return self._total
 
     def json_report(self, outfile=None):
@@ -1878,6 +2204,8 @@ class Coverage:
             fail_under: Some("80".to_string()),
             append: true,
             rcfile: Some("pyproject.toml".to_string()),
+            no_cov_on_fail: false,
+            precision: Some("2".to_string()),
         };
 
         let cancel = AtomicBool::new(false);
@@ -1885,7 +2213,6 @@ class Coverage:
             &py_cmd,
             &cfg,
             &[&d0, &d1],
-            &target,
             dir.path(),
             dir.path(),
             &cancel,
@@ -1929,12 +2256,13 @@ class Coverage:
             fail_under: Some("80".to_string()),
             append: false,
             rcfile: None,
+            no_cov_on_fail: false,
+            precision: None,
         };
         let threshold_ok = finalize_coverage_single_process(
             &py_cmd,
             &silent_cfg,
             &[&d0],
-            &target,
             dir.path(),
             dir.path(),
             &cancel,
@@ -1949,12 +2277,13 @@ class Coverage:
             fail_under: None,
             append: false,
             rcfile: None,
+            no_cov_on_fail: false,
+            precision: None,
         };
         let config_threshold_ok = finalize_coverage_single_process(
             &py_cmd,
             &config_threshold_cfg,
             &[&d0],
-            &target,
             dir.path(),
             dir.path(),
             &cancel,
@@ -1969,7 +2298,6 @@ class Coverage:
             &py_cmd,
             &silent_cfg,
             &[&d0],
-            &target,
             dir.path(),
             dir.path(),
             &cancel,
@@ -1983,7 +2311,6 @@ class Coverage:
             &py_cmd,
             &silent_cfg,
             &[&d0],
-            &target,
             dir.path(),
             dir.path(),
             &cancelled,
