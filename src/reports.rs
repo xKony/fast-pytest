@@ -105,19 +105,33 @@ fn strip_ansi(input: &str) -> Cow<'_, str> {
 
 /// Parse pytest summary lines from shard stdout (handling multi-chunk outputs and ANSI colors).
 ///
+/// Only final summary lines are accepted: banner-wrapped lines such as
+/// `=== 1 failed, 5 passed in 1.23s ===` (the default pytest output, and what each
+/// multi-chunk invocation ends with), or the very last non-empty line (pytest `-q`).
+/// This keeps test-printed output like `1 passed in 0.01s` from corrupting the counts.
+///
 /// Recognizes lines such as:
 /// - `12 passed in 0.45s`
 /// - `=== 1 failed, 5 passed, 2 skipped, 1 warning in 1.23s ===`
 /// - `=== 2 errors in 0.10s (0:00:00) ===`
 pub fn parse_pytest_summary_counts(stdout: &str) -> TestCounts {
     let mut totals = TestCounts::default();
+    let lines: Vec<&str> = stdout.lines().collect();
+    let last_non_empty = lines
+        .iter()
+        .rposition(|line| !strip_ansi(line).trim().is_empty());
 
-    for raw_line in stdout.lines() {
+    for (idx, raw_line) in lines.iter().enumerate() {
         if !raw_line.contains(" in ") {
             continue;
         }
         let clean = strip_ansi(raw_line);
-        let trimmed = clean.trim().trim_matches('=').trim();
+        let trimmed_raw = clean.trim();
+        let is_banner = trimmed_raw.starts_with('=') && trimmed_raw.ends_with('=');
+        if !is_banner && Some(idx) != last_non_empty {
+            continue;
+        }
+        let trimmed = trimmed_raw.trim_matches('=').trim();
         if trimmed.is_empty() {
             continue;
         }
@@ -284,7 +298,7 @@ pub fn merge_junit_xml(xml_documents: &[String]) -> String {
 
     for doc in xml_documents {
         for suite in extract_testsuite_elements(doc) {
-            if let Some(open_end) = suite.find('>') {
+            if let Some(open_end) = find_tag_end(suite) {
                 let open_tag = &suite[..open_end];
                 total_tests += parse_xml_u64_attr(open_tag, "tests").unwrap_or(0);
                 total_errors += parse_xml_u64_attr(open_tag, "errors").unwrap_or(0);
@@ -333,50 +347,237 @@ pub fn write_merged_junit_xml(xml_documents: &[String], output_path: &Path) -> R
     })
 }
 
-fn extract_testsuite_elements(doc: &str) -> Vec<&str> {
-    let mut elements = Vec::new();
-    let mut cursor = doc;
-
-    while let Some(start) = find_testsuite_open(cursor) {
-        let from_open = &cursor[start..];
-        let Some(tag_end) = from_open.find('>') else {
-            break;
-        };
-        let is_self_closing = from_open[..tag_end].trim_end().ends_with('/');
-        if is_self_closing {
-            elements.push(&from_open[..=tag_end]);
-            cursor = &from_open[tag_end + 1..];
-        } else if let Some(close_idx) = from_open.find("</testsuite>") {
-            let end = close_idx + "</testsuite>".len();
-            elements.push(&from_open[..end]);
-            cursor = &from_open[end..];
-        } else {
-            break;
-        }
+/// Return the byte index of the `>` that ends the tag starting at `s`, respecting
+/// single- and double-quoted attribute values (which may contain `>`).
+pub(crate) fn find_tag_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'<') {
+        return None;
     }
-
-    elements
-}
-
-fn find_testsuite_open(s: &str) -> Option<usize> {
-    const NEEDLE: &str = "<testsuite";
-    let mut offset = 0;
-    while let Some(rel) = s[offset..].find(NEEDLE) {
-        let idx = offset + rel;
-        let after = idx + NEEDLE.len();
-        let next_byte = s.as_bytes().get(after).copied();
-        if matches!(next_byte, Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')) {
-            return Some(idx);
+    let mut quote: Option<u8> = None;
+    let mut i = 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'>' => return Some(i),
+                _ => {}
+            },
         }
-        offset = after;
+        i += 1;
     }
     None
 }
 
+fn is_tag_name_boundary(after_name: &str) -> bool {
+    matches!(
+        after_name.as_bytes().first().copied(),
+        None | Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')
+    )
+}
+
+/// If `s` begins a comment, CDATA section, processing instruction, or declaration,
+/// return the byte length of that construct (consuming to EOF if unterminated).
+fn skip_xml_special(s: &str) -> Option<usize> {
+    if let Some(rest) = s.strip_prefix("<!--") {
+        return Some(
+            rest.find("-->")
+                .map_or(s.len(), |i| "<!--".len() + i + "-->".len()),
+        );
+    }
+    if let Some(rest) = s.strip_prefix("<![CDATA[") {
+        return Some(
+            rest.find("]]>")
+                .map_or(s.len(), |i| "<![CDATA[".len() + i + "]]>".len()),
+        );
+    }
+    if let Some(rest) = s.strip_prefix("<?") {
+        return Some(
+            rest.find("?>")
+                .map_or(s.len(), |i| "<?".len() + i + "?>".len()),
+        );
+    }
+    if s.starts_with("<!") {
+        let bytes = s.as_bytes();
+        let mut quote: Option<u8> = None;
+        let mut bracket_depth = 0usize;
+        let mut i = 2;
+        while i < bytes.len() {
+            let b = bytes[i];
+            match quote {
+                Some(q) => {
+                    if b == q {
+                        quote = None;
+                    }
+                }
+                None => match b {
+                    b'"' | b'\'' => quote = Some(b),
+                    b'[' => bracket_depth += 1,
+                    b']' => bracket_depth = bracket_depth.saturating_sub(1),
+                    b'>' if bracket_depth == 0 => return Some(i + 1),
+                    _ => {}
+                },
+            }
+            i += 1;
+        }
+        return Some(s.len());
+    }
+    None
+}
+
+/// Extract top-level `<testsuite>` elements (including nested suites verbatim) while
+/// ignoring comments, CDATA, processing instructions, and quoted `>` in attributes.
+fn extract_testsuite_elements(doc: &str) -> Vec<&str> {
+    let mut elements = Vec::new();
+    let mut pos = 0usize;
+    while pos < doc.len() {
+        let Some(rel_lt) = doc[pos..].find('<') else {
+            break;
+        };
+        let lt = pos + rel_lt;
+        let rest = &doc[lt..];
+        if let Some(skip) = skip_xml_special(rest) {
+            pos = lt + skip;
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("<testsuite") {
+            if is_tag_name_boundary(after) {
+                let Some(tag_end_rel) = find_tag_end(rest) else {
+                    break;
+                };
+                let tag_end = lt + tag_end_rel;
+                let open_tag = &doc[lt..tag_end];
+                if open_tag.trim_end().ends_with('/') {
+                    elements.push(&doc[lt..=tag_end]);
+                    pos = tag_end + 1;
+                    continue;
+                }
+                if let Some(end) = find_matching_testsuite_close(doc, tag_end + 1) {
+                    elements.push(&doc[lt..end]);
+                    pos = end;
+                    continue;
+                }
+                break;
+            }
+        }
+        if let Some(end_rel) = find_tag_end(rest) {
+            pos = lt + end_rel + 1;
+        } else {
+            pos = lt + 1;
+        }
+    }
+    elements
+}
+
+/// Starting after an opening `<testsuite ...>` tag, scan to the matching `</testsuite>`,
+/// tracking nested suites while skipping comments, CDATA, and quoted attribute values.
+fn find_matching_testsuite_close(doc: &str, mut pos: usize) -> Option<usize> {
+    let mut depth = 1usize;
+    while pos < doc.len() {
+        let rel_lt = doc[pos..].find('<')?;
+        let lt = pos + rel_lt;
+        let rest = &doc[lt..];
+        if let Some(skip) = skip_xml_special(rest) {
+            pos = lt + skip;
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("</testsuite") {
+            if is_tag_name_boundary(after) {
+                let end_rel = find_tag_end(rest)?;
+                depth -= 1;
+                if depth == 0 {
+                    return Some(lt + end_rel + 1);
+                }
+                pos = lt + end_rel + 1;
+                continue;
+            }
+        }
+        if let Some(after) = rest.strip_prefix("<testsuite") {
+            if is_tag_name_boundary(after) {
+                let end_rel = find_tag_end(rest)?;
+                let open_tag = &rest[..end_rel];
+                if !open_tag.trim_end().ends_with('/') {
+                    depth += 1;
+                }
+                pos = lt + end_rel + 1;
+                continue;
+            }
+        }
+        if let Some(end_rel) = find_tag_end(rest) {
+            pos = lt + end_rel + 1;
+        } else {
+            pos = lt + 1;
+        }
+    }
+    None
+}
+
+/// Unescape XML character and entity references in an attribute value, borrowing when
+/// the value contains no `&`.
+pub(crate) fn unescape_xml_attr(raw: &str) -> Cow<'_, str> {
+    if !raw.contains('&') {
+        return Cow::Borrowed(raw);
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let Some(semi) = after.find(';') else {
+            out.push('&');
+            rest = after;
+            continue;
+        };
+        let entity = &after[..semi];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => decode_numeric_ref(entity),
+        };
+        match decoded {
+            Some(ch) => {
+                out.push(ch);
+                rest = &after[semi + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
+fn decode_numeric_ref(entity: &str) -> Option<char> {
+    let digits = entity.strip_prefix('#')?;
+    let (radix, digits) = match digits
+        .strip_prefix('x')
+        .or_else(|| digits.strip_prefix('X'))
+    {
+        Some(hex) => (16, hex),
+        None => (10, digits),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let value = u32::from_str_radix(digits, radix).ok()?;
+    char::from_u32(value)
+}
+
 /// Iterate over XML attributes on an opening tag slice in a single linear pass.
 ///
-/// Matches standard double-quoted attributes (`name="value"`) preceded by ASCII whitespace.
-pub(crate) fn for_each_xml_attr<'a>(tag: &'a str, mut on_attr: impl FnMut(&'a str, &'a str)) {
+/// Attribute values are XML-unescaped before being passed to the callback.
+pub(crate) fn for_each_xml_attr<'a>(tag: &'a str, mut on_attr: impl FnMut(&'a str, Cow<'a, str>)) {
     let bytes = tag.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -423,12 +624,15 @@ pub(crate) fn for_each_xml_attr<'a>(tag: &'a str, mut on_attr: impl FnMut(&'a st
             break;
         };
         let val_end = val_start + rel_end;
-        on_attr(&tag[name_start..name_end], &tag[val_start..val_end]);
+        on_attr(
+            &tag[name_start..name_end],
+            unescape_xml_attr(&tag[val_start..val_end]),
+        );
         i = val_end + 1;
     }
 }
 
-fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<Cow<'a, str>> {
     let mut found = None;
     for_each_xml_attr(tag, |name, val| {
         if found.is_none() && name == attr {
@@ -439,11 +643,11 @@ fn extract_xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
 }
 
 fn parse_xml_u64_attr(tag: &str, attr: &str) -> Option<u64> {
-    extract_xml_attr(tag, attr)?.parse::<u64>().ok()
+    extract_xml_attr(tag, attr)?.as_ref().parse::<u64>().ok()
 }
 
 fn parse_xml_f64_attr(tag: &str, attr: &str) -> Option<f64> {
-    let v = extract_xml_attr(tag, attr)?.parse::<f64>().ok()?;
+    let v = extract_xml_attr(tag, attr)?.as_ref().parse::<f64>().ok()?;
     if v.is_finite() && v >= 0.0 {
         Some(v)
     } else {
@@ -1149,6 +1353,108 @@ tests/test_b.py .F
         assert_eq!(counts.format_summary(), None);
     }
 
+    #[test]
+    fn parse_pytest_summary_counts_should_ignore_test_printed_summary_lines() {
+        // Regression for #157: a test printing a summary-like line must not be counted
+        // alongside the real final pytest summary.
+        let default_out = "\
+test_a.py F                                                                [100%]
+================================== FAILURES ===================================
+__________________________________ test_fail __________________________________
+---------------------------- Captured stdout call -----------------------------
+1 passed in 0.01s
+=========================== short test summary info ===========================
+FAILED test_a.py::test_fail - assert False
+============================== 1 failed in 0.44s ==============================
+";
+        let counts = parse_pytest_summary_counts(default_out);
+        assert_eq!(counts.failed, 1);
+        assert_eq!(counts.passed, 0);
+
+        let compact_out = "\
+F                                                                        [100%]
+----------------------------------- Captured stdout -----------------------------------
+1 passed in 0.01s
+1 failed in 0.10s
+";
+        let counts = parse_pytest_summary_counts(compact_out);
+        assert_eq!(counts.failed, 1);
+        assert_eq!(counts.passed, 0);
+
+        // A test printing a summary-looking line as captured output followed by the real
+        // banner summary must also not double-count.
+        let mixed_out = "\
+F                                                                        [100%]
+1 passed in 0.01s
+=== 2 failed in 0.50s ===
+";
+        let counts = parse_pytest_summary_counts(mixed_out);
+        assert_eq!(counts.failed, 2);
+        assert_eq!(counts.passed, 0);
+    }
+
+    #[test]
+    fn merge_junit_xml_should_handle_quoted_gt_comments_cdata_and_nested_suites() {
+        let doc = r#"<?xml version="1.0" encoding="utf-8"?>
+<testsuites name="pytest tests">
+<!-- <testsuite name="commented" tests="99" time="99.0"><testcase name="ghost"/></testsuite> -->
+<testsuite name="suite>name" tests="2" errors="0" failures="0" skipped="0" time="1.5">
+  <testcase classname="tests.test_a" name="test_one" time="0.5">
+    <system-out><![CDATA[literal </testsuite> and <testsuite name="fake" tests="50" time="50.0">]]></system-out>
+  </testcase>
+  <testsuite name="nested>suite" tests="1" time="0.5">
+    <testcase classname="tests.test_a" name="test_nested" time="0.5"/>
+  </testsuite>
+</testsuite>
+<testsuite name="self>closing" tests="3" time="0.5"/>
+</testsuites>"#
+            .to_string();
+
+        let merged = merge_junit_xml(&[doc]);
+        assert!(
+            merged.contains(
+                "<testsuites name=\"fast-pytest\" tests=\"5\" errors=\"0\" failures=\"0\" skipped=\"0\" time=\"2.000\">"
+            ),
+            "{merged}"
+        );
+        assert_eq!(
+            merged.matches("<testsuite name=\"nested>suite\"").count(),
+            1,
+            "nested suites must be preserved verbatim inside their outer suite:\n{merged}"
+        );
+        assert!(merged.contains("name=\"suite>name\""), "{merged}");
+        assert!(merged.contains("name=\"self>closing\""), "{merged}");
+        assert!(merged.contains("name=\"nested>suite\""), "{merged}");
+        assert!(!merged.contains("commented"), "{merged}");
+        assert_eq!(
+            merged.matches("name=\"fake\"").count(),
+            1,
+            "CDATA content must be preserved verbatim, not treated as a suite:\n{merged}"
+        );
+        assert!(merged.contains("<![CDATA[literal </testsuite>"), "{merged}");
+    }
+
+    #[test]
+    fn for_each_xml_attr_should_unescape_attribute_values() {
+        let tag = r#"<testcase classname="a&amp;b.test_x" name="test_&lt;x&gt;&quot;&apos;&#38;&#x26;" time="0.5"/>"#;
+        let mut attrs = Vec::new();
+        for_each_xml_attr(tag, |name, val| {
+            attrs.push((name.to_string(), val.into_owned()))
+        });
+        assert_eq!(
+            attrs,
+            vec![
+                ("classname".to_string(), "a&b.test_x".to_string()),
+                ("name".to_string(), "test_<x>\"'&&".to_string()),
+                ("time".to_string(), "0.5".to_string()),
+            ]
+        );
+        // Unknown/incomplete entities are preserved rather than dropped.
+        assert_eq!(
+            unescape_xml_attr("a&unknown;b&c&#xZZ;").as_ref(),
+            "a&unknown;b&c&#xZZ;"
+        );
+    }
     #[test]
     fn merge_junit_xml_should_combine_suites_and_sum_totals() {
         let doc1 = r#"<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="1" skipped="1" tests="3" time="1.250"><testcase classname="tests.test_a" name="test_1" time="0.5"/><testcase classname="tests.test_a" name="test_2" time="0.75"><failure message="boom">trace</failure></testcase></testsuite></testsuites>"#.to_string();

@@ -2213,9 +2213,136 @@ collect_ignore_glob = ["test_glob_*.py"]
         )
         assert "tests/test_a.py" in res_abs_changed.stdout, res_abs_changed.stdout
 
+        test_wrapper_fallback_regressions(binary, tmp_dir, pytest_override)
+        test_junit_merge_cdata_and_nested_suite_regression(
+            binary, tmp_dir, pytest_override
+        )
+
         print("All E2E tests passed!")
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def make_pytest_wrapper(directory: Path) -> str:
+    """Create a custom pytest wrapper so the timing-plugin path is unavailable."""
+    # A Python wrapper avoids shell argument mangling (e.g. `&` in paths on cmd.exe)
+    # and is not recognized as `<python> -m pytest`, so fast-pytest falls back to
+    # classic static sharding without the timing plugin.
+    script = directory / "wrap_pytest.py"
+    write_file(
+        script,
+        "import sys\n"
+        "import pytest\n"
+        "sys.exit(pytest.main(sys.argv[1:]))\n",
+    )
+    return f'"{sys.executable}" "{script}"'
+
+
+def test_wrapper_fallback_regressions(
+    binary: Path, tmp_dir: Path, pytest_override: str
+) -> None:
+    # #157: a test printing a summary-like line must not corrupt fallback counts.
+    print("Wrapper fallback summary parsing regression (#157)...")
+    summary_repo = tmp_dir / "wrapper-summary-repo"
+    write_file(
+        summary_repo / "test_a.py",
+        "def test_fail():\n    print('1 passed in 0.01s')\n    assert False\n",
+    )
+    wrapper = make_pytest_wrapper(summary_repo)
+    res_summary = run_cmd(
+        [
+            str(binary),
+            "--no-cache",
+            "--pytest",
+            wrapper,
+        ],
+        summary_repo,
+        check=False,
+    )
+    assert res_summary.returncode == 1, (res_summary.stdout, res_summary.stderr)
+    assert "FAILED (1 failed)" in res_summary.stdout, res_summary.stdout
+    assert "1 failed, 1 passed" not in res_summary.stdout, res_summary.stdout
+
+    # Also check quiet mode where pytest's final summary has no `===` banner.
+    res_summary_q = run_cmd(
+        [
+            str(binary),
+            "--no-cache",
+            "--pytest",
+            wrapper,
+            "--",
+            "-q",
+        ],
+        summary_repo,
+        check=False,
+    )
+    assert res_summary_q.returncode == 1, (res_summary_q.stdout, res_summary_q.stderr)
+    assert "FAILED (1 failed)" in res_summary_q.stdout, res_summary_q.stdout
+    assert "1 failed, 1 passed" not in res_summary_q.stdout, res_summary_q.stdout
+
+    # #147: paths with XML entities in JUnit attributes must populate the timing cache.
+    print("Wrapper JUnit entity unescape cache regression (#147)...")
+    entity_repo = tmp_dir / "wrapper-entity-repo"
+    write_file(
+        entity_repo / "a&b" / "test_x.py",
+        "def test_x():\n    assert True\n",
+    )
+    entity_wrapper = make_pytest_wrapper(entity_repo)
+    res_entity = run_cmd(
+        [
+            str(binary),
+            "--pytest",
+            entity_wrapper,
+        ],
+        entity_repo,
+    )
+    assert "PASSED (1 passed)" in res_entity.stdout, res_entity.stdout
+    entity_cache = entity_repo / ".fast-pytest-cache.json"
+    assert entity_cache.is_file(), (
+        "timing cache must be written for paths with XML entities\n"
+        + res_entity.stdout
+    )
+    entity_timings = json.loads(entity_cache.read_text(encoding="utf-8"))
+    assert "a&b/test_x.py" in entity_timings, entity_timings
+
+
+def test_junit_merge_cdata_and_nested_suite_regression(
+    binary: Path, tmp_dir: Path, pytest_override: str
+) -> None:
+    # #159: CDATA containing a literal `</testsuite>` and quoted `>` in attributes
+    # must not truncate or mis-total merged JUnit XML.
+    print("JUnit XML merge/scanner regression (#159)...")
+    repo = tmp_dir / "junit-cdata-repo"
+    write_file(
+        repo / "tests" / "test_a.py",
+        "def test_fail():\n"
+        "    print('</testsuite><testsuite name=\"fake\" tests=\"99\">')\n"
+        "    assert False\n",
+    )
+    res = run_cmd(
+        [
+            str(binary),
+            "--no-cache",
+            "--pytest",
+            pytest_override,
+            "--junitxml",
+            "reports/merged.xml",
+        ],
+        repo,
+        check=False,
+    )
+    assert res.returncode == 1, (res.stdout, res.stderr)
+    xml_path = repo / "reports" / "merged.xml"
+    assert xml_path.is_file(), res.stdout
+    xml_text = xml_path.read_text(encoding="utf-8")
+    tree = ET.parse(xml_path)
+    root = tree.getroot()
+    assert root.tag == "testsuites"
+    assert int(root.attrib["tests"]) == 1, root.attrib
+    assert int(root.attrib["failures"]) == 1, root.attrib
+    assert len(root.findall("testsuite")) == 1, xml_text
+    assert "<testsuite name=\"fake\"" not in xml_text, xml_text
+    assert "&lt;/testsuite&gt;" in xml_text, xml_text
 
 
 if __name__ == "__main__":
