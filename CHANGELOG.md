@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
 ### Added
 - Process-tree peak/average memory and CPU usage metrics in benchmark scripts (`bench/run_bench.ps1`, `bench/run_excel_bench.ps1`, shared `bench/bench_telemetry.py`) (#64).
 
@@ -33,6 +35,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Terminated the full process tree on benchmark timeouts so sleeping grandchildren cannot hang a step past `--timeout` (#120).
 - Normalized xpassed counts before comparing stdout summaries against JUnit XML in benchmark parity checks, eliminating false `STDOUT_SUMMARY_MISMATCH` reports (#121).
 - Included `--cache-file`, scheduler, serial patterns, and forwarded pytest arguments in benchmark dry-run commands so dry-run reports match measured runs (#124).
+
+### Security
+- No security vulnerabilities fixed in this release.
 
 ## [0.2.6] - 2026-12-22
 
@@ -186,7 +191,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Security
 - Initial release; no security vulnerabilities fixed in this release.
 
-[Unreleased]: https://github.com/xKony/fast-pytest/compare/v0.2.6...HEAD
+[Unreleased]: https://github.com/xKony/fast-pytest/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/xKony/fast-pytest/compare/v0.2.6...v0.3.0
 [0.2.6]: https://github.com/xKony/fast-pytest/compare/v0.2.5...v0.2.6
 [0.2.5]: https://github.com/xKony/fast-pytest/compare/v0.2.4...v0.2.5
 [0.2.4]: https://github.com/xKony/fast-pytest/compare/v0.2.3...v0.2.4
