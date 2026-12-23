@@ -2351,6 +2351,7 @@ collect_ignore_glob = ["test_glob_*.py"]
         )
         run_ignore_collect_explicit_target_regression(binary, pytest_override, tmp_dir)
         run_discovery_regression_checks(binary, pytest_override, tmp_dir)
+        run_changed_graph_cache_regression(binary, pytest_override, tmp_dir)
 
         print("All E2E tests passed!")
     finally:
@@ -2529,6 +2530,70 @@ def run_ignore_collect_explicit_target_regression(
             repo,
         )
         assert "PASSED (1 passed)" in res.stdout, (scheduler, res.stdout, res.stderr)
+
+
+def run_changed_graph_cache_regression(
+    binary: Path, pytest_override: str, tmp_dir: Path
+) -> None:
+    """#140: --changed persists and reuses a reverse-import-graph sidecar cache."""
+    print("--changed persistent import-graph cache regression (#140)...")
+    repo = tmp_dir / "changed-graph-cache-repo"
+    write_file(repo / "pkg" / "__init__.py", "")
+    write_file(repo / "pkg" / "helper.py", "VALUE = 1\n")
+    write_file(
+        repo / "tests" / "test_helper.py",
+        "import pkg.helper\n\ndef test_helper():\n    assert pkg.helper.VALUE == 1\n",
+    )
+    write_file(
+        repo / "tests" / "test_unrelated.py",
+        "def test_unrelated():\n    assert True\n",
+    )
+    env = isolated_git_env()
+    run_cmd(["git", "init", "-q"], repo, env=env)
+    run_cmd(["git", "config", "user.email", "e2e@example.com"], repo, env=env)
+    run_cmd(["git", "config", "user.name", "E2E"], repo, env=env)
+    run_cmd(["git", "add", "."], repo, env=env)
+    run_cmd(["git", "commit", "-q", "-m", "initial"], repo, env=env)
+
+    write_file(repo / "pkg" / "helper.py", "VALUE = 2\n")
+    res = run_cmd(
+        [str(binary), "--changed", "--dry-run", "-v"],
+        repo,
+        env=env,
+    )
+    assert "tests/test_helper.py" in res.stdout, res.stdout
+    assert "tests/test_unrelated.py" not in res.stdout, res.stdout
+    graph_cache = repo / ".fast-pytest-cache.json.changed-graph"
+    assert graph_cache.is_file(), "changed-graph sidecar cache was not written"
+
+    # Running --changed again reuses the cache without re-parsing unchanged files.
+    res_hit = run_cmd(
+        [str(binary), "--changed", "--dry-run", "-v"],
+        repo,
+        env=env,
+    )
+    assert "tests/test_helper.py" in res_hit.stdout, res_hit.stdout
+
+    # Corrupt sidecar cache must fall back to a full scan and rewrite a valid cache.
+    graph_cache.write_text("{corrupt", encoding="utf-8")
+    res_corrupt = run_cmd(
+        [str(binary), "--changed", "--dry-run", "-v"],
+        repo,
+        env=env,
+    )
+    assert "tests/test_helper.py" in res_corrupt.stdout, res_corrupt.stdout
+    reparsed = json.loads(graph_cache.read_text(encoding="utf-8"))
+    assert isinstance(reparsed.get("version"), int) and reparsed["version"] >= 1, reparsed
+    assert "files" in reparsed, reparsed
+
+    # Sidecar must not be reported as a changed file that triggers a full run.
+    res_sidecar_only = run_cmd(
+        [str(binary), "--changed", "--dry-run", "-v"],
+        repo,
+        env=env,
+    )
+    assert "tests/test_helper.py" in res_sidecar_only.stdout, res_sidecar_only.stdout
+    assert "tests/test_unrelated.py" not in res_sidecar_only.stdout, res_sidecar_only.stdout
 
 
 if __name__ == "__main__":
