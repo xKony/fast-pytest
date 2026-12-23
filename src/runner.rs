@@ -182,10 +182,24 @@ pub struct RunConfig {
 }
 
 /// Returns true if pytest arguments passed by `config` (forwarded args or embedded
+/// `pytest_cmd` args) or an additional `PythonWorkerCmd.extra_pytest_args` source
+/// already configure `--junitxml`.
+pub(crate) fn config_has_user_junitxml_with_extra(
+    config: &RunConfig,
+    extra_pytest_args: &[String],
+) -> bool {
+    let cmd_args = pytest_cmd_extra_args(&config.pytest_cmd);
+    has_junitxml_arg_in_sources([
+        config.extra_args.as_slice(),
+        cmd_args.as_slice(),
+        extra_pytest_args,
+    ])
+}
+
+/// Returns true if pytest arguments passed by `config` (forwarded args or embedded
 /// `pytest_cmd` args) already configure `--junitxml`.
 pub(crate) fn config_has_user_junitxml(config: &RunConfig) -> bool {
-    let cmd_args = pytest_cmd_extra_args(&config.pytest_cmd);
-    has_junitxml_arg_in_sources([config.extra_args.as_slice(), cmd_args.as_slice()])
+    config_has_user_junitxml_with_extra(config, &[])
 }
 
 /// Output captured from a single shard (parallel bucket or serial lane).
@@ -1040,7 +1054,12 @@ fn run_shard_process(
 ) -> Result<ShardResult, String> {
     let config = ctx.config;
     let static_plugin = ctx.static_plugin.as_ref();
-    let has_user_junit = config_has_user_junitxml(config);
+    let has_user_junit = match static_plugin {
+        Some(plugin) => {
+            config_has_user_junitxml_with_extra(config, &plugin.python_cmd.extra_pytest_args)
+        }
+        None => config_has_user_junitxml(config),
+    };
     let inject_junit = if static_plugin.is_some() {
         config.junit_output.is_some() && !has_user_junit
     } else {
@@ -1394,6 +1413,28 @@ mod tests {
             embedded.as_slice()
         ]));
         assert!(!has_junitxml_arg_in_sources([forwarded.as_slice()]));
+    }
+
+    #[test]
+    fn config_has_user_junitxml_should_consider_python_worker_extra_args() {
+        let tmp = TempDir::create().expect("create test temp dir");
+        let config = RunConfig {
+            root: tmp.path().to_path_buf(),
+            pytest_cmd: PytestCmd::new("python", vec!["-m".to_string(), "pytest".to_string()]),
+            extra_args: vec![],
+            record_timings: false,
+            junit_output: None,
+            coverage: None,
+            fail_fast: false,
+            scheduler: SchedulerMode::Static,
+            explicit_files: Vec::new(),
+            pytest_addopts_env: None,
+        };
+        assert!(!config_has_user_junitxml(&config));
+        assert!(config_has_user_junitxml_with_extra(
+            &config,
+            &["--junitxml=reports/user.xml".to_string()]
+        ));
     }
 
     #[test]

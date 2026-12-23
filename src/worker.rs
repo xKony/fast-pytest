@@ -15,7 +15,9 @@ use crate::planner::WorkUnit;
 use crate::process::{append_output, ManagedChild};
 use crate::progress::{LiveCounts, ProgressReporter};
 use crate::reports::{parse_pytest_summary_counts, TestCounts};
-use crate::runner::{config_has_user_junitxml, PytestCmd, RunContext, RunOutcome, ShardResult};
+use crate::runner::{
+    config_has_user_junitxml_with_extra, PytestCmd, RunContext, RunOutcome, ShardResult,
+};
 use crate::scheduler::WorkQueue;
 
 /// Embedded Python worker loop that imports `pytest` once and executes queued test units
@@ -846,7 +848,8 @@ impl WarmWorker {
         ctx: &RunContext<'_>,
     ) -> Result<Option<BatchExecResult>, String> {
         let config = ctx.config;
-        let inject_junit = config.junit_output.is_some() && !config_has_user_junitxml(config);
+        let inject_junit = config.junit_output.is_some()
+            && !config_has_user_junitxml_with_extra(config, &self.extra_pytest_args);
 
         let mut pytest_args = Vec::with_capacity(
             self.extra_pytest_args.len() + config.extra_args.len() + targets.len() + 1,
@@ -1494,7 +1497,8 @@ fn run_persistent_worker(
     let cancel = ctx.cancel;
     let abort = ctx.abort;
     let worker_label = format!("worker-{worker_id}");
-    let inject_junit = config.junit_output.is_some() && !config_has_user_junitxml(config);
+    let inject_junit = config.junit_output.is_some()
+        && !config_has_user_junitxml_with_extra(config, &python_cmd.extra_pytest_args);
 
     let spawn_start = Instant::now();
     let Some((worker, startup_secs)) = spawn_warm_worker(
