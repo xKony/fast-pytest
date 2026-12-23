@@ -2355,6 +2355,7 @@ collect_ignore_glob = ["test_glob_*.py"]
         run_changed_graph_cache_regression(binary, pytest_override, tmp_dir)
         run_coverage_semantics_regressions(binary, pytest_override, tmp_dir)
         run_subdir_rootdir_timing_cache_regression(binary, pytest_override, tmp_dir)
+        run_root_config_pin_regression(binary, pytest_override, tmp_dir)
 
         print("All E2E tests passed!")
     finally:
@@ -3071,9 +3072,9 @@ def run_coverage_semantics_regressions(
 def run_subdir_rootdir_timing_cache_regression(
     binary: Path, pytest_override: str, tmp_dir: Path
 ) -> None:
-    """A pytest config in a subdirectory (e.g. tests/pytest.ini) moves pytest's rootdir
-    there, so nodeids drop the `tests/` prefix. Timing entries must still be recorded
-    against fast-pytest's invocation-root-relative file keys."""
+    """An explicit --rootdir override can move pytest's rootdir to a subdirectory, so
+    nodeids drop the `tests/` prefix. Timing entries must still be recorded against
+    fast-pytest's invocation-root-relative file keys."""
     print("Subdirectory rootdir timing cache regression...")
     repo = tmp_dir / "subdir-rootdir-repo"
     write_file(
@@ -3099,6 +3100,9 @@ def run_subdir_rootdir_timing_cache_regression(
             pytest_override,
             "-j",
             "2",
+            "--",
+            "--rootdir",
+            "tests",
         ],
         repo,
     )
@@ -3107,6 +3111,80 @@ def run_subdir_rootdir_timing_cache_regression(
     file_keys = [k for k in cache if not k.startswith("__meta__")]
     assert "tests/test_a.py" in file_keys, cache
     assert "tests/test_b.py" in file_keys, cache
+
+
+def run_root_config_pin_regression(
+    binary: Path, pytest_override: str, tmp_dir: Path
+) -> None:
+    """Workers receive explicit file targets, so pytest must still use fast-pytest's
+    root config instead of a nested `tests/pytest.ini` or an ancestor config."""
+    print("Root pytest config pinning regression...")
+    repo = tmp_dir / "root-config-pin-repo"
+    write_file(
+        repo / "pyproject.toml",
+        '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n',
+    )
+    write_file(
+        repo / "tests" / "pytest.ini",
+        "[pytest]\naddopts = -k nonexistent\n",
+    )
+    write_file(
+        repo / "tests" / "test_a.py",
+        "def test_a():\n    assert True\n",
+    )
+    write_file(
+        repo / "tests" / "test_b.py",
+        "def test_b():\n    assert True\n",
+    )
+    junit_path = repo / "reports" / "root-config.xml"
+
+    res = run_cmd(
+        [
+            str(binary),
+            "-j",
+            "2",
+            "--no-cache",
+            "--junitxml",
+            str(junit_path),
+            "--pytest",
+            pytest_override,
+        ],
+        repo,
+    )
+    assert "PASSED (2 passed)" in res.stdout, (res.stdout, res.stderr)
+    tree = ET.parse(junit_path)
+    classnames = {
+        tc.attrib.get("classname", "")
+        for tc in tree.getroot().iter("testcase")
+    }
+    assert {"tests.test_a", "tests.test_b"} <= classnames, classnames
+
+    # With no root config, explicit targets must not discover a nested config either.
+    nested_repo = tmp_dir / "nested-config-no-root-repo"
+    write_file(
+        nested_repo / "tests" / "pytest.ini",
+        "[pytest]\naddopts = -k nonexistent\n",
+    )
+    write_file(
+        nested_repo / "tests" / "test_a.py",
+        "def test_a():\n    assert True\n",
+    )
+    write_file(
+        nested_repo / "tests" / "test_b.py",
+        "def test_b():\n    assert True\n",
+    )
+    res = run_cmd(
+        [
+            str(binary),
+            "-j",
+            "2",
+            "--no-cache",
+            "--pytest",
+            pytest_override,
+        ],
+        nested_repo,
+    )
+    assert "PASSED (2 passed)" in res.stdout, (res.stdout, res.stderr)
 
 
 if __name__ == "__main__":

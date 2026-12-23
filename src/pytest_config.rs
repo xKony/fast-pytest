@@ -1,5 +1,6 @@
+use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::cache::scan_pytest_short_flags;
 use crate::scheduler::SchedulerMode;
@@ -640,7 +641,22 @@ pub fn load_pytest_config_with_overrides(
     cached_pyproject: Option<&str>,
     overrides: &PytestOverrides,
 ) -> PytestConfig {
+    load_pytest_config_with_overrides_and_source(root, cached_pyproject, overrides).0
+}
+
+/// Like [`load_pytest_config_with_overrides`], also returning the selected config file.
+///
+/// The returned path is the explicit `-c`/`--config-file` value when given, otherwise the
+/// root-level pytest config filename selected from [`CONFIG_SOURCES`], or `None` when no
+/// root config file applies.
+pub fn load_pytest_config_with_overrides_and_source(
+    root: &Path,
+    cached_pyproject: Option<&str>,
+    overrides: &PytestOverrides,
+) -> (PytestConfig, Option<String>) {
+    let mut source = None;
     let mut cfg = if let Some(config_file) = &overrides.config_file {
+        source = Some(config_file.clone());
         let path = Path::new(config_file);
         let full = if path.is_absolute() {
             path.to_path_buf()
@@ -679,13 +695,75 @@ pub fn load_pytest_config_with_overrides(
             };
             if let Some(cfg) = parse_config_for_format(text, format) {
                 selected = cfg;
+                source = Some((*filename).to_string());
                 break;
             }
         }
         selected
     };
     overrides.apply(&mut cfg);
-    cfg
+    (cfg, source)
+}
+
+/// Returns true if pytest would discover a config file (or fallback `setup.py` root) for
+/// explicit target files that differs from `root`'s own config selection.
+///
+/// When `root` has no pytest config, bare `pytest` from `root` roots there, while passing
+/// explicit files such as `tests/test_a.py` makes pytest walk up from each target and can
+/// pick a nested config (e.g. `tests/pytest.ini`), an ancestor config, or an ancestor
+/// `pyproject.toml`/`setup.py` fallback root.
+pub fn explicit_targets_would_discover_foreign_config<'a>(
+    root: &Path,
+    targets: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    if root
+        .ancestors()
+        .skip(1)
+        .any(directory_triggers_pytest_root_discovery)
+    {
+        return true;
+    }
+    let mut checked: HashSet<PathBuf> = HashSet::new();
+    for target in targets {
+        let path = target.split("::").next().unwrap_or(target);
+        let rel = Path::new(path);
+        let rel = if rel.is_absolute() {
+            match rel.strip_prefix(root) {
+                Ok(p) => p,
+                Err(_) => continue,
+            }
+        } else {
+            rel
+        };
+        let Some(parent) = rel.parent() else {
+            continue;
+        };
+        let mut current = root.to_path_buf();
+        for component in parent.components() {
+            current.push(component);
+            if current == root || !checked.insert(current.clone()) {
+                continue;
+            }
+            if directory_triggers_pytest_root_discovery(&current) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn directory_triggers_pytest_root_discovery(dir: &Path) -> bool {
+    // pytest records any `pyproject.toml` (even without a `[tool.pytest]` section) as
+    // its fallback rootdir/config source, and falls back to directories containing
+    // `setup.py` when no config file is found.
+    if dir.join("setup.py").is_file() || dir.join("pyproject.toml").is_file() {
+        return true;
+    }
+    CONFIG_SOURCES.iter().any(|(filename, format)| {
+        fs::read_to_string(dir.join(filename))
+            .ok()
+            .is_some_and(|text| parse_config_for_format(&text, format).is_some())
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1496,6 +1574,15 @@ testpaths = ["ignored"]
     }
 
     #[test]
+        let (cfg, source) =
+            load_pytest_config_with_overrides_and_source(root, None, &PytestOverrides::default());
+        let (_, source) =
+            load_pytest_config_with_overrides_and_source(root, None, &PytestOverrides::default());
+        let (cfg, source) =
+            load_pytest_config_with_overrides_and_source(root, None, &PytestOverrides::default());
+        let overrides =
+            PytestOverrides::from_cli_args(&["-c".to_string(), "custom.ini".to_string()]);
+        let (cfg, source) = load_pytest_config_with_overrides_and_source(root, None, &overrides);
     fn pytest_overrides_should_parse_config_file_and_override_ini_values() {
         let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
         let parsed = PytestOverrides::from_cli_args(&to_vec(&[

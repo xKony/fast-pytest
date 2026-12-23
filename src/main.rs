@@ -20,8 +20,8 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use cache::{
-    has_partial_run_flags, load_cache, merge_run_timings, save_cache, update_import_costs,
-    update_startup_overhead, update_worker_startup,
+    has_partial_run_flags, load_cache, merge_run_timings, save_cache, scan_pytest_short_flags,
+    update_import_costs, update_startup_overhead, update_worker_startup,
 };
 use changed::discover_changed_tests_with_overrides_and_cache;
 use discovery::{available_cores, discover_test_files_with_overrides, split_node_id_target};
@@ -32,8 +32,9 @@ use planner::{
 use process::is_cancelled;
 use progress::{ProgressReporter, UnitKind};
 use pytest_config::{
-    join_ini_args, load_fast_pytest_config_with_source, load_pytest_config_with_overrides,
-    split_ini_args, PytestOverrides,
+    explicit_targets_would_discover_foreign_config, join_ini_args,
+    load_fast_pytest_config_with_source, load_pytest_config_with_overrides,
+    load_pytest_config_with_overrides_and_source, split_ini_args, PytestOverrides,
 };
 use reports::{extract_coverage_config_sources, extract_junitxml_arg, extract_junitxml_sources};
 use runner::{
@@ -206,7 +207,7 @@ fn run() -> Result<ExitCode, String> {
     combined_cli_args.extend(cmd_pytest_args.iter().cloned());
     combined_cli_args.extend(opts.extra_pytest_args.iter().cloned());
     let combined_overrides = PytestOverrides::from_cli_args(&combined_cli_args);
-    let effective_cfg = load_pytest_config_with_overrides(
+    let (effective_cfg, selected_root_config) = load_pytest_config_with_overrides_and_source(
         &opts.root,
         opts.cached_pyproject.as_deref(),
         &combined_overrides,
@@ -233,7 +234,7 @@ fn run() -> Result<ExitCode, String> {
     let addopts_after = sanitized_sources.pop().unwrap_or_default();
 
     if cmd_after != cmd_pytest_args {
-        pytest_cmd = with_pytest_cmd_extra_args(&pytest_cmd, cmd_after);
+        pytest_cmd = with_pytest_cmd_extra_args(&pytest_cmd, cmd_after.clone());
         if matches!(dynamic_dispatch, DynamicDispatch::Enabled(_)) {
             dynamic_dispatch = resolve_dynamic_dispatch(SchedulerMode::Dynamic, &plan, &pytest_cmd);
         }
@@ -244,7 +245,20 @@ fn run() -> Result<ExitCode, String> {
         None
     };
 
-    let mut shard_extra_args = forwarded_after;
+    let preparse_sources = [
+        env_after.as_slice(),
+        cmd_after.as_slice(),
+        forwarded_after.as_slice(),
+    ];
+    let mut shard_extra_args = build_pytest_config_pin_args(
+        &opts.root,
+        tests.iter().map(|t| t.key.as_str()),
+        &combined_overrides,
+        selected_root_config.as_deref(),
+        &preparse_sources,
+        &addopts_after,
+    );
+    shard_extra_args.extend(forwarded_after);
     if addopts_after != effective_addopts {
         shard_extra_args.push("-o".to_string());
         shard_extra_args.push(format!("addopts={}", join_ini_args(&addopts_after)));
@@ -346,6 +360,94 @@ fn run() -> Result<ExitCode, String> {
     }
 
     Ok(ExitCode::from(summary.outcome.exit_code()))
+}
+
+/// Pin pytest's config-file/rootdir selection on worker invocations.
+///
+/// Workers receive explicit test file targets, so without pinning pytest may walk up
+/// from each target and pick a nested config (e.g. `tests/pytest.ini`) or an ancestor
+/// config instead of the root config that fast-pytest parsed. When no root config exists,
+/// only force pytest's no-config mode if explicit targets would otherwise discover a
+/// foreign config.
+fn build_pytest_config_pin_args<'a>(
+    root: &Path,
+    tests: impl IntoIterator<Item = &'a str>,
+    combined_overrides: &PytestOverrides,
+    selected_root_config: Option<&str>,
+    preparse_sources: &[&[String]],
+    configured_addopts: &[String],
+) -> Vec<String> {
+    if combined_overrides.config_file.is_some() {
+        return Vec::new();
+    }
+    if let Some(filename) = selected_root_config {
+        return vec![
+            "-c".to_string(),
+            root.join(filename).to_string_lossy().into_owned(),
+        ];
+    }
+    if !explicit_targets_would_discover_foreign_config(root, tests) {
+        return Vec::new();
+    }
+    let mut args = vec![
+        "-c".to_string(),
+        if cfg!(windows) {
+            "NUL".to_string()
+        } else {
+            "/dev/null".to_string()
+        },
+    ];
+    let rootdir_override = last_pytest_long_option_value(preparse_sources, "--rootdir");
+    if rootdir_override.is_none() {
+        args.push(format!("--rootdir={}", root.display()));
+    }
+    let has_confcutdir_override = preparse_sources_use_option(preparse_sources, "--confcutdir")
+        || last_pytest_long_option_value(&[configured_addopts], "--confcutdir").is_some();
+    if !has_confcutdir_override {
+        let confcutdir = rootdir_override
+            .as_deref()
+            .map(str::to_owned)
+            .unwrap_or_else(|| root.to_string_lossy().into_owned());
+        args.push(format!("--confcutdir={confcutdir}"));
+    }
+    args
+}
+
+fn preparse_sources_use_option(sources: &[&[String]], long_name: &str) -> bool {
+    last_pytest_long_option_value(sources, long_name).is_some()
+}
+
+/// Return the last value for a long pytest option (`--name value` or `--name=value`)
+/// across the given argument sources in evaluation order.
+fn last_pytest_long_option_value(sources: &[&[String]], long_name: &str) -> Option<String> {
+    let mut value = None;
+    for args in sources {
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
+            let s = arg.as_str();
+            if s == "--" {
+                break;
+            }
+            if s == "-o" || s == "--override-ini" {
+                iter.next();
+                continue;
+            }
+            if s == long_name {
+                if let Some(next) = iter.next() {
+                    value = Some(next.clone());
+                }
+                continue;
+            }
+            if let Some(rest) = s.strip_prefix(long_name).and_then(|r| r.strip_prefix('=')) {
+                value = Some(rest.to_string());
+                continue;
+            }
+            if scan_pytest_short_flags(s).consumes_next {
+                iter.next();
+            }
+        }
+    }
+    value
 }
 
 fn collect_extra_pytest_flag_sources(
@@ -1718,6 +1820,10 @@ pytest = "python -m pytest"
     }
 
     #[test]
+        let pinned =
+            build_pytest_config_pin_args(root, tests, &default_overrides, None, &no_sources, &[]);
+        let pinned =
+            build_pytest_config_pin_args(root, tests, &default_overrides, None, &sources, &[]);
     fn collect_extra_pytest_flag_sources_should_compose_forwarded_cli_overrides() {
         let tmp = make_temp_dir();
         let root = tmp.path();
