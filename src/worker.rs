@@ -1500,10 +1500,7 @@ fn run_persistent_worker(
     let mut test_durations = BTreeMap::new();
     let mut collection_samples = Vec::new();
     let mut junit_xmls = Vec::new();
-    let worker_cov_file = config
-        .coverage
-        .as_ref()
-        .map(|_| temp_dir.join(format!("coverage-w{worker_id}")));
+    let mut coverage_files = Vec::new();
     let mut failed_files = HashSet::new();
     let mut completed_units = 0usize;
     let mut batch_seq = 0usize;
@@ -1581,8 +1578,12 @@ fn run_persistent_worker(
         if let Some(ref junit_path) = unit_junit_path {
             pytest_args.push(format!("--junitxml={}", junit_path.display()));
         }
-        if current_seq > 0 && worker_cov_file.is_some() {
-            pytest_args.push("--cov-append".to_string());
+        let batch_cov_file = config
+            .coverage
+            .as_ref()
+            .map(|_| temp_dir.join(format!("coverage-w{worker_id}-u{current_seq}")));
+        if let Some(cov_file) = &batch_cov_file {
+            coverage_files.push(cov_file.clone());
         }
         pytest_args.extend(config.extra_args.iter().cloned());
         pytest_args.extend(batch_targets.iter().cloned());
@@ -1594,7 +1595,7 @@ fn run_persistent_worker(
             &pytest_args,
             &out_path,
             &err_path,
-            worker_cov_file.as_deref(),
+            batch_cov_file.as_deref(),
             config.record_timings,
             &[],
         );
@@ -1784,8 +1785,6 @@ fn run_persistent_worker(
     } else {
         format!("worker-{worker_id} ({completed_units} {unit_word})")
     };
-
-    let coverage_files = worker_cov_file.into_iter().collect();
 
     Ok(WorkerRunOutcome {
         shard: Some(ShardResult {

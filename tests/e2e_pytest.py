@@ -2352,6 +2352,7 @@ collect_ignore_glob = ["test_glob_*.py"]
         run_ignore_collect_explicit_target_regression(binary, pytest_override, tmp_dir)
         run_discovery_regression_checks(binary, pytest_override, tmp_dir)
         run_changed_graph_cache_regression(binary, pytest_override, tmp_dir)
+        run_coverage_semantics_regressions(binary, pytest_override, tmp_dir)
 
         print("All E2E tests passed!")
     finally:
@@ -2594,6 +2595,244 @@ def run_changed_graph_cache_regression(
     )
     assert "tests/test_helper.py" in res_sidecar_only.stdout, res_sidecar_only.stdout
     assert "tests/test_unrelated.py" not in res_sidecar_only.stdout, res_sidecar_only.stdout
+
+
+def run_coverage_semantics_regressions(
+    binary: Path, pytest_override: str, tmp_dir: Path
+) -> None:
+    has_pytest_cov = (
+        importlib.util.find_spec("pytest_cov") is not None
+        and importlib.util.find_spec("coverage") is not None
+    )
+    if not has_pytest_cov:
+        print("Skipping coverage semantics regressions (pytest-cov not installed)")
+        return
+
+    repo = tmp_dir / "coverage-semantics-repo"
+    write_file(repo / "pkg" / "__init__.py", "")
+    write_file(
+        repo / "pkg" / "mod.py",
+        "def f():\n    return 1\n\n\ndef g():\n    return 2\n",
+    )
+    write_file(
+        repo / "tests" / "test_pass.py",
+        "from pkg.mod import f\n\n\ndef test_pass():\n    assert f() == 1\n",
+    )
+    write_file(
+        repo / "tests" / "test_fail.py",
+        "from pkg.mod import f\n\n\ndef test_fail():\n    assert f() == 2\n",
+    )
+
+    # #125: no coverage data must warn and preserve exit code 5, even with fail-under.
+    for extra in (
+        ["--cov=math", "-k", "nonexistent_test_xyz"],
+        ["--cov=math", "-k", "nonexistent_test_xyz", "--cov-fail-under=100"],
+    ):
+        res_no_data = run_cmd(
+            [str(binary), "--no-cache", "--pytest", pytest_override, "--", *extra],
+            repo,
+            check=False,
+        )
+        assert res_no_data.returncode == 5, (extra, res_no_data.stdout, res_no_data.stderr)
+        assert "No data to report" in res_no_data.stdout, (extra, res_no_data.stdout)
+        assert "coverage finalization failed" not in res_no_data.stderr, res_no_data.stderr
+
+    # #156: fail-under violation fails the run even when all tests were deselected.
+    res_no_tests_fail_under = run_cmd(
+        [
+            str(binary),
+            "--no-cache",
+            "--pytest",
+            pytest_override,
+            "--",
+            "--cov=pkg",
+            "-k",
+            "nonexistent_test_xyz",
+            "--cov-fail-under=100",
+        ],
+        repo,
+        check=False,
+    )
+    assert res_no_tests_fail_under.returncode == 1, (
+        res_no_tests_fail_under.stdout,
+        res_no_tests_fail_under.stderr,
+    )
+    assert "Coverage failure" in res_no_tests_fail_under.stdout, res_no_tests_fail_under.stdout
+
+    # #154: --cov-precision propagates to report output and threshold messages.
+    res_precision = run_cmd(
+        [
+            str(binary),
+            "--no-cache",
+            "--pytest",
+            pytest_override,
+            "tests/test_pass.py",
+            "--",
+            "--cov=pkg",
+            "--cov-precision=2",
+            "--cov-report=term",
+            "--cov-fail-under=100",
+        ],
+        repo,
+        check=False,
+    )
+    assert res_precision.returncode == 1, (res_precision.stdout, res_precision.stderr)
+    assert "75.00%" in res_precision.stdout, res_precision.stdout
+    assert "total of 75.00 is less than fail-under=100.00" in res_precision.stdout, (
+        res_precision.stdout
+    )
+
+    # #154: markdown and markdown-append coverage report kinds are created.
+    cov_md = repo / "cov.md"
+    cov_md_append = repo / "cov_append.md"
+    res_md = run_cmd(
+        [
+            str(binary),
+            "--no-cache",
+            "--pytest",
+            pytest_override,
+            "tests/test_pass.py",
+            "--",
+            "--cov=pkg",
+            "--cov-report=markdown:cov.md",
+            "--cov-report=markdown-append:cov_append.md",
+        ],
+        repo,
+    )
+    assert cov_md.is_file(), res_md.stdout
+    assert cov_md_append.is_file(), res_md.stdout
+    assert "Cover" in cov_md.read_text(encoding="utf-8"), cov_md.read_text(encoding="utf-8")
+    res_md2 = run_cmd(
+        [
+            str(binary),
+            "--no-cache",
+            "--pytest",
+            pytest_override,
+            "tests/test_pass.py",
+            "--",
+            "--cov=pkg",
+            "--cov-report=markdown-append:cov_append.md",
+        ],
+        repo,
+    )
+    assert cov_md_append.read_text(encoding="utf-8").count("| Name") == 2, res_md2.stdout
+
+    # #154: --no-cov-on-fail skips reports on failing tests but still reports on success.
+    cov_fail_xml = repo / "cov_fail.xml"
+    res_cov_fail = run_cmd(
+        [
+            str(binary),
+            "--no-cache",
+            "--pytest",
+            pytest_override,
+            "tests/test_fail.py",
+            "--",
+            "--cov=pkg",
+            "--cov-report=xml:cov_fail.xml",
+            "--no-cov-on-fail",
+        ],
+        repo,
+        check=False,
+    )
+    assert res_cov_fail.returncode == 1, (res_cov_fail.stdout, res_cov_fail.stderr)
+    assert not cov_fail_xml.exists(), res_cov_fail.stdout
+
+    cov_pass_xml = repo / "cov_pass.xml"
+    res_cov_pass = run_cmd(
+        [
+            str(binary),
+            "--no-cache",
+            "--pytest",
+            pytest_override,
+            "tests/test_pass.py",
+            "--",
+            "--cov=pkg",
+            "--cov-report=xml:cov_pass.xml",
+            "--no-cov-on-fail",
+        ],
+        repo,
+    )
+    assert cov_pass_xml.is_file(), res_cov_pass.stdout
+
+    # #155: configured [run] data_file in .coveragerc is honored, and COVERAGE_FILE wins.
+    data_repo = tmp_dir / "coverage-data-file-repo"
+    write_file(data_repo / ".coveragerc", "[run]\ndata_file = custom.cov\n")
+    write_file(data_repo / "pkg" / "__init__.py", "")
+    write_file(data_repo / "pkg" / "mod.py", "def f():\n    return 1\n")
+    write_file(
+        data_repo / "tests" / "test_a.py",
+        "from pkg.mod import f\n\n\ndef test_a():\n    assert f() == 1\n",
+    )
+    res_data_file = run_cmd(
+        [str(binary), "--no-cache", "--pytest", pytest_override, "--", "--cov=pkg"],
+        data_repo,
+    )
+    assert (data_repo / "custom.cov").is_file(), res_data_file.stdout
+    assert not (data_repo / ".coverage").exists(), res_data_file.stdout
+
+    (data_repo / "custom.cov").unlink()
+    env_cov = data_repo / "env.cov"
+    env = os.environ.copy()
+    env["COVERAGE_FILE"] = str(env_cov)
+    res_env_file = run_cmd(
+        [str(binary), "--no-cache", "--pytest", pytest_override, "--", "--cov=pkg"],
+        data_repo,
+        env=env,
+    )
+    assert env_cov.is_file(), res_env_file.stdout
+    assert not (data_repo / "custom.cov").exists(), res_env_file.stdout
+
+    # #77: dynamic scheduler with --cov across multiple batches on one worker.
+    dyn_repo = tmp_dir / "coverage-dynamic-multibatch-repo"
+    write_file(dyn_repo / "pkg" / "__init__.py", "")
+    write_file(
+        dyn_repo / "pkg" / "mod.py",
+        "def f():\n    return 1\n\n\ndef g():\n    return 2\n",
+    )
+    write_file(
+        dyn_repo / "conftest.py",
+        "import os\n\n\n"
+        "def pytest_sessionfinish(session, exitstatus):\n"
+        "    with open('batch-pids.log', 'a', encoding='utf-8') as fh:\n"
+        "        fh.write(f'{os.getpid()} {len(session.config.args)}\\n')\n",
+    )
+    timing_cache = {}
+    for idx in range(12):
+        func = "f" if idx % 2 == 0 else "g"
+        expected = 1 if func == "f" else 2
+        write_file(
+            dyn_repo / "tests" / f"test_{idx}.py",
+            f"from pkg.mod import {func}\n\n\ndef test_{idx}():\n"
+            f"    assert {func}() == {expected}\n",
+        )
+        timing_cache[f"tests/test_{idx}.py"] = 1.0
+    write_file(dyn_repo / ".fast-pytest-cache.json", json.dumps(timing_cache))
+    res_dyn_cov = run_cmd(
+        [
+            str(binary),
+            "--pytest",
+            pytest_override,
+            "--scheduler",
+            "dynamic",
+            "-j",
+            "2",
+            "--",
+            "--cov=pkg",
+            "--cov-report=term",
+            "--cov-report=json:cov.json",
+        ],
+        dyn_repo,
+    )
+    assert "across 2 dynamic worker(s)" in res_dyn_cov.stdout, res_dyn_cov.stdout
+    assert "PASSED (12 passed)" in res_dyn_cov.stdout, res_dyn_cov.stdout
+    batch_log = (dyn_repo / "batch-pids.log").read_text(encoding="utf-8").splitlines()
+    pid_counts: dict[str, int] = {}
+    for line in batch_log:
+        pid = line.split()[0]
+        pid_counts[pid] = pid_counts.get(pid, 0) + 1
+    assert pid_counts and max(pid_counts.values()) >= 2, batch_log
+    cov_json = json.loads((dyn_repo / "cov.json").read_text(encoding="utf-8"))
+    assert cov_json["totals"]["percent_covered"] == 100.0, cov_json["totals"]
 
 
 if __name__ == "__main__":

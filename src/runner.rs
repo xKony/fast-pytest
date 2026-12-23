@@ -701,20 +701,24 @@ where
 
     let mut outcome = RunOutcome::aggregate(&acc.outcomes);
     if let Some(ref cov_cfg) = config.coverage {
-        if let Some(p) = ctx.progress {
-            p.enter_finalizing("coverage");
-        }
-        let cov_ok = finalize_coverage(
-            cov_cfg,
-            &acc.coverage_files,
-            &config.root,
-            &config.pytest_cmd,
-            python_cmd.as_ref(),
-            temp_dir.path(),
-            cancel,
-        )?;
-        if !cov_ok && outcome == RunOutcome::Passed {
-            outcome = RunOutcome::Failed;
+        if cov_cfg.no_cov_on_fail && outcome == RunOutcome::Failed {
+            // pytest-cov skips report generation and fail-under on test failure.
+        } else {
+            if let Some(p) = ctx.progress {
+                p.enter_finalizing("coverage");
+            }
+            let cov_ok = finalize_coverage(
+                cov_cfg,
+                &acc.coverage_files,
+                &config.root,
+                &config.pytest_cmd,
+                python_cmd.as_ref(),
+                temp_dir.path(),
+                cancel,
+            )?;
+            if !cov_ok && outcome != RunOutcome::Failed {
+                outcome = RunOutcome::Failed;
+            }
         }
     }
 
