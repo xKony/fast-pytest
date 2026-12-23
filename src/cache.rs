@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::reports::for_each_xml_attr;
+use crate::reports::{find_tag_end, for_each_xml_attr};
 use crate::worker::push_json_string;
 
 /// Cached per-file test durations (in seconds), keyed by normalized relative path.
@@ -922,19 +922,19 @@ pub fn parse_junit_durations(xml: &str, shard_targets: &[String]) -> ParsedJunit
             continue;
         }
         if !is_xml_open_tag(rest, "testcase") {
-            cursor = &rest[1..];
+            cursor = find_tag_end(rest).map_or(&rest[1..], |end| &rest[end + 1..]);
             continue;
         }
-        let Some(end) = rest.find('>') else {
+        let Some(end) = find_tag_end(rest) else {
             break;
         };
         let tag = &rest[..end];
         cursor = &rest[end + 1..];
 
-        let mut time_attr: Option<&str> = None;
-        let mut classname_attr: Option<&str> = None;
-        let mut file_attr: Option<&str> = None;
-        let mut name_attr: Option<&str> = None;
+        let mut time_attr: Option<Cow<'_, str>> = None;
+        let mut classname_attr: Option<Cow<'_, str>> = None;
+        let mut file_attr: Option<Cow<'_, str>> = None;
+        let mut name_attr: Option<Cow<'_, str>> = None;
         for_each_xml_attr(tag, |attr, val| match attr {
             "time" => time_attr = Some(val),
             "classname" => classname_attr = Some(val),
@@ -946,7 +946,7 @@ pub fn parse_junit_durations(xml: &str, shard_targets: &[String]) -> ParsedJunit
         let Some(time_str) = time_attr else {
             continue;
         };
-        let Ok(secs) = time_str.parse::<f64>() else {
+        let Ok(secs) = time_str.as_ref().parse::<f64>() else {
             continue;
         };
         if !secs.is_finite() || secs < 0.0 {
@@ -954,22 +954,24 @@ pub fn parse_junit_durations(xml: &str, shard_targets: &[String]) -> ParsedJunit
         }
 
         let matched = file_attr
+            .as_deref()
             .and_then(|raw| match_file_attr(raw, &file_index))
             .map(|(key, dotted)| {
                 let class_suffix = classname_attr
+                    .as_deref()
                     .and_then(|cn| extract_class_suffix(cn, dotted))
                     .unwrap_or("");
                 (key, class_suffix)
             })
             .or_else(|| {
-                let classname = classname_attr?;
+                let classname = classname_attr.as_deref()?;
                 match_classname_attr(classname, &module_index, &suffix_index)
             });
 
         if let Some((key, class_suffix)) = matched {
             *parsed.file_durations.entry(key.to_string()).or_insert(0.0) += secs;
 
-            if let Some(raw_name) = name_attr {
+            if let Some(raw_name) = name_attr.as_deref() {
                 if let Some(node_id) = build_base_node_id(key, class_suffix, raw_name) {
                     *parsed.test_durations.entry(node_id).or_insert(0.0) += secs;
                 }
@@ -1003,7 +1005,7 @@ fn matched_skip_xml_tag(rest: &str) -> Option<&'static str> {
 }
 
 fn skip_xml_element<'a>(rest: &'a str, tag_name: &str) -> &'a str {
-    let Some(open_end) = rest.find('>') else {
+    let Some(open_end) = find_tag_end(rest) else {
         return "";
     };
     if rest[..open_end].trim_end().ends_with('/') {
@@ -1019,10 +1021,17 @@ fn skip_xml_element<'a>(rest: &'a str, tag_name: &str) -> &'a str {
                 .map_or("", |i| &after_cdata[i + 3..]);
             continue;
         }
-        if let Some(after_close) = cur.strip_prefix(&close_prefix) {
-            if let Some(gt_rel) = after_close.find('>') {
-                if after_close[..gt_rel].trim().is_empty() {
-                    return &after_close[gt_rel + 1..];
+        if let Some(after_comment) = cur.strip_prefix("<!--") {
+            cursor = after_comment
+                .find("-->")
+                .map_or("", |i| &after_comment[i + 3..]);
+            continue;
+        }
+        if cur.starts_with(&close_prefix) {
+            if let Some(gt_rel) = find_tag_end(cur) {
+                let name_and_attrs = &cur[close_prefix.len()..gt_rel];
+                if name_and_attrs.trim().is_empty() {
+                    return &cur[gt_rel + 1..];
                 }
             }
         }
@@ -1405,6 +1414,34 @@ mod tests {
             );
         }
         assert!(!has_partial_run_flags(&to_vec(&["-q", "--tb=short"])));
+    }
+
+    #[test]
+    fn parse_junit_durations_should_unescape_xml_entities_in_file_and_classname_attributes() {
+        let xml = r#"
+<testsuites>
+  <testsuite name="pytest" tests="4">
+    <testcase classname="a&amp;b.test_x" name="test_one" time="0.500" />
+    <testcase classname="a&amp;b.test_x.TestOps" name="test_mul" time="0.125" />
+    <testcase file="dir&1/test_y.py" classname="dir&amp;1.test_y" name="test_two" time="0.250" />
+    <testcase file="dir&#38;2/test_z.py" classname="dir&#38;2.test_z" name="test_three" time="0.125" />
+  </testsuite>
+</testsuites>
+"#;
+        let files = vec![
+            "a&b/test_x.py".to_string(),
+            "dir&1/test_y.py".to_string(),
+            "dir&2/test_z.py".to_string(),
+        ];
+        let durations = parse_junit_durations(xml, &files);
+        assert!((durations.file_durations["a&b/test_x.py"] - 0.625).abs() < 1e-6);
+        assert!((durations.file_durations["dir&1/test_y.py"] - 0.250).abs() < 1e-6);
+        assert!((durations.file_durations["dir&2/test_z.py"] - 0.125).abs() < 1e-6);
+        assert!((durations.test_durations["a&b/test_x.py::test_one"] - 0.500).abs() < 1e-6);
+        assert!(
+            (durations.test_durations["a&b/test_x.py::TestOps::test_mul"] - 0.125).abs() < 1e-6
+        );
+        assert!((durations.test_durations["dir&1/test_y.py::test_two"] - 0.250).abs() < 1e-6);
     }
 
     #[test]

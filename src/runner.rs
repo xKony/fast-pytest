@@ -650,10 +650,10 @@ where
                 &ctx,
             )?
         };
-        if !res.aborted {
+        if !res.aborted || has_recorded_shard_data(&res) {
             on_shard_finish(&res);
-            acc.record(res);
         }
+        acc.record(res);
     } else if let Some(worker) = serial_worker.take() {
         worker.shutdown();
     }
@@ -698,6 +698,10 @@ where
     })
 }
 
+fn has_recorded_shard_data(sr: &ShardResult) -> bool {
+    sr.counts != TestCounts::default() || !sr.junit_xmls.is_empty() || !sr.coverage_files.is_empty()
+}
+
 fn should_abort_on_lane_result(res: &Result<ShardResult, String>, fail_fast: bool) -> bool {
     match res {
         Err(_) => true,
@@ -718,13 +722,12 @@ fn record_lane_result(
             if sr.aborted || sr.outcome != RunOutcome::Passed {
                 acc.mark_failed_targets(targets);
             }
-            if sr.aborted {
-                return;
-            }
-            if ctx.config.fail_fast && sr.outcome == RunOutcome::Failed {
+            if !sr.aborted && ctx.config.fail_fast && sr.outcome == RunOutcome::Failed {
                 ctx.abort.store(true, Ordering::SeqCst);
             }
-            on_shard_finish(&sr);
+            if !sr.aborted || has_recorded_shard_data(&sr) {
+                on_shard_finish(&sr);
+            }
             acc.record(sr);
         }
         Err(err) => {
@@ -1798,6 +1801,158 @@ exit "$EXIT_CODE"
             affinity_imports: std::sync::Arc::from([]),
             conftest_dir: String::new(),
         }
+    }
+
+    #[test]
+    fn run_plan_static_fail_fast_should_record_completed_chunks_of_aborted_shard() {
+        let tmp = TempDir::create().expect("create test temp dir");
+        let python = find_test_python();
+        let stub_pytest = r#"import os
+import pathlib
+import time
+
+
+def _junit_path(args):
+    for arg in args:
+        if arg.startswith("--junitxml="):
+            return arg.split("=", 1)[1]
+    return None
+
+
+def main(args, plugins=None):
+    target = args[-1]
+    junit = _junit_path(args)
+    if target.endswith("test_pass_first.py"):
+        if junit:
+            pathlib.Path(junit).write_text(
+                '<testsuite name="pytest" tests="2" failures="0" errors="0" skipped="0" time="0.02">'
+                '<testcase classname="stub" name="test_one" file="tests/test_pass_first.py" time="0.01"/>'
+                '<testcase classname="stub" name="test_two" file="tests/test_pass_first.py" time="0.01"/>'
+                '</testsuite>',
+                encoding="utf-8",
+            )
+        print("=== 2 passed in 0.02s ===")
+        pathlib.Path("chunk0_done.flag").write_text("ok", encoding="utf-8")
+        return 0
+    if target.endswith("test_hang_until_aborted.py"):
+        pathlib.Path("hang_started.flag").write_text("ok", encoding="utf-8")
+        time.sleep(30.0)
+        return 0
+    if target.endswith("test_fail_sibling.py"):
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not os.path.exists("chunk0_done.flag"):
+            time.sleep(0.01)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not os.path.exists("hang_started.flag"):
+            time.sleep(0.01)
+        if junit:
+            pathlib.Path(junit).write_text(
+                '<testsuite name="pytest" tests="1" failures="1" errors="0" skipped="0" time="0.03">'
+                '<testcase classname="stub" name="test_boom" file="tests/test_fail_sibling.py" time="0.03">'
+                '<failure message="boom">boom</failure></testcase></testsuite>',
+                encoding="utf-8",
+            )
+        print("=== 1 failed in 0.03s ===")
+        return 1
+    return 0
+"#;
+        fs::write(tmp.path().join("pytest.py"), stub_pytest).expect("write stub pytest.py");
+
+        let merged_xml = tmp.path().join("reports").join("merged.xml");
+        let plan = ExecutionPlan {
+            parallel_buckets: vec![
+                Bucket {
+                    id: 0,
+                    files: vec![
+                        "tests/test_pass_first.py".to_string(),
+                        "tests/test_hang_until_aborted.py".to_string(),
+                        "tests/test_never_third.py".to_string(),
+                    ],
+                    estimated_secs: 40.0,
+                    import_overhead_secs: 0.0,
+                    affinity_groups: vec![],
+                },
+                Bucket {
+                    id: 1,
+                    files: vec!["tests/test_fail_sibling.py".to_string()],
+                    estimated_secs: 20.0,
+                    import_overhead_secs: 0.0,
+                    affinity_groups: vec![],
+                },
+            ],
+            work_units: vec![
+                work_unit("tests/test_pass_first.py", 30.0),
+                work_unit("tests/test_fail_sibling.py", 20.0),
+                work_unit("tests/test_hang_until_aborted.py", 10.0),
+                work_unit("tests/test_never_third.py", 5.0),
+            ],
+            gui_files: vec![],
+            gui_folded_files: Vec::new(),
+            serial_files: vec![],
+            serial_affinity_imports: vec![],
+            split_files: 0,
+            split_test_count: 0,
+            has_cold_estimates: false,
+        };
+        let config = RunConfig {
+            root: tmp.path().to_path_buf(),
+            pytest_cmd: PytestCmd::new(python, vec!["-m".to_string(), "pytest".to_string()]),
+            extra_args: vec![],
+            record_timings: true,
+            junit_output: Some(merged_xml.clone()),
+            coverage: None,
+            fail_fast: true,
+            scheduler: SchedulerMode::Static,
+        };
+        let cancel = AtomicBool::new(false);
+        let mut reported = Vec::new();
+
+        // A tiny command-line budget forces one file per chunk so shard-0 completes a
+        // chunk before a sibling's fail-fast aborts it mid-flight.
+        let summary = run_plan_with_options(&plan, &config, 1, &cancel, None, |sr| {
+            reported.push((
+                sr.label.clone(),
+                sr.aborted,
+                sr.counts.passed,
+                sr.counts.failed,
+            ));
+        })
+        .expect("static fail-fast run");
+
+        assert_eq!(summary.outcome, RunOutcome::Failed);
+        assert_eq!(summary.counts.passed, 2);
+        assert_eq!(summary.counts.failed, 1);
+        assert!(
+            reported
+                .iter()
+                .any(|(label, aborted, passed, _)| label == "shard-0" && *aborted && *passed == 2),
+            "aborted multi-chunk shard must report completed chunk counts: {reported:?}"
+        );
+        assert!(
+            summary.updated_timings.is_empty(),
+            "aborted/failed shards must not record file timings: {:?}",
+            summary.updated_timings
+        );
+        assert!(
+            summary.updated_test_timings.is_empty(),
+            "aborted/failed shards must not record test timings: {:?}",
+            summary.updated_test_timings
+        );
+
+        let xml_text = fs::read_to_string(&merged_xml).expect("read merged JUnit XML");
+        assert!(
+            xml_text.contains("tests/test_pass_first.py"),
+            "completed chunk from aborted shard must be present in merged JUnit XML:\n{xml_text}"
+        );
+        assert!(
+            xml_text.contains("tests/test_fail_sibling.py"),
+            "failing sibling suite must be present in merged JUnit XML:\n{xml_text}"
+        );
+        assert!(
+            !xml_text.contains("tests/test_hang_until_aborted.py")
+                && !xml_text.contains("tests/test_never_third.py"),
+            "aborted/in-flight chunks must not appear in merged JUnit XML:\n{xml_text}"
+        );
     }
 
     #[test]
