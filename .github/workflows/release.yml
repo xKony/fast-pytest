@@ -44,12 +44,12 @@ jobs:
             archive: zip
             bin: fast-pytest.exe
             native: true
-          - os: macos-latest
+          - os: macos-15
             target: aarch64-apple-darwin
             archive: tar.gz
             bin: fast-pytest
             native: true
-          - os: macos-latest
+          - os: macos-15
             target: x86_64-apple-darwin
             archive: tar.gz
             bin: fast-pytest
@@ -142,7 +142,7 @@ jobs:
       fail-fast: false
       matrix:
         target: [aarch64-apple-darwin, x86_64-apple-darwin]
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

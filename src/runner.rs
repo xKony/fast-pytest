@@ -939,6 +939,50 @@ fn strip_cache_clear_flag(extra_args: &[String]) -> (bool, Vec<String>) {
     (found, filtered)
 }
 
+/// Extract the last `--rootdir <path>` / `--rootdir=<path>` override before `--`.
+fn extract_pytest_rootdir(extra_args: &[String]) -> Option<String> {
+    let mut result = None;
+    let mut iter = extra_args.iter();
+    while let Some(arg) = iter.next() {
+        let s = arg.as_str();
+        if s == "--" {
+            break;
+        }
+        if s == "--rootdir" {
+            if let Some(value) = iter.next() {
+                if !value.trim().is_empty() {
+                    result = Some(value.clone());
+                }
+            }
+            continue;
+        }
+        if let Some(value) = s.strip_prefix("--rootdir=") {
+            if !value.trim().is_empty() {
+                result = Some(value.to_string());
+            }
+            continue;
+        }
+        if s == "-o" || s == "--override-ini" {
+            iter.next();
+            continue;
+        }
+        if scan_pytest_short_flags(s).consumes_next {
+            iter.next();
+        }
+    }
+    result
+}
+
+/// Resolve pytest's effective rootdir path from an invocation root and `--rootdir` value.
+fn resolve_pytest_rootdir(root: &Path, raw_rootdir: &str) -> PathBuf {
+    let path = Path::new(raw_rootdir);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    }
+}
+
 /// Resolve the effective pytest cache directory matching `_pytest.cacheprovider.Cache`.
 fn resolve_pytest_cache_dir(
     root: &Path,
@@ -976,8 +1020,11 @@ fn prepare_pytest_cache_dir(root: &Path, extra_args: &[String], clear_cache: boo
     let tox_env_dir = std::env::var_os("TOX_ENV_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
+    let pytest_rootdir = extract_pytest_rootdir(extra_args)
+        .map(|raw| resolve_pytest_rootdir(root, &raw))
+        .unwrap_or_else(|| root.to_path_buf());
     let cache_dir = resolve_pytest_cache_dir(
-        root,
+        &pytest_rootdir,
         extra_args,
         configured.as_deref(),
         tox_env_dir.as_deref(),
@@ -1852,6 +1899,24 @@ exit "$EXIT_CODE"
         prepare_pytest_cache_dir(root, &[], true);
         assert!(!root.join(".pytest_cache/v").exists());
         assert!(root.join(".pytest_cache/.gitignore").is_file());
+    }
+
+    #[test]
+    fn prepare_pytest_cache_dir_should_honor_rootdir_override() {
+        let tmp = TempDir::create().expect("create test temp dir");
+        let root = tmp.path();
+        fs::create_dir_all(root.join("tests")).unwrap();
+
+        prepare_pytest_cache_dir(root, &["--rootdir".to_string(), "tests".to_string()], false);
+        assert!(root.join("tests/.pytest_cache/CACHEDIR.TAG").is_file());
+        assert!(
+            !root.join(".pytest_cache").exists(),
+            "must pre-create cache under overridden rootdir, not invocation root"
+        );
+
+        fs::create_dir_all(root.join("alt/.pytest_cache/v")).unwrap();
+        prepare_pytest_cache_dir(root, &["--rootdir=alt".to_string()], true);
+        assert!(!root.join("alt/.pytest_cache/v").exists());
     }
 
     #[test]
