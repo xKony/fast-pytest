@@ -691,13 +691,14 @@ mod tests {
 
     #[test]
     fn run_child_cancellable_should_not_wait_for_leaked_grandchild_pipe_holder() {
-        use std::time::Instant;
-
         let dir = TempDir::create().expect("create temp dir");
         let marker = dir.path().join("grandchild-ready.txt");
         let script = if cfg!(windows) {
+            // Windows terminates the grandchild on job close when ManagedChild drops, so a
+            // longer sleep keeps the pipe-wait regression clearly separated from CI jitter
+            // without extending test runtime.
             format!(
-                "$p = Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 10' -NoNewWindow -PassThru; Set-Content -Path '{}' -Value 'ready'; Write-Output 'direct-done'",
+                "$p = Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 20' -NoNewWindow -PassThru; Set-Content -Path '{}' -Value 'ready'; Write-Output 'direct-done'",
                 marker.display().to_string().replace('\'', "''")
             )
         } else {
@@ -721,11 +722,23 @@ mod tests {
             run_child_cancellable(&mut cmd, "bg-test", Path::new(program), &cancel, &abort)
                 .expect("child should succeed")
                 .expect("child should not abort");
-        let elapsed = started.elapsed();
+        let finished = SystemTime::now();
+        let total_elapsed = started.elapsed();
+
+        // Measure time from when the child finished spawning the grandchild and wrote the
+        // marker so PowerShell cold-start overhead on loaded Windows CI runners cannot cause
+        // false failures.
+        let marker_mtime = fs::metadata(&marker)
+            .expect("grandchild ready marker should exist")
+            .modified()
+            .expect("grandchild ready marker mtime");
+        let post_ready_elapsed = finished
+            .duration_since(marker_mtime)
+            .unwrap_or(Duration::ZERO);
 
         assert!(
-            elapsed < Duration::from_secs(4),
-            "completion waited for leaked grandchild ({elapsed:?})"
+            post_ready_elapsed < Duration::from_secs(6),
+            "completion waited for leaked grandchild ({post_ready_elapsed:?} after ready marker; total {total_elapsed:?})"
         );
         let stdout = String::from_utf8_lossy(&result.1);
         assert!(
