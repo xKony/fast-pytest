@@ -1,194 +1,15 @@
+mod lexer;
+mod stdlib;
+
 use std::collections::BTreeSet;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::gui::classify_gui_module;
 
-/// Python standard library modules excluded from third-party import affinity signatures.
-const STDLIB_MODULES: &[&str] = &[
-    "__future__",
-    "abc",
-    "argparse",
-    "array",
-    "ast",
-    "asyncio",
-    "atexit",
-    "base64",
-    "bdb",
-    "binascii",
-    "bisect",
-    "builtins",
-    "bz2",
-    "cProfile",
-    "calendar",
-    "cmath",
-    "cmd",
-    "code",
-    "codecs",
-    "codeop",
-    "collections",
-    "colorsys",
-    "compileall",
-    "concurrent",
-    "configparser",
-    "contextlib",
-    "contextvars",
-    "copy",
-    "copyreg",
-    "csv",
-    "ctypes",
-    "curses",
-    "dataclasses",
-    "datetime",
-    "dbm",
-    "decimal",
-    "difflib",
-    "dis",
-    "doctest",
-    "email",
-    "encodings",
-    "enum",
-    "errno",
-    "faulthandler",
-    "fcntl",
-    "filecmp",
-    "fileinput",
-    "fnmatch",
-    "fractions",
-    "ftplib",
-    "functools",
-    "gc",
-    "getopt",
-    "getpass",
-    "gettext",
-    "glob",
-    "graphlib",
-    "grp",
-    "gzip",
-    "hashlib",
-    "heapq",
-    "hmac",
-    "html",
-    "http",
-    "imaplib",
-    "importlib",
-    "inspect",
-    "io",
-    "ipaddress",
-    "itertools",
-    "json",
-    "keyword",
-    "linecache",
-    "locale",
-    "logging",
-    "lzma",
-    "mailbox",
-    "marshal",
-    "math",
-    "mimetypes",
-    "mmap",
-    "modulefinder",
-    "msvcrt",
-    "multiprocessing",
-    "netrc",
-    "numbers",
-    "operator",
-    "optparse",
-    "os",
-    "pathlib",
-    "pdb",
-    "pickle",
-    "pickletools",
-    "pkgutil",
-    "platform",
-    "plistlib",
-    "poplib",
-    "posix",
-    "posixpath",
-    "pprint",
-    "profile",
-    "pstats",
-    "pty",
-    "pwd",
-    "py_compile",
-    "pyclbr",
-    "pydoc",
-    "pytest",
-    "queue",
-    "quopri",
-    "random",
-    "re",
-    "readline",
-    "reprlib",
-    "resource",
-    "rlcompleter",
-    "runpy",
-    "sched",
-    "secrets",
-    "select",
-    "selectors",
-    "shelve",
-    "shlex",
-    "shutil",
-    "signal",
-    "site",
-    "smtplib",
-    "socket",
-    "socketserver",
-    "sqlite3",
-    "ssl",
-    "stat",
-    "statistics",
-    "string",
-    "stringprep",
-    "struct",
-    "subprocess",
-    "symtable",
-    "sys",
-    "sysconfig",
-    "syslog",
-    "tabnanny",
-    "tarfile",
-    "tempfile",
-    "termios",
-    "textwrap",
-    "threading",
-    "time",
-    "timeit",
-    "tkinter",
-    "token",
-    "tokenize",
-    "tomllib",
-    "trace",
-    "traceback",
-    "tracemalloc",
-    "tty",
-    "turtle",
-    "types",
-    "typing",
-    "unicodedata",
-    "unittest",
-    "urllib",
-    "uuid",
-    "venv",
-    "warnings",
-    "wave",
-    "weakref",
-    "webbrowser",
-    "winreg",
-    "winsound",
-    "wsgiref",
-    "xml",
-    "xmlrpc",
-    "zipapp",
-    "zipfile",
-    "zipimport",
-    "zlib",
-    "zoneinfo",
-];
-
-pub fn is_stdlib(module: &str) -> bool {
-    STDLIB_MODULES.binary_search(&module).is_ok()
-}
+#[cfg(test)]
+pub(crate) use lexer::for_each_logical_code_line;
+pub(crate) use lexer::{for_each_logical_code_line_with_all_strings, split_unquoted_semicolons};
+pub use stdlib::is_stdlib;
 
 /// Canonical Python module path derived from a normalized relative `.py` file key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -264,7 +85,7 @@ pub(crate) fn expand_affinity_imports<F>(
     lookup_local: F,
 ) -> BTreeSet<String>
 where
-    F: FnMut(&str) -> Option<Rc<BTreeSet<String>>>,
+    F: FnMut(&str) -> Option<Arc<BTreeSet<String>>>,
 {
     expand_affinity_and_gui_imports(direct_targets, lookup_local).0
 }
@@ -279,7 +100,7 @@ pub(crate) fn expand_affinity_and_gui_imports<F>(
     mut lookup_local: F,
 ) -> (BTreeSet<String>, BTreeSet<String>)
 where
-    F: FnMut(&str) -> Option<Rc<BTreeSet<String>>>,
+    F: FnMut(&str) -> Option<Arc<BTreeSet<String>>>,
 {
     let mut affinity = affinity_imports_from_targets(direct_targets);
     let mut gui_imports = BTreeSet::new();
@@ -291,7 +112,7 @@ where
         }
     }
     let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut queue: std::collections::VecDeque<(Rc<BTreeSet<String>>, usize)> =
+    let mut queue: std::collections::VecDeque<(Arc<BTreeSet<String>>, usize)> =
         std::collections::VecDeque::new();
 
     enqueue_local_targets(
@@ -325,10 +146,10 @@ fn enqueue_local_targets<F>(
     visited: &mut std::collections::HashSet<String>,
     affinity: &mut BTreeSet<String>,
     gui_imports: &mut BTreeSet<String>,
-    queue: &mut std::collections::VecDeque<(Rc<BTreeSet<String>>, usize)>,
+    queue: &mut std::collections::VecDeque<(Arc<BTreeSet<String>>, usize)>,
     lookup_local: &mut F,
 ) where
-    F: FnMut(&str) -> Option<Rc<BTreeSet<String>>>,
+    F: FnMut(&str) -> Option<Arc<BTreeSet<String>>>,
 {
     let mut resolved_prefixes: Vec<&str> = Vec::new();
     for target in targets.iter().rev() {
@@ -383,146 +204,6 @@ pub(crate) fn import_idf_weight(doc_freq: usize, total_docs: usize) -> f64 {
         .max(0.0)
 }
 
-/// Iterate over logical Python code lines with comments, string literals, and
-/// triple-quoted strings stripped, joining trailing `\` line continuations.
-///
-/// Fast-paths lines without `#`, `"`, `'`, or active triple-quoted/continuation state
-/// to avoid copying into a scratch buffer.
-pub(crate) fn for_each_logical_code_line(source: &str, on_line: impl FnMut(&str)) {
-    for_each_logical_code_line_with_strings(source, on_line, |_, _| {});
-}
-
-/// Iterate over logical Python code lines while also notifying `on_string(code_before, content)`
-/// for each closed single-line string literal outside comments and triple-quoted strings.
-///
-/// `code_before` contains the stripped code preceding the string literal on the current line
-/// (or the accumulated continuation prefix when the literal opens right after a `\` break).
-pub(crate) fn for_each_logical_code_line_with_strings(
-    source: &str,
-    mut on_line: impl FnMut(&str),
-    mut on_string: impl FnMut(&str, &str),
-) {
-    let mut in_triple: Option<u8> = None;
-    let mut continued = String::new();
-    let mut code_chunk = String::new();
-
-    for raw_line in source.lines() {
-        let bytes = raw_line.as_bytes();
-        if in_triple.is_none() && !bytes.iter().any(|&b| matches!(b, b'#' | b'"' | b'\'')) {
-            let trimmed_end = raw_line.trim_end_matches([' ', '\t', '\r']);
-            if let Some(without_bs) = trimmed_end.strip_suffix('\\') {
-                continued.push_str(without_bs);
-                continued.push(' ');
-                continue;
-            }
-            if !continued.is_empty() {
-                continued.push_str(raw_line);
-                on_line(&continued);
-                continued.clear();
-            } else {
-                on_line(raw_line);
-            }
-            continue;
-        }
-
-        code_chunk.clear();
-        let len = bytes.len();
-        let mut i = 0;
-        let mut seg_start = 0;
-        let mut hit_comment = false;
-
-        while i < len {
-            if let Some(q) = in_triple {
-                if bytes[i] == b'\\' {
-                    i = (i + 2).min(len);
-                    continue;
-                }
-                if i + 2 < len && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
-                    in_triple = None;
-                    i += 3;
-                    seg_start = i;
-                    continue;
-                }
-                i += 1;
-                continue;
-            }
-
-            match bytes[i] {
-                b'#' => {
-                    code_chunk.push_str(&raw_line[seg_start..i]);
-                    seg_start = len;
-                    hit_comment = true;
-                    break;
-                }
-                b'"' | b'\'' => {
-                    let q = bytes[i];
-                    code_chunk.push_str(&raw_line[seg_start..i]);
-                    if i + 2 < len && bytes[i + 1] == q && bytes[i + 2] == q {
-                        in_triple = Some(q);
-                        i += 3;
-                        seg_start = len;
-                    } else {
-                        // Skip single-line string literal contents while exposing them to `on_string`.
-                        let content_start = i + 1;
-                        let mut content_end = None;
-                        i = content_start;
-                        while i < len {
-                            if bytes[i] == b'\\' {
-                                i = (i + 2).min(len);
-                                continue;
-                            }
-                            if bytes[i] == q {
-                                content_end = Some(i);
-                                i += 1;
-                                break;
-                            }
-                            i += 1;
-                        }
-                        if let Some(end) = content_end {
-                            let code_before =
-                                if !continued.is_empty() && code_chunk.trim().is_empty() {
-                                    continued.as_str()
-                                } else {
-                                    code_chunk.as_str()
-                                };
-                            on_string(code_before, &raw_line[content_start..end]);
-                        }
-                        code_chunk.push(' ');
-                        seg_start = i;
-                    }
-                }
-                _ => {
-                    i += 1;
-                }
-            }
-        }
-
-        if in_triple.is_none() && seg_start < len {
-            code_chunk.push_str(&raw_line[seg_start..]);
-        }
-
-        let trimmed_end = code_chunk.trim_end_matches([' ', '\t', '\r']);
-        if in_triple.is_none() && !hit_comment && trimmed_end.ends_with('\\') {
-            let without_bs = &trimmed_end[..trimmed_end.len() - 1];
-            continued.push_str(without_bs);
-            continued.push(' ');
-            continue;
-        }
-
-        if !continued.is_empty() {
-            continued.push_str(&code_chunk);
-            on_line(&continued);
-            continued.clear();
-        } else {
-            on_line(&code_chunk);
-        }
-    }
-
-    if !continued.is_empty() {
-        on_line(&continued);
-    }
-}
-
 /// Stateful extractor for dotted Python import targets fed one logical code line at a time.
 pub(crate) struct ImportTargetExtractor {
     module_path: Option<ModulePath>,
@@ -541,6 +222,15 @@ impl ImportTargetExtractor {
 
     pub(crate) fn process_line(&mut self, raw_code: &str) {
         let line = raw_code.trim();
+        if line.is_empty() {
+            return;
+        }
+        for statement in split_unquoted_semicolons(line) {
+            self.process_statement(statement.trim());
+        }
+    }
+
+    fn process_statement(&mut self, line: &str) {
         if line.is_empty() {
             return;
         }
@@ -615,7 +305,7 @@ impl ImportTargetExtractor {
 /// against `importer_file_key` (e.g. `"rich/progress.py"` -> package `"rich"`).
 pub fn extract_import_targets(source: &str, importer_file_key: &str) -> BTreeSet<String> {
     let mut extractor = ImportTargetExtractor::new(importer_file_key);
-    for_each_logical_code_line(source, |raw_code| extractor.process_line(raw_code));
+    lexer::for_each_logical_code_line(source, |raw_code| extractor.process_line(raw_code));
     extractor.finish()
 }
 
@@ -639,7 +329,7 @@ fn resolve_relative_module(pkg_parts: &[String], raw_mod: &str) -> Option<String
         return None;
     }
     let up = dots - 1;
-    if up > pkg_parts.len() {
+    if up >= pkg_parts.len() {
         return None;
     }
     let mut base: Vec<&str> = pkg_parts[..pkg_parts.len() - up]
@@ -774,22 +464,6 @@ import alpha, \\
     }
 
     #[test]
-    fn stdlib_modules_should_be_strictly_sorted_in_ascii_order() {
-        for pair in STDLIB_MODULES.windows(2) {
-            assert!(
-                pair[0] < pair[1],
-                "STDLIB_MODULES out of ASCII order: {:?} >= {:?}",
-                pair[0],
-                pair[1]
-            );
-        }
-        assert!(is_stdlib("cProfile"));
-        assert!(is_stdlib("__future__"));
-        assert!(is_stdlib("zoneinfo"));
-        assert!(!is_stdlib("numpy"));
-    }
-
-    #[test]
     fn import_idf_weight_should_zero_ubiquitous_and_rank_rarer_imports_higher() {
         assert_eq!(import_idf_weight(0, 0), 0.0);
         assert_eq!(import_idf_weight(70, 70), 0.0);
@@ -804,42 +478,12 @@ import alpha, \\
     }
 
     #[test]
-    fn for_each_logical_code_line_with_strings_should_handle_fast_path_and_continuations() {
-        let src = "\
-import alpha
-x = 'hello' # comment
-y = \"\"\"
-multi
-\"\"\"
-@pytest.fixture(scope = \\
-    \"module\")
-def f(): pass
-";
-        let mut lines = Vec::new();
-        let mut strings = Vec::new();
-        for_each_logical_code_line_with_strings(
-            src,
-            |line| lines.push(line.to_string()),
-            |before, content| strings.push((before.trim().to_string(), content.to_string())),
-        );
-        assert!(lines.contains(&"import alpha".to_string()));
-        assert!(lines.contains(&"def f(): pass".to_string()));
-        assert_eq!(
-            strings,
-            vec![
-                ("x =".to_string(), "hello".to_string()),
-                ("@pytest.fixture(scope =".to_string(), "module".to_string()),
-            ]
-        );
-    }
-
-    #[test]
     fn expand_affinity_imports_should_propagate_transitively_and_shadow_parent_init() {
-        let mut graph: std::collections::HashMap<&str, Rc<BTreeSet<String>>> =
+        let mut graph: std::collections::HashMap<&str, Arc<BTreeSet<String>>> =
             std::collections::HashMap::new();
         graph.insert(
             "bizapp",
-            Rc::new(
+            Arc::new(
                 ["pandas".to_string(), "polars".to_string()]
                     .into_iter()
                     .collect(),
@@ -847,7 +491,7 @@ def f(): pass
         );
         graph.insert(
             "bizapp.excel_verifier",
-            Rc::new(
+            Arc::new(
                 ["bizapp.io_helpers".to_string(), "pathlib".to_string()]
                     .into_iter()
                     .collect(),
@@ -855,7 +499,7 @@ def f(): pass
         );
         graph.insert(
             "bizapp.io_helpers",
-            Rc::new(
+            Arc::new(
                 ["openpyxl".to_string(), "bizapp.excel_verifier".to_string()]
                     .into_iter()
                     .collect(),
@@ -863,7 +507,7 @@ def f(): pass
         );
         graph.insert(
             "bizapp.rules",
-            Rc::new(["math".to_string()].into_iter().collect()),
+            Arc::new(["math".to_string()].into_iter().collect()),
         );
 
         let verifier_targets: BTreeSet<String> = [
@@ -874,7 +518,7 @@ def f(): pass
         .into_iter()
         .collect();
         let verifier_affinity =
-            expand_affinity_imports(&verifier_targets, |m| graph.get(m).map(Rc::clone));
+            expand_affinity_imports(&verifier_targets, |m| graph.get(m).map(Arc::clone));
         assert!(verifier_affinity.contains("bizapp"));
         assert!(verifier_affinity.contains("openpyxl"));
         assert!(!verifier_affinity.contains("pandas"));
@@ -884,7 +528,7 @@ def f(): pass
             .into_iter()
             .collect();
         let rules_affinity =
-            expand_affinity_imports(&rules_targets, |m| graph.get(m).map(Rc::clone));
+            expand_affinity_imports(&rules_targets, |m| graph.get(m).map(Arc::clone));
         assert!(rules_affinity.contains("bizapp"));
         assert!(!rules_affinity.contains("openpyxl"));
         assert!(!rules_affinity.contains("pandas"));
@@ -892,19 +536,19 @@ def f(): pass
 
     #[test]
     fn expand_affinity_imports_should_not_relookup_visited_nodes_in_diamond_graph() {
-        let mut graph: std::collections::HashMap<&str, Rc<BTreeSet<String>>> =
+        let mut graph: std::collections::HashMap<&str, Arc<BTreeSet<String>>> =
             std::collections::HashMap::new();
         graph.insert(
             "pkg",
-            Rc::new(["unwanted_parent".to_string()].into_iter().collect()),
+            Arc::new(["unwanted_parent".to_string()].into_iter().collect()),
         );
         graph.insert(
             "pkg.a",
-            Rc::new(["pkg.shared".to_string()].into_iter().collect()),
+            Arc::new(["pkg.shared".to_string()].into_iter().collect()),
         );
         graph.insert(
             "pkg.b",
-            Rc::new(
+            Arc::new(
                 ["pkg".to_string(), "pkg.shared".to_string()]
                     .into_iter()
                     .collect(),
@@ -912,7 +556,7 @@ def f(): pass
         );
         graph.insert(
             "pkg.shared",
-            Rc::new(["polars".to_string()].into_iter().collect()),
+            Arc::new(["polars".to_string()].into_iter().collect()),
         );
 
         let mut lookups: std::collections::HashMap<String, usize> =
@@ -922,7 +566,7 @@ def f(): pass
             .collect();
         let affinity = expand_affinity_imports(&direct, |m| {
             *lookups.entry(m.to_string()).or_default() += 1;
-            graph.get(m).map(Rc::clone)
+            graph.get(m).map(Arc::clone)
         });
         assert!(affinity.contains("polars"));
         assert!(!affinity.contains("unwanted_parent"));
@@ -931,30 +575,63 @@ def f(): pass
 
     #[test]
     fn expand_affinity_imports_should_respect_max_depth() {
-        let mut graph: std::collections::HashMap<&str, Rc<BTreeSet<String>>> =
+        let mut graph: std::collections::HashMap<&str, Arc<BTreeSet<String>>> =
             std::collections::HashMap::new();
-        graph.insert("m0", Rc::new(["m1".to_string()].into_iter().collect()));
-        graph.insert("m1", Rc::new(["m2".to_string()].into_iter().collect()));
-        graph.insert("m2", Rc::new(["m3".to_string()].into_iter().collect()));
-        graph.insert("m3", Rc::new(["m4".to_string()].into_iter().collect()));
+        graph.insert("m0", Arc::new(["m1".to_string()].into_iter().collect()));
+        graph.insert("m1", Arc::new(["m2".to_string()].into_iter().collect()));
+        graph.insert("m2", Arc::new(["m3".to_string()].into_iter().collect()));
+        graph.insert("m3", Arc::new(["m4".to_string()].into_iter().collect()));
         graph.insert(
             "m4",
-            Rc::new(["too_deep".to_string()].into_iter().collect()),
+            Arc::new(["too_deep".to_string()].into_iter().collect()),
         );
 
         let direct: BTreeSet<String> = ["m0".to_string()].into_iter().collect();
-        let affinity = expand_affinity_imports(&direct, |m| graph.get(m).map(Rc::clone));
+        let affinity = expand_affinity_imports(&direct, |m| graph.get(m).map(Arc::clone));
         assert!(affinity.contains("m4"));
         assert!(!affinity.contains("too_deep"));
     }
 
     #[test]
+    fn resolve_relative_module_should_reject_imports_beyond_top_level_package() {
+        let pkg = vec!["pkg".to_string(), "sub".to_string()];
+        assert!(resolve_relative_module(&pkg, "..").is_some());
+        assert!(resolve_relative_module(&pkg, ".").is_some());
+        assert!(resolve_relative_module(&pkg, "...").is_none());
+        assert!(resolve_relative_module(&pkg, "...x").is_none());
+        assert!(resolve_relative_module(&[], ".").is_none());
+
+        let src = "from ... import z\nfrom . import x\n";
+        let targets = extract_import_targets(src, "pkg/sub/mod.py");
+        assert!(!targets.contains("z"));
+        assert!(targets.contains("pkg.sub"));
+        assert!(targets.contains("pkg.sub.x"));
+
+        let top_level = extract_import_targets("from . import x\n", "mod.py");
+        assert!(!top_level.contains("x"));
+    }
+
+    #[test]
+    fn extract_import_targets_should_parse_semicolon_separated_imports() {
+        let src =
+            "import sys; import pandas\nfrom pkg import a; import b\nfrom pkg2 import c; d = 1\n";
+        let targets = extract_import_targets(src, "tests/test_semi.py");
+        assert!(targets.contains("sys"));
+        assert!(targets.contains("pandas"));
+        assert!(targets.contains("pkg"));
+        assert!(targets.contains("pkg.a"));
+        assert!(targets.contains("b"));
+        assert!(targets.contains("pkg2.c"));
+        assert!(!targets.contains("d"));
+    }
+
+    #[test]
     fn expand_affinity_and_gui_imports_should_detect_direct_stdlib_and_transitive_gui() {
-        let mut graph: std::collections::HashMap<&str, Rc<BTreeSet<String>>> =
+        let mut graph: std::collections::HashMap<&str, Arc<BTreeSet<String>>> =
             std::collections::HashMap::new();
         graph.insert(
             "myapp.ui",
-            Rc::new(
+            Arc::new(
                 ["PySide6.QtWidgets".to_string(), "tkinter".to_string()]
                     .into_iter()
                     .collect(),
@@ -963,13 +640,13 @@ def f(): pass
 
         let direct_tk: BTreeSet<String> = ["tkinter.ttk".to_string()].into_iter().collect();
         let (aff_tk, gui_tk) =
-            expand_affinity_and_gui_imports(&direct_tk, |m| graph.get(m).map(Rc::clone));
+            expand_affinity_and_gui_imports(&direct_tk, |m| graph.get(m).map(Arc::clone));
         assert!(aff_tk.is_empty());
         assert!(gui_tk.contains("tkinter"));
 
         let direct_trans: BTreeSet<String> = ["myapp.ui".to_string()].into_iter().collect();
         let (aff_trans, gui_trans) =
-            expand_affinity_and_gui_imports(&direct_trans, |m| graph.get(m).map(Rc::clone));
+            expand_affinity_and_gui_imports(&direct_trans, |m| graph.get(m).map(Arc::clone));
         assert!(aff_trans.contains("PySide6"));
         assert!(!aff_trans.contains("tkinter"));
         assert!(gui_trans.contains("PySide6"));

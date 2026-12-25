@@ -5,8 +5,9 @@ use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 
@@ -162,12 +163,26 @@ pub struct ManagedChild {
 
 impl ManagedChild {
     /// Spawn `cmd` inside its own process group (Unix) or Job Object (Windows).
+    ///
+    /// On Windows the child starts suspended so it can be assigned to the job object before
+    /// any code (and thus any descendant) can run; a failed job setup is reported as an error
+    /// instead of silently degrading to direct-child-only termination.
     pub fn spawn(cmd: &mut Command, label: &str, program: &Path) -> Result<Self, String> {
         process_tree::prepare_command(cmd);
-        let child = cmd
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn `{}` for {label}: {e}", program.display()))?;
-        let tree = process_tree::Guard::attach(&child);
+        let tree = match process_tree::Guard::attach(&child) {
+            Ok(tree) => tree,
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "failed to attach process tree guard for `{}` ({label}): {err}",
+                    program.display()
+                ));
+            }
+        };
         Ok(Self {
             child,
             tree,
@@ -221,11 +236,13 @@ mod process_tree {
     use std::ffi::c_void;
     use std::mem::size_of;
     use std::os::windows::io::AsRawHandle;
-    use std::process::Child;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Child, Command};
     use std::ptr;
 
     type Handle = *mut c_void;
 
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
 
@@ -265,6 +282,11 @@ mod process_tree {
         peak_job_memory_used: usize,
     }
 
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtResumeProcess(process_handle: Handle) -> i32;
+    }
+
     extern "system" {
         fn CreateJobObjectW(security_attributes: *mut c_void, name: *const u16) -> Handle;
         fn SetInformationJobObject(
@@ -278,7 +300,12 @@ mod process_tree {
         fn CloseHandle(handle: Handle) -> i32;
     }
 
-    pub fn prepare_command(_cmd: &mut std::process::Command) {}
+    pub fn prepare_command(cmd: &mut Command) {
+        // Keep the process suspended until `Guard::attach` has assigned it to the job
+        // object, eliminating the window where a child could spawn descendants outside
+        // the job or exit before being assigned.
+        cmd.creation_flags(CREATE_SUSPENDED);
+    }
 
     pub struct Guard {
         job: Option<Handle>,
@@ -289,11 +316,16 @@ mod process_tree {
     unsafe impl Send for Guard {}
 
     impl Guard {
-        pub fn attach(child: &Child) -> Self {
+        /// Assign the suspended child process to a new kill-on-close job object and resume it.
+        pub fn attach(child: &Child) -> Result<Self, String> {
+            let process = child.as_raw_handle().cast::<c_void>();
             unsafe {
                 let job = CreateJobObjectW(ptr::null_mut(), ptr::null());
                 if job.is_null() {
-                    return Self { job: None };
+                    return Err(format!(
+                        "CreateJobObjectW failed: {}",
+                        std::io::Error::last_os_error()
+                    ));
                 }
 
                 let mut info = JobObjectExtendedLimitInformation::default();
@@ -305,17 +337,25 @@ mod process_tree {
                     size_of::<JobObjectExtendedLimitInformation>() as u32,
                 );
                 if configured == 0 {
+                    let err = std::io::Error::last_os_error();
                     CloseHandle(job);
-                    return Self { job: None };
+                    return Err(format!("SetInformationJobObject failed: {err}"));
                 }
 
-                let assigned = AssignProcessToJobObject(job, child.as_raw_handle().cast());
-                if assigned == 0 {
+                if AssignProcessToJobObject(job, process) == 0 {
+                    let err = std::io::Error::last_os_error();
                     CloseHandle(job);
-                    return Self { job: None };
+                    return Err(format!("AssignProcessToJobObject failed: {err}"));
                 }
 
-                Self { job: Some(job) }
+                let status = NtResumeProcess(process);
+                if status < 0 {
+                    TerminateJobObject(job, 1);
+                    CloseHandle(job);
+                    return Err(format!("NtResumeProcess failed: 0x{:08X}", status as u32));
+                }
+
+                Ok(Self { job: Some(job) })
             }
         }
 
@@ -362,8 +402,8 @@ mod process_tree {
     pub struct Guard;
 
     impl Guard {
-        pub const fn attach(_child: &Child) -> Self {
-            Self
+        pub fn attach(_child: &Child) -> Result<Self, String> {
+            Ok(Self)
         }
 
         pub fn terminate(&mut self, child: &Child) -> bool {
@@ -387,8 +427,8 @@ mod process_tree {
     pub struct Guard;
 
     impl Guard {
-        pub const fn attach(_child: &Child) -> Self {
-            Self
+        pub fn attach(_child: &Child) -> Result<Self, String> {
+            Ok(Self)
         }
 
         pub fn terminate(&mut self, _child: &Child) -> bool {
@@ -466,25 +506,15 @@ pub fn run_child_cancellable_with_stdin(
         })
     });
 
-    let mut stdout_pipe = child.take_stdout();
-    let mut stderr_pipe = child.take_stderr();
+    let stdout_pipe = child.take_stdout();
+    let stderr_pipe = child.take_stderr();
 
-    // Use detached reader/writer threads rather than `thread::scope` so cancellation returns
-    // immediately even if a grandchild process inherited pipe handles.
-    let out_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut pipe) = stdout_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let err_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut pipe) = stderr_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
-    });
+    // Reader threads append into shared buffers and signal EOF. After the direct child
+    // exits we wait only a bounded grace period for pipe EOF: a leaked descendant that
+    // inherited stdout/stderr can keep the write end open indefinitely, in which case we
+    // return the bytes read so far and detach the reader instead of hanging forever.
+    let out_reader = OutputReader::spawn(stdout_pipe);
+    let err_reader = OutputReader::spawn(stderr_pipe);
 
     let mut poll_interval = INITIAL_WAIT_POLL;
     let status = loop {
@@ -512,9 +542,67 @@ pub fn run_child_cancellable_with_stdin(
     if let Some(handle) = writer_handle {
         let _ = handle.join();
     }
-    let stdout_bytes = out_handle.join().unwrap_or_default();
-    let stderr_bytes = err_handle.join().unwrap_or_default();
+    let drain_deadline = Instant::now() + OUTPUT_DRAIN_TIMEOUT;
+    let stdout_bytes = out_reader.finish(drain_deadline);
+    let stderr_bytes = err_reader.finish(drain_deadline);
     Ok(Some((status, stdout_bytes, stderr_bytes)))
+}
+
+/// How long to wait for stdout/stderr pipes to reach EOF after the direct child exits.
+/// Normal pipes close immediately; the bound prevents a leaked descendant holding an
+/// inherited pipe handle from hanging completion indefinitely.
+const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Shared buffer + EOF signal for a child stdout/stderr reader thread.
+struct OutputReader {
+    buf: Arc<Mutex<Vec<u8>>>,
+    done: mpsc::Receiver<()>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl OutputReader {
+    fn spawn<R: Read + Send + 'static>(pipe: Option<R>) -> Self {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let buf_writer = Arc::clone(&buf);
+        let (tx, done) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            if let Some(mut pipe) = pipe {
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if let Ok(mut out) = buf_writer.lock() {
+                                out.extend_from_slice(&chunk[..n]);
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(());
+        });
+        Self {
+            buf,
+            done,
+            handle: Some(handle),
+        }
+    }
+
+    /// Wait until `deadline` for EOF, then return captured bytes. If EOF does not arrive
+    /// before the deadline, the reader thread is detached and the bytes read so far are
+    /// returned so the direct child's output is preserved.
+    fn finish(mut self, deadline: Instant) -> Vec<u8> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if self.done.recv_timeout(remaining).is_ok() {
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+        self.buf
+            .lock()
+            .map(|mut buf| std::mem::take(&mut *buf))
+            .unwrap_or_default()
+    }
 }
 
 #[cfg(test)]
@@ -599,6 +687,64 @@ mod tests {
             .expect("child should not abort");
         assert!(result.0.success());
         assert_eq!(String::from_utf8_lossy(&result.1).trim(), "ok");
+    }
+
+    #[test]
+    fn run_child_cancellable_should_not_wait_for_leaked_grandchild_pipe_holder() {
+        let dir = TempDir::create().expect("create temp dir");
+        let marker = dir.path().join("grandchild-ready.txt");
+        let script = if cfg!(windows) {
+            // Windows terminates the grandchild on job close when ManagedChild drops, so a
+            // longer sleep keeps the pipe-wait regression clearly separated from CI jitter
+            // without extending test runtime.
+            format!(
+                "$p = Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile','-Command','Start-Sleep -Seconds 20' -NoNewWindow -PassThru; Set-Content -Path '{}' -Value 'ready'; Write-Output 'direct-done'",
+                marker.display().to_string().replace('\'', "''")
+            )
+        } else {
+            format!(
+                "sleep 10 & echo ready > '{}'; echo direct-done",
+                marker.display().to_string().replace('\'', "'\\''")
+            )
+        };
+        let (program, args): (&str, Vec<&str>) = if cfg!(windows) {
+            ("powershell.exe", vec!["-NoProfile", "-Command", &script])
+        } else {
+            ("sh", vec!["-c", &script])
+        };
+
+        let mut cmd = Command::new(program);
+        cmd.args(args);
+        let cancel = AtomicBool::new(false);
+        let abort = AtomicBool::new(false);
+        let started = Instant::now();
+        let result =
+            run_child_cancellable(&mut cmd, "bg-test", Path::new(program), &cancel, &abort)
+                .expect("child should succeed")
+                .expect("child should not abort");
+        let finished = SystemTime::now();
+        let total_elapsed = started.elapsed();
+
+        // Measure time from when the child finished spawning the grandchild and wrote the
+        // marker so PowerShell cold-start overhead on loaded Windows CI runners cannot cause
+        // false failures.
+        let marker_mtime = fs::metadata(&marker)
+            .expect("grandchild ready marker should exist")
+            .modified()
+            .expect("grandchild ready marker mtime");
+        let post_ready_elapsed = finished
+            .duration_since(marker_mtime)
+            .unwrap_or(Duration::ZERO);
+
+        assert!(
+            post_ready_elapsed < Duration::from_secs(6),
+            "completion waited for leaked grandchild ({post_ready_elapsed:?} after ready marker; total {total_elapsed:?})"
+        );
+        let stdout = String::from_utf8_lossy(&result.1);
+        assert!(
+            stdout.contains("direct-done"),
+            "lost direct child output: {stdout:?}"
+        );
     }
 
     #[cfg(windows)]

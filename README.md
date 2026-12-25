@@ -24,7 +24,7 @@ On Windows, `pytest-xdist` often feels slower than expected because it spawns N 
 
 ## What it does
 
-- Discovers test files in Rust while respecting `testpaths` and `norecursedirs` in `pytest.ini`, `pyproject.toml`, `tox.ini`, or `setup.cfg`.
+- Discovers test files in Rust while respecting `testpaths`, `norecursedirs`, and `python_files` in pytest's config files (`pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `pyproject.toml`, `tox.ini`, `setup.cfg`) plus forwarded `-c` / `-o` overrides.
 - Groups files by nearest `conftest.py` and third-party imports so heavy-import tests stay together and unit-test workers stay light.
 - Saves per-file durations and smoothed per-worker startup overhead from JUnit XML to `.fast-pytest-cache.json`, packing future runs with Longest Processing Time (LPT) scheduling and auto-tuning the default worker count when `-j` is not specified.
 - Automatically selects the scheduler (`--scheduler auto`, default): uses persistent warm Python workers with guided, affinity-matched micro-batching (`dynamic`) when the timing cache is cold, partial (`<80%`), or skewed (`>1.25x`), and switches to zero-overhead static pre-assigned shards (`static`) when warm cache coverage is high and shards are balanced. Override anytime with `--scheduler dynamic|static`, `--dynamic`, or `--static`.

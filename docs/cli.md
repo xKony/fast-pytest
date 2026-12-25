@@ -6,7 +6,13 @@
 fast-pytest [OPTIONS] [PATHS...] [-- <PYTEST_ARGS>...]
 ```
 
-Options accept both `--flag value` and `--flag=value` forms. `-j` also accepts `-jN` and `-j=N`. Arguments after `--` are forwarded verbatim to every `pytest` worker invocation (except `--junitxml` and `--cov*` flags handled by `fast-pytest` for merging/isolation).
+Options accept both `--flag value` and `--flag=value` forms. `-j` also accepts `-jN` and `-j=N`. When an option requires a value and the next token starts with `-` (for example `--serial-pattern --dry-run`), `fast-pytest` reports `missing value for <flag>` instead of consuming the next option; pass values that legitimately begin with `-` using the `--flag=value` form. Arguments after `--` are forwarded verbatim to every `pytest` worker invocation (except `--junitxml` and `--cov*` flags handled by `fast-pytest` for merging/isolation).
+
+### Path Resolution
+
+- Positional `PATHS`, `--root`, `--cache-file`, and `--junitxml`/`--junit-xml` passed on the command line resolve relative to the invocation current working directory (matching `pytest`).
+- Paths in configuration (`[tool.fast-pytest]` `cache_file` / `junitxml` and pytest's `testpaths`) resolve relative to `--root`.
+- A forwarded `--junitxml` passed after `--` must have a non-empty value and resolve relative to `--root`; a missing, empty, or option-like value fails CLI parsing with `missing value for --junitxml`.
 
 ## Options
 
@@ -42,7 +48,7 @@ When `--pytest` (or `pytest` in `[tool.fast-pytest]`) is not set, `fast-pytest` 
 
 ### Forwarded Flags with Special Handling
 
-- `--junitxml <PATH>`: per-shard XML files are written in the private temp directory and merged into `<PATH>`.
+- `--junitxml <PATH>`: per-shard XML files are written in the private temp directory and merged into `<PATH>`. When discovery finds no test files (including `--changed` with no affected tests), an empty merged JUnit XML report (`tests="0"`) is still written to the configured output path so stale reports are replaced; `--dry-run` never writes reports. A missing, empty, or option-like forwarded value is rejected with `missing value for --junitxml`.
 - `--cov`: `COVERAGE_FILE` is isolated per shard/worker and combined into a single coverage report at the end (honoring `fail_under`).
 - `-x`, `--exitfirst`, `--maxfail=1`: cancels sibling parallel workers and skips the serial lane on the first failure.
 - Partial-run filters (`-k`, `-m`, `--deselect`, `--ignore`, `--ignore-glob`, `--stepwise`): disable timing cache updates so filtered runs do not skew cached durations.
@@ -75,7 +81,7 @@ serial_patterns = ["tests/db/*", "*excel*"]
 split_threshold = 1.5
 ```
 
-`fast-pytest` also reads `testpaths` and `norecursedirs` from `pytest.ini`, `pyproject.toml` (`[tool.pytest]` and `[tool.pytest.ini_options]`), `tox.ini`, or `setup.cfg`. When `norecursedirs` is unset, `fast-pytest` applies pytest's defaults (`*.egg`, `.*`, `_darcs`, `build`, `CVS`, `dist`, `node_modules`, `venv`, `{arch}`), skipping hidden directories such as `.claude/worktrees/` and `.worktrees/` unless explicitly targeted. Override `norecursedirs` per run using pytest's standard `-o norecursedirs=...` or `--override-ini=norecursedirs=...` flag after `--` (e.g. `fast-pytest -- -o "norecursedirs=.* worktrees build dist"`).
+`fast-pytest` also reads `testpaths`, `norecursedirs`, and `python_files` from pytest's standard config files in pytest precedence order: `pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `pyproject.toml` (`[tool.pytest]` and `[tool.pytest.ini_options]`), `tox.ini`, and `setup.cfg` (`[tool:pytest]`). The first existing config file pytest would load wins, even if it only contains options `fast-pytest` does not parse. Forwarded `-c`/`--config-file` selects an explicit config file, and `-o`/`--override-ini` overrides (including `testpaths`, `norecursedirs`, `python_files`, and `cache_dir`) apply on top. When `norecursedirs` is unset, `fast-pytest` applies pytest's defaults (`*.egg`, `.*`, `_darcs`, `build`, `CVS`, `dist`, `node_modules`, `venv`, `{arch}`), skipping hidden directories such as `.claude/worktrees/` and `.worktrees/` unless explicitly targeted. Pattern matching follows pytest's `fnmatch_ex` semantics (character classes and path patterns relative to the root; case-insensitive on Windows). Override `norecursedirs` per run using pytest's standard `-o norecursedirs=...` or `--override-ini=norecursedirs=...` flag after `--` (e.g. `fast-pytest -- -o "norecursedirs=.* worktrees build dist"`).
 
 ## Exit Codes
 

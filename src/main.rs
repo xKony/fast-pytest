@@ -1,8 +1,10 @@
 mod cache;
 mod changed;
+mod cli;
 mod discovery;
 mod gui;
 mod imports;
+mod json;
 mod planner;
 mod process;
 mod progress;
@@ -13,8 +15,7 @@ mod scheduler;
 mod worker;
 
 use std::env;
-use std::io::{self, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -22,41 +23,28 @@ use cache::{
     has_partial_run_flags, load_cache, merge_run_timings, save_cache, update_import_costs,
     update_startup_overhead, update_worker_startup,
 };
-use changed::discover_changed_tests_with_cached_pyproject;
-use discovery::{available_cores, discover_test_files_with_cached_pyproject};
-use gui::{apply_live_display_gui_guard, DisplayEnv};
-use planner::{
-    choose_workers_and_build_plan, ExecutionPlan, JobsSource, SplitOptions, DEFAULT_SPLIT_THRESHOLD,
+use changed::{discover_changed_tests, ChangedDiscoveryOptions};
+use cli::{
+    format_plan_details, format_plan_summary, format_scheduler_description, parse_args,
+    print_shard_result, resolve_path,
 };
+use discovery::{available_cores, discover_test_files_with_overrides, relative_to_root};
+use gui::{apply_live_display_gui_guard, DisplayEnv};
+use planner::choose_workers_and_build_plan;
 use process::is_cancelled;
 use progress::{ProgressReporter, UnitKind};
-use pytest_config::{extract_cli_norecursedirs, load_fast_pytest_config_with_source};
-use reports::{extract_coverage_config, extract_junitxml_arg};
+use pytest_config::{
+    explicit_targets_would_discover_foreign_config, join_ini_args,
+    load_pytest_config_with_overrides, load_pytest_config_with_overrides_and_source,
+    scan_pytest_short_flags, split_ini_args, PytestOverrides,
+};
+use reports::{extract_coverage_config_sources, extract_junitxml_sources};
 use runner::{
     dynamic_plan_fallback, has_fail_fast_flag, resolve_dynamic_dispatch, run_plan, DynamicDispatch,
-    PytestCmd, RunConfig, RunOutcome, ShardResult,
+    PytestCmd, RunConfig, RunOutcome,
 };
-use scheduler::{resolve_scheduler_mode, SchedulerMode, SchedulerSelection};
-
-#[derive(Debug)]
-struct CliOptions {
-    root: PathBuf,
-    search_paths: Vec<PathBuf>,
-    explicit_jobs: Option<(usize, JobsSource)>,
-    changed: bool,
-    base_ref: Option<String>,
-    serial_patterns: Vec<String>,
-    pytest_cmd: Option<PytestCmd>,
-    cache_file: PathBuf,
-    use_cache: bool,
-    junit_output: Option<PathBuf>,
-    split_options: SplitOptions,
-    scheduler: SchedulerMode,
-    dry_run: bool,
-    verbose: bool,
-    extra_pytest_args: Vec<String>,
-    cached_pyproject: Option<String>,
-}
+use scheduler::{resolve_scheduler_mode, SchedulerMode};
+use worker::{pytest_cmd_extra_args, with_pytest_cmd_extra_args};
 
 fn main() -> ExitCode {
     match run() {
@@ -87,24 +75,25 @@ fn run() -> Result<ExitCode, String> {
     };
 
     let plan_start = Instant::now();
-    let cli_norecursedirs = extract_cli_norecursedirs(&opts.extra_pytest_args);
+    let pytest_overrides = PytestOverrides::from_cli_args(&opts.extra_pytest_args);
     let mut tests = if opts.changed {
-        discover_changed_tests_with_cached_pyproject(
-            &opts.root,
-            &opts.search_paths,
-            &opts.serial_patterns,
-            opts.base_ref.as_deref(),
-            &opts.cache_file,
-            opts.cached_pyproject.as_deref(),
-            cli_norecursedirs.as_deref(),
-        )?
+        discover_changed_tests(&ChangedDiscoveryOptions {
+            root: &opts.root,
+            search_paths: &opts.search_paths,
+            serial_patterns: &opts.serial_patterns,
+            base_ref: opts.base_ref.as_deref(),
+            cache_file: &opts.cache_file,
+            cached_pyproject: opts.cached_pyproject.as_deref(),
+            overrides: &pytest_overrides,
+            use_persistent_cache: opts.use_cache,
+        })?
     } else {
-        discover_test_files_with_cached_pyproject(
+        discover_test_files_with_overrides(
             &opts.root,
             &opts.search_paths,
             &opts.serial_patterns,
             opts.cached_pyproject.as_deref(),
-            cli_norecursedirs.as_deref(),
+            &pytest_overrides,
         )?
     };
 
@@ -113,6 +102,11 @@ fn run() -> Result<ExitCode, String> {
             println!("fast-pytest: no affected test files to run.");
         } else {
             println!("fast-pytest: no matching test files found.");
+        }
+        if !opts.dry_run {
+            if let Some(ref junit_output) = opts.junit_output {
+                reports::write_merged_junit_xml(&[], junit_output)?;
+            }
         }
         return Ok(empty_discovery_exit_code(opts.changed));
     }
@@ -144,7 +138,7 @@ fn run() -> Result<ExitCode, String> {
     );
 
     let mut resolved_pytest_cmd = opts.pytest_cmd;
-    let dynamic_dispatch = if scheduler_selection.mode == SchedulerMode::Dynamic {
+    let mut dynamic_dispatch = if scheduler_selection.mode == SchedulerMode::Dynamic {
         if let Some(reason) = dynamic_plan_fallback(&plan) {
             DynamicDispatch::Fallback(reason)
         } else {
@@ -180,16 +174,106 @@ fn run() -> Result<ExitCode, String> {
         }
     }
 
-    let pytest_cmd = resolved_pytest_cmd.unwrap_or_else(|| detect_pytest_cmd(&opts.root));
+    let mut pytest_cmd = resolved_pytest_cmd.unwrap_or_else(|| detect_pytest_cmd(&opts.root));
 
-    let (forwarded_junit, after_junit_args) = extract_junitxml_arg(&opts.extra_pytest_args);
+    let env_addopts_raw = env::var("PYTEST_ADDOPTS").ok();
+    let env_addopts_args = env_addopts_raw
+        .as_deref()
+        .map(split_ini_args)
+        .unwrap_or_default();
+    let cmd_pytest_args = pytest_cmd_extra_args(&pytest_cmd);
+    let mut combined_cli_args = Vec::with_capacity(
+        env_addopts_args.len() + cmd_pytest_args.len() + opts.extra_pytest_args.len(),
+    );
+    combined_cli_args.extend(env_addopts_args.iter().cloned());
+    combined_cli_args.extend(cmd_pytest_args.iter().cloned());
+    combined_cli_args.extend(opts.extra_pytest_args.iter().cloned());
+    let combined_overrides = PytestOverrides::from_cli_args(&combined_cli_args);
+    let (effective_cfg, selected_root_config) = load_pytest_config_with_overrides_and_source(
+        &opts.root,
+        opts.cached_pyproject.as_deref(),
+        &combined_overrides,
+    );
+    let effective_addopts = effective_cfg.addopts;
+
+    // Effective pytest argument sources in evaluation order: config addopts (including
+    // `-o addopts=...` overrides), PYTEST_ADDOPTS, embedded `pytest_cmd` args, forwarded `--`
+    // args. Isolate coverage/JUnit flags across all of them (#153).
+    let sources = vec![
+        effective_addopts.clone(),
+        env_addopts_args.clone(),
+        cmd_pytest_args.clone(),
+        opts.extra_pytest_args.clone(),
+    ];
+    let (extracted_junit, sources_after_junit) = extract_junitxml_sources(&sources)?;
     let junit_output = opts
         .junit_output
-        .or_else(|| forwarded_junit.map(|p| resolve_path(Path::new(&p), &opts.root)));
-    let (coverage, shard_extra_args) = extract_coverage_config(&after_junit_args);
-    let fail_fast = has_fail_fast_flag(&shard_extra_args);
-    let record_timings = opts.use_cache && !has_partial_run_flags(&shard_extra_args);
+        .or_else(|| extracted_junit.map(|p| resolve_path(Path::new(&p), &opts.root)));
+    let (coverage, mut sanitized_sources) = extract_coverage_config_sources(&sources_after_junit);
+    let forwarded_after = sanitized_sources.pop().unwrap_or_default();
+    let cmd_after = sanitized_sources.pop().unwrap_or_default();
+    let env_after = sanitized_sources.pop().unwrap_or_default();
+    let addopts_after = sanitized_sources.pop().unwrap_or_default();
 
+    if cmd_after != cmd_pytest_args {
+        pytest_cmd = with_pytest_cmd_extra_args(&pytest_cmd, cmd_after.clone());
+        if matches!(dynamic_dispatch, DynamicDispatch::Enabled(_)) {
+            dynamic_dispatch = resolve_dynamic_dispatch(SchedulerMode::Dynamic, &plan, &pytest_cmd);
+        }
+    }
+    let pytest_addopts_env = if env_addopts_raw.is_some() && env_after != env_addopts_args {
+        Some(join_ini_args(&env_after))
+    } else {
+        None
+    };
+
+    let preparse_sources = [
+        env_after.as_slice(),
+        cmd_after.as_slice(),
+        forwarded_after.as_slice(),
+    ];
+    let mut shard_extra_args = build_pytest_config_pin_args(
+        &opts.root,
+        tests.iter().map(|t| t.key.as_str()),
+        &combined_overrides,
+        selected_root_config.as_deref(),
+        &preparse_sources,
+        &addopts_after,
+    );
+    shard_extra_args.extend(forwarded_after);
+    if addopts_after != effective_addopts {
+        shard_extra_args.push("-o".to_string());
+        shard_extra_args.push(format!("addopts={}", join_ini_args(&addopts_after)));
+    }
+    if coverage.is_some() {
+        shard_extra_args.push("--cov-report=".to_string());
+    }
+
+    let extra_flag_sources = collect_extra_pytest_flag_sources(
+        &opts.root,
+        opts.cached_pyproject.as_deref(),
+        &opts.extra_pytest_args,
+        &pytest_cmd,
+        env_addopts_raw.as_deref(),
+    );
+    let fail_fast = flag_sources_match(&extra_flag_sources, &shard_extra_args, has_fail_fast_flag);
+    let record_timings = opts.use_cache
+        && !flag_sources_match(
+            &extra_flag_sources,
+            &shard_extra_args,
+            has_partial_run_flags,
+        );
+
+    let explicit_files: Vec<String> = opts
+        .search_paths
+        .iter()
+        .filter(|p| p.is_file())
+        .map(|p| match relative_to_root(&opts.root, p) {
+            Some(rel) => opts.root.join(rel.as_ref()),
+            None => p.clone(),
+        })
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
     let config = RunConfig {
         root: opts.root.clone(),
         pytest_cmd,
@@ -203,13 +287,15 @@ fn run() -> Result<ExitCode, String> {
         } else {
             SchedulerMode::Static
         },
+        explicit_files,
+        pytest_addopts_env,
     };
 
     let verbose = opts.verbose;
-    let total_workers = plan.parallel_buckets.len() + usize::from(!plan.gui_files.is_empty());
+    let total_workers = plan.parallel_buckets.len() + usize::from(plan.has_gui_lane());
     let (total_units, unit_kind) = if dynamic_enabled {
         (
-            plan.work_units.len() + usize::from(!plan.gui_files.is_empty()),
+            plan.work_units.len() + usize::from(plan.has_gui_lane()),
             UnitKind::Units,
         )
     } else {
@@ -262,143 +348,123 @@ fn run() -> Result<ExitCode, String> {
     Ok(ExitCode::from(summary.outcome.exit_code()))
 }
 
-fn format_scheduler_description(
-    selection: &SchedulerSelection,
-    fallback_reason: Option<&str>,
-) -> String {
-    match fallback_reason {
-        Some(reason) if selection.reason == "explicit" || selection.reason.is_empty() => {
-            format!("static (fallback from dynamic: {reason})")
-        }
-        Some(reason) => {
-            format!(
-                "static (fallback from dynamic: {reason}; {})",
-                selection.reason
-            )
-        }
-        None => selection.describe(),
+/// Pin pytest's config-file/rootdir selection on worker invocations.
+///
+/// Workers receive explicit test file targets, so without pinning pytest may walk up
+/// from each target and pick a nested config (e.g. `tests/pytest.ini`) or an ancestor
+/// config instead of the root config that fast-pytest parsed. When no root config exists,
+/// only force pytest's no-config mode if explicit targets would otherwise discover a
+/// foreign config.
+fn build_pytest_config_pin_args<'a>(
+    root: &Path,
+    tests: impl IntoIterator<Item = &'a str>,
+    combined_overrides: &PytestOverrides,
+    selected_root_config: Option<&str>,
+    preparse_sources: &[&[String]],
+    configured_addopts: &[String],
+) -> Vec<String> {
+    if combined_overrides.config_file.is_some() {
+        return Vec::new();
     }
-}
-
-fn format_plan_summary(
-    file_count: usize,
-    plan: &ExecutionPlan,
-    dynamic_enabled: bool,
-    plan_ms: f64,
-) -> String {
-    let split_note = if plan.split_files > 0 {
-        format!(
-            " ({} split into {} tests)",
-            plan.split_files, plan.split_test_count
-        )
-    } else {
-        String::new()
-    };
-    let parallel_note = if plan.parallel_buckets.is_empty() && !plan.gui_files.is_empty() {
-        format!("into 1 gui lane ({} file(s))", plan.gui_files.len())
-    } else if dynamic_enabled {
-        format!("across {} dynamic worker(s)", plan.parallel_buckets.len())
-    } else {
-        format!("into {} parallel shard(s)", plan.parallel_buckets.len())
-    };
-    let gui_note = if !plan.parallel_buckets.is_empty() && !plan.gui_files.is_empty() {
-        format!(" + 1 gui lane ({} file(s))", plan.gui_files.len())
-    } else {
-        String::new()
-    };
-    let serial_note = if plan.serial_files.is_empty() {
-        String::new()
-    } else {
-        format!(" + {} serial file(s)", plan.serial_files.len())
-    };
-    format!(
-        "fast-pytest: planned {file_count} test file(s){split_note} {parallel_note}{gui_note}{serial_note} in {plan_ms:.1} ms"
-    )
-}
-
-fn format_plan_details(plan: &ExecutionPlan, dynamic_enabled: bool) -> String {
-    use std::fmt::Write as _;
-
-    let mut out = String::new();
-    if dynamic_enabled {
-        let unit_label = if plan.work_units.iter().any(|u| u.target.contains("::")) {
-            "items"
+    if let Some(filename) = selected_root_config {
+        return vec![
+            "-c".to_string(),
+            root.join(filename).to_string_lossy().into_owned(),
+        ];
+    }
+    if !explicit_targets_would_discover_foreign_config(root, tests) {
+        return Vec::new();
+    }
+    let mut args = vec![
+        "-c".to_string(),
+        if cfg!(windows) {
+            "NUL".to_string()
         } else {
-            "files"
-        };
-        let _ = writeln!(
-            out,
-            "  work queue ({} {unit_label} across {} dynamic workers, LPT order; pulled at runtime):",
-            plan.work_units.len(),
-            plan.parallel_buckets.len()
-        );
-        for unit in &plan.work_units {
-            let _ = writeln!(
-                out,
-                "    - {} (est {:.2}s, affinity: {})",
-                unit.target,
-                unit.estimated_secs,
-                unit.affinity_summary()
-            );
-        }
-    } else {
-        for b in &plan.parallel_buckets {
-            let unit_label = if b.files.iter().any(|f| f.contains("::")) {
-                "items"
-            } else {
-                "files"
-            };
-            let import_note = if b.import_overhead_secs >= 0.01 {
-                format!(" + {:.2}s imports", b.import_overhead_secs)
-            } else {
-                String::new()
-            };
-            let _ = writeln!(
-                out,
-                "  shard-{} ({} {unit_label}, est {:.2}s{import_note}, affinity: {}):",
-                b.id,
-                b.files.len(),
-                b.estimated_secs,
-                b.affinity_groups.join(", ")
-            );
-            for f in &b.files {
-                let _ = writeln!(out, "    - {f}");
+            "/dev/null".to_string()
+        },
+    ];
+    let rootdir_override = last_pytest_long_option_value(preparse_sources, "--rootdir");
+    if rootdir_override.is_none() {
+        args.push(format!("--rootdir={}", root.display()));
+    }
+    let has_confcutdir_override = preparse_sources_use_option(preparse_sources, "--confcutdir")
+        || last_pytest_long_option_value(&[configured_addopts], "--confcutdir").is_some();
+    if !has_confcutdir_override {
+        let confcutdir = rootdir_override
+            .as_deref()
+            .map(str::to_owned)
+            .unwrap_or_else(|| root.to_string_lossy().into_owned());
+        args.push(format!("--confcutdir={confcutdir}"));
+    }
+    args
+}
+
+fn preparse_sources_use_option(sources: &[&[String]], long_name: &str) -> bool {
+    last_pytest_long_option_value(sources, long_name).is_some()
+}
+
+/// Return the last value for a long pytest option (`--name value` or `--name=value`)
+/// across the given argument sources in evaluation order.
+fn last_pytest_long_option_value(sources: &[&[String]], long_name: &str) -> Option<String> {
+    let mut value = None;
+    for args in sources {
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
+            let s = arg.as_str();
+            if s == "--" {
+                break;
+            }
+            if s == "-o" || s == "--override-ini" {
+                iter.next();
+                continue;
+            }
+            if s == long_name {
+                if let Some(next) = iter.next() {
+                    value = Some(next.clone());
+                }
+                continue;
+            }
+            if let Some(rest) = s.strip_prefix(long_name).and_then(|r| r.strip_prefix('=')) {
+                value = Some(rest.to_string());
+                continue;
+            }
+            if scan_pytest_short_flags(s).consumes_next {
+                iter.next();
             }
         }
     }
-    if !plan.gui_files.is_empty() {
-        let _ = writeln!(out, "  gui ({} files):", plan.gui_files.len());
-        for f in &plan.gui_files {
-            let _ = writeln!(out, "    - {f}");
-        }
-    }
-    if !plan.serial_files.is_empty() {
-        let _ = writeln!(out, "  serial ({} files):", plan.serial_files.len());
-        for f in &plan.serial_files {
-            let _ = writeln!(out, "    - {f}");
-        }
-    }
-    out
+    value
 }
 
-fn print_shard_result(sr: &ShardResult, verbose: bool) {
-    println!(
-        "[{}] {} ({:.2}s)",
-        sr.outcome.shard_label(),
-        sr.label,
-        sr.elapsed.as_secs_f64()
-    );
-    if sr.outcome.is_failure() || verbose {
-        if !sr.stdout.trim().is_empty() {
-            println!("{}", sr.stdout.trim_end());
-        }
-        if !sr.stderr.trim().is_empty() {
-            eprintln!("{}", sr.stderr.trim_end());
-        }
-    } else if let Some(last_line) = sr.stdout.lines().rev().find(|l| !l.trim().is_empty()) {
-        println!("  {}", last_line.trim());
+fn collect_extra_pytest_flag_sources(
+    root: &Path,
+    cached_pyproject: Option<&str>,
+    forwarded: &[String],
+    pytest_cmd: &PytestCmd,
+    env_addopts: Option<&str>,
+) -> Vec<Vec<String>> {
+    let mut sources = vec![forwarded.to_vec()];
+    let cmd_args = pytest_cmd_extra_args(pytest_cmd);
+    if !cmd_args.is_empty() {
+        sources.push(cmd_args);
     }
-    let _ = io::stdout().flush();
+    let overrides = PytestOverrides::from_cli_args(forwarded);
+    let cfg = load_pytest_config_with_overrides(root, cached_pyproject, &overrides);
+    if !cfg.addopts.is_empty() {
+        sources.push(cfg.addopts);
+    }
+    if let Some(raw) = env_addopts.map(str::trim).filter(|s| !s.is_empty()) {
+        sources.push(split_ini_args(raw));
+    }
+    sources
+}
+
+fn flag_sources_match(
+    sources: &[Vec<String>],
+    shard_extra_args: &[String],
+    predicate: fn(&[String]) -> bool,
+) -> bool {
+    sources.iter().any(|args| predicate(args)) || predicate(shard_extra_args)
 }
 
 fn find_venv_pytest(venv_dir: &Path) -> Option<PathBuf> {
@@ -468,460 +534,14 @@ fn detect_pytest_cmd(root: &Path) -> PytestCmd {
     PytestCmd::new("pytest", Vec::new())
 }
 
-fn resolve_path(path: &Path, base: &Path) -> PathBuf {
-    let joined = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        base.join(path)
-    };
-    let mut normalized = PathBuf::new();
-    for comp in joined.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if matches!(
-                    normalized.components().next_back(),
-                    Some(Component::Normal(_))
-                ) {
-                    normalized.pop();
-                }
-            }
-            other => normalized.push(other),
-        }
-    }
-    normalized
-}
-
-fn resolve_root(raw: &Path, cwd: &Path) -> Result<PathBuf, String> {
-    let resolved = resolve_path(raw, cwd);
-    if !resolved.is_dir() {
-        return Err(format!(
-            "root path does not exist or is not a directory: {}",
-            resolved.display()
-        ));
-    }
-    Ok(resolved)
-}
-
-fn parse_args() -> Result<Option<CliOptions>, String> {
-    let cwd = env::current_dir().map_err(|e| format!("failed to get cwd: {e}"))?;
-    parse_args_from(env::args().skip(1), &cwd)
-}
-
-fn parse_args_from<I>(args: I, cwd: &Path) -> Result<Option<CliOptions>, String>
-where
-    I: IntoIterator<Item = String>,
-{
-    let mut args = args.into_iter();
-    let mut raw_root = cwd.to_path_buf();
-    let mut search_paths = Vec::new();
-    let mut cli_jobs: Option<usize> = None;
-    let mut changed = false;
-    let mut base_ref = None;
-    let mut cli_serial_patterns = Vec::new();
-    let mut cli_pytest_cmd = None;
-    let mut cache_file_override: Option<PathBuf> = None;
-    let mut cli_no_cache = false;
-    let mut cli_no_split = false;
-    let mut cli_split_threshold: Option<f64> = None;
-    let mut cli_scheduler: Option<SchedulerMode> = None;
-    let mut junit_output_override: Option<PathBuf> = None;
-    let mut dry_run = false;
-    let mut verbose = false;
-    let mut extra_pytest_args = Vec::new();
-
-    while let Some(arg) = args.next() {
-        if arg == "--" {
-            extra_pytest_args.extend(args);
-            break;
-        }
-        if let Some(raw) = arg.strip_prefix("-j").filter(|r| !r.is_empty()) {
-            let val = raw.strip_prefix('=').unwrap_or(raw);
-            cli_jobs = Some(parse_jobs_value(val)?);
-            continue;
-        }
-
-        let (flag, inline_val) = if arg.starts_with("--") {
-            match arg.split_once('=') {
-                Some((f, v)) => (f, Some(v)),
-                None => (arg.as_str(), None),
-            }
-        } else {
-            (arg.as_str(), None)
-        };
-
-        match flag {
-            "-h" | "--help" if inline_val.is_none() => {
-                print_help();
-                return Ok(None);
-            }
-            "-V" | "--version" if inline_val.is_none() => {
-                println!("{}", version_string());
-                return Ok(None);
-            }
-            "-j" | "--jobs" => {
-                let val = take_flag_value("--jobs", inline_val, &mut args)?;
-                cli_jobs = Some(parse_jobs_value(&val)?);
-            }
-            "--root" => {
-                let val = take_flag_value("--root", inline_val, &mut args)?;
-                raw_root = PathBuf::from(val);
-            }
-            "--changed" if inline_val.is_none() => {
-                changed = true;
-            }
-            "--base" => {
-                let val = take_flag_value("--base", inline_val, &mut args)?;
-                changed::validate_base_ref(&val)?;
-                base_ref = Some(val);
-                changed = true;
-            }
-            "--serial-pattern" => {
-                let val = take_flag_value("--serial-pattern", inline_val, &mut args)?;
-                cli_serial_patterns.push(val);
-            }
-            "--pytest" => {
-                let val = take_flag_value("--pytest", inline_val, &mut args)?;
-                cli_pytest_cmd = Some(parse_pytest_cmd(&val)?);
-            }
-            "--cache-file" => {
-                let val = take_flag_value("--cache-file", inline_val, &mut args)?;
-                cache_file_override = Some(PathBuf::from(val));
-            }
-            "--no-cache" if inline_val.is_none() => {
-                cli_no_cache = true;
-            }
-            "--no-split" if inline_val.is_none() => {
-                cli_no_split = true;
-            }
-            "--split-threshold" => {
-                let val = take_flag_value("--split-threshold", inline_val, &mut args)?;
-                cli_split_threshold = Some(parse_split_threshold(&val)?);
-            }
-            "--scheduler" => {
-                let val = take_flag_value("--scheduler", inline_val, &mut args)?;
-                cli_scheduler = Some(parse_scheduler_mode(&val)?);
-            }
-            "--static" if inline_val.is_none() => {
-                cli_scheduler = Some(SchedulerMode::Static);
-            }
-            "--dynamic" if inline_val.is_none() => {
-                cli_scheduler = Some(SchedulerMode::Dynamic);
-            }
-            "--junitxml" | "--junit-xml" => {
-                let val = take_flag_value(flag, inline_val, &mut args)?;
-                junit_output_override = Some(PathBuf::from(val));
-            }
-            "--dry-run" if inline_val.is_none() => {
-                dry_run = true;
-            }
-            "-v" | "--verbose" if inline_val.is_none() => {
-                verbose = true;
-            }
-            _ if arg.starts_with('-') => {
-                return Err(format!(
-                    "unknown option '{arg}' (pass extra pytest flags after `--`)"
-                ));
-            }
-            _ => {
-                search_paths.push(PathBuf::from(arg));
-            }
-        }
-    }
-
-    let root = resolve_root(&raw_root, cwd)?;
-    let (project_cfg, cached_pyproject) = load_fast_pytest_config_with_source(&root)?;
-
-    let explicit_jobs = cli_jobs
-        .map(|j| (j, JobsSource::Cli))
-        .or_else(|| project_cfg.jobs.map(|j| (j, JobsSource::Config)));
-
-    let mut serial_patterns = project_cfg.serial_patterns;
-    serial_patterns.extend(cli_serial_patterns);
-
-    let pytest_cmd = match cli_pytest_cmd {
-        Some(cmd) => Some(cmd),
-        None => match project_cfg.pytest {
-            Some(raw) => Some(parse_pytest_cmd(&raw)?),
-            None => None,
-        },
-    };
-
-    let cache_file = match cache_file_override {
-        Some(path) => resolve_path(&path, cwd),
-        None => match project_cfg.cache_file {
-            Some(cfg_path) => resolve_path(Path::new(&cfg_path), &root),
-            None => root.join(".fast-pytest-cache.json"),
-        },
-    };
-
-    let use_cache = if cli_no_cache {
-        false
-    } else {
-        !project_cfg.no_cache.unwrap_or(false)
-    };
-
-    let junit_output = match junit_output_override {
-        Some(path) => Some(resolve_path(&path, cwd)),
-        None => project_cfg
-            .junitxml
-            .map(|cfg_path| resolve_path(Path::new(&cfg_path), &root)),
-    };
-
-    let split_options = SplitOptions {
-        enabled: if cli_no_split {
-            false
-        } else {
-            project_cfg.split_outliers.unwrap_or(true)
-        },
-        threshold: cli_split_threshold
-            .or(project_cfg.split_threshold)
-            .unwrap_or(DEFAULT_SPLIT_THRESHOLD),
-    };
-
-    let scheduler = cli_scheduler.or(project_cfg.scheduler).unwrap_or_default();
-
-    Ok(Some(CliOptions {
-        root,
-        search_paths,
-        explicit_jobs,
-        changed,
-        base_ref,
-        serial_patterns,
-        pytest_cmd,
-        cache_file,
-        use_cache,
-        junit_output,
-        split_options,
-        scheduler,
-        dry_run,
-        verbose,
-        extra_pytest_args,
-        cached_pyproject,
-    }))
-}
-
-fn take_flag_value<I>(flag: &str, inline_val: Option<&str>, args: &mut I) -> Result<String, String>
-where
-    I: Iterator<Item = String>,
-{
-    let val = match inline_val {
-        Some(v) => v.to_string(),
-        None => args
-            .next()
-            .ok_or_else(|| format!("missing value for {flag}"))?,
-    };
-    if val.trim().is_empty() {
-        return Err(format!("missing value for {flag}"));
-    }
-    Ok(val)
-}
-
-fn parse_jobs_value(val: &str) -> Result<usize, String> {
-    let jobs = val
-        .parse::<usize>()
-        .map_err(|_| format!("invalid --jobs value: {val}"))?;
-    if jobs == 0 {
-        return Err("--jobs must be at least 1".to_string());
-    }
-    Ok(jobs)
-}
-
-fn parse_split_threshold(val: &str) -> Result<f64, String> {
-    let threshold = val
-        .parse::<f64>()
-        .map_err(|_| format!("invalid --split-threshold value: {val}"))?;
-    if !threshold.is_finite() || threshold < 1.0 {
-        return Err("--split-threshold must be >= 1.0".to_string());
-    }
-    Ok(threshold)
-}
-
-fn parse_scheduler_mode(val: &str) -> Result<SchedulerMode, String> {
-    SchedulerMode::parse(val).ok_or_else(|| {
-        format!("invalid --scheduler value: {val} (expected \"auto\", \"dynamic\", or \"static\")")
-    })
-}
-
-fn parse_pytest_cmd(raw: &str) -> Result<PytestCmd, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("--pytest command cannot be empty".to_string());
-    }
-    // If the entire value points to an existing executable (e.g. a path containing spaces),
-    // use it directly without splitting.
-    if Path::new(trimmed).is_file() {
-        return Ok(PytestCmd::new(trimmed, Vec::new()));
-    }
-
-    let parts = split_command_line(trimmed)?;
-    let mut iter = parts.into_iter();
-    let Some(program) = iter.next() else {
-        return Err("--pytest command cannot be empty".to_string());
-    };
-    Ok(PytestCmd::new(program, iter.collect()))
-}
-
-fn split_command_line(input: &str) -> Result<Vec<String>, String> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut in_token = false;
-    let mut quote: Option<char> = None;
-    let mut chars = input.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        match quote {
-            Some(q) => {
-                if ch == '\\' && q == '"' && matches!(chars.peek(), Some('"' | '\\')) {
-                    if let Some(escaped) = chars.next() {
-                        current.push(escaped);
-                    }
-                } else if ch == q {
-                    quote = None;
-                } else {
-                    current.push(ch);
-                }
-            }
-            None => match ch {
-                '"' | '\'' => {
-                    quote = Some(ch);
-                    in_token = true;
-                }
-                c if c.is_whitespace() => {
-                    if in_token {
-                        tokens.push(std::mem::take(&mut current));
-                        in_token = false;
-                    }
-                }
-                c => {
-                    current.push(c);
-                    in_token = true;
-                }
-            },
-        }
-    }
-
-    if quote.is_some() {
-        return Err("unclosed quote in --pytest command".to_string());
-    }
-    if in_token {
-        tokens.push(current);
-    }
-
-    Ok(tokens)
-}
-
-fn version_string() -> &'static str {
-    concat!("fast-pytest ", env!("CARGO_PKG_VERSION"))
-}
-
-fn print_help() {
-    println!(
-        "\
-fast-pytest - Smart parallel pytest runner (import-affinity + LPT bucketing)
-
-USAGE:
-  fast-pytest [OPTIONS] [PATHS...] [-- <PYTEST_ARGS>...]
-
-OPTIONS:
-  -j, --jobs <N>             Number of parallel pytest workers (default: auto-tuned from cache)
-      --root <DIR>           Project root directory (default: current directory)
-      --changed              Only run tests affected by uncommitted Git changes
-      --base <REF>           Implies --changed; also include changes since <REF>...HEAD
-      --serial-pattern <PAT> Glob pattern for tests that must run serially (repeatable)
-      --pytest <CMD>         Override pytest command (e.g. \"python -m pytest\" or \"uv run pytest\")
-      --cache-file <PATH>    Path to timing cache JSON (default: <root>/.fast-pytest-cache.json)
-      --no-cache             Disable reading/writing the timing cache
-      --no-split             Disable splitting slow outlier files into individual test node IDs
-      --split-threshold <F>  Outlier multiplier over target shard time to trigger splitting (default: 1.25)
-      --scheduler <MODE>     Parallel scheduling mode: auto (default), dynamic, or static
-      --static               Force classic static pre-assigned shards (alias for --scheduler static)
-      --dynamic              Force dynamic work-stealing workers (alias for --scheduler dynamic)
-      --junitxml <PATH>      Write a merged JUnit XML report across all shards
-      --dry-run              Print planned shards and exit without running pytest
-  -v, --verbose              Show full shard output even on passing shards
-  -V, --version              Show version information and exit
-  -h, --help                 Show this help message
-
-NOTES:
-  - Project defaults can be configured under [tool.fast-pytest] in pyproject.toml
-    (jobs, serial_patterns, cache_file, no_cache, junitxml, pytest, split_outliers, split_threshold, scheduler).
-  - Tests decorated with @pytest.mark.serial or matching --serial-pattern run in a dedicated
-    serial lane after parallel shards, preventing file-lock collisions (e.g. shared Excel files).
-  - Passing --cov after `--` isolates COVERAGE_FILE per shard and combines coverage at the end.
-  - Passing -x / --exitfirst / --maxfail=1 after `--` cancels sibling shards on first failure.
-  - Each worker receives PYTEST_SHARD_ID and PYTEST_SHARD_COUNT environment variables."
-    );
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::fs;
 
-    fn make_temp_dir() -> crate::process::TempDir {
-        crate::process::TempDir::create().expect("create test temp dir")
-    }
+    use super::*;
 
-    #[test]
-    fn resolve_path_should_absolutize_and_normalize_dot_segments() {
-        let base = if cfg!(windows) {
-            PathBuf::from(r"D:\workspace\repo\sub")
-        } else {
-            PathBuf::from("/workspace/repo/sub")
-        };
-
-        let resolved = resolve_path(Path::new("../backend/./tests/.."), &base);
-        let expected = if cfg!(windows) {
-            PathBuf::from(r"D:\workspace\repo\backend")
-        } else {
-            PathBuf::from("/workspace/repo/backend")
-        };
-        assert_eq!(resolved, expected);
-        assert!(resolved.is_absolute());
-        assert!(!resolved.to_string_lossy().starts_with(r"\\?\"));
-    }
-
-    #[test]
-    fn parse_args_from_should_normalize_relative_root_and_cache_file() {
-        let tmp = make_temp_dir();
-        let backend = tmp.path().join("backend");
-        fs::create_dir_all(&backend).unwrap();
-
-        let opts = parse_args_from(
-            [
-                "--root".to_string(),
-                "./backend".to_string(),
-                "--cache-file".to_string(),
-                "backend/.custom-cache.json".to_string(),
-            ],
-            tmp.path(),
-        )
-        .unwrap()
-        .expect("expected CliOptions");
-
-        assert!(opts.root.is_absolute());
-        assert_eq!(opts.root, resolve_path(Path::new("backend"), tmp.path()));
-        assert!(opts.cache_file.is_absolute());
-        assert_eq!(
-            opts.cache_file.strip_prefix(&opts.root).unwrap(),
-            Path::new(".custom-cache.json")
-        );
-    }
-
-    #[test]
-    fn parse_args_from_should_reject_missing_root_directory() {
-        let tmp = make_temp_dir();
-        let err = parse_args_from(
-            ["--root".to_string(), "does-not-exist".to_string()],
-            tmp.path(),
-        )
-        .expect_err("expected error for missing --root");
-
-        assert!(
-            err.contains("root path does not exist or is not a directory"),
-            "unexpected error: {err}"
-        );
+    fn make_temp_dir() -> process::TempDir {
+        process::TempDir::create().expect("create test temp dir")
     }
 
     #[test]
@@ -936,7 +556,7 @@ mod tests {
         fs::create_dir_all(venv_pytest.parent().unwrap()).unwrap();
         fs::write(&venv_pytest, "").unwrap();
 
-        let opts = parse_args_from(["--root".to_string(), "backend".to_string()], tmp.path())
+        let opts = cli::parse_args_from(["--root".to_string(), "backend".to_string()], tmp.path())
             .unwrap()
             .expect("expected CliOptions");
         let cmd = detect_pytest_cmd(&opts.root);
@@ -946,323 +566,153 @@ mod tests {
     }
 
     #[test]
-    fn parse_pytest_cmd_should_support_quoted_paths_with_spaces_and_direct_file_paths() {
-        let cmd = parse_pytest_cmd(r#""C:\Program Files\Python312\python.exe" -m pytest"#)
-            .expect("parse quoted Windows path");
-        assert_eq!(
-            cmd.program,
-            PathBuf::from(r"C:\Program Files\Python312\python.exe")
-        );
-        assert_eq!(cmd.args, vec!["-m", "pytest"]);
-
-        let single =
-            parse_pytest_cmd("'/opt/my python/bin/python' -m pytest").expect("parse single quotes");
-        assert_eq!(single.program, PathBuf::from("/opt/my python/bin/python"));
-        assert_eq!(single.args, vec!["-m", "pytest"]);
-
-        let tmp = make_temp_dir();
-        let spaced_dir = tmp.path().join("Program Files").join("Python");
-        fs::create_dir_all(&spaced_dir).unwrap();
-        let exe = spaced_dir.join("pytest.exe");
-        fs::write(&exe, "").unwrap();
-        let direct =
-            parse_pytest_cmd(&exe.to_string_lossy()).expect("parse existing unquoted file path");
-        assert_eq!(direct.program, exe);
-        assert!(direct.args.is_empty());
-    }
-
-    #[test]
-    fn parse_args_from_should_support_equals_and_compact_jobs_syntax() {
-        let tmp = make_temp_dir();
-        let backend = tmp.path().join("backend");
-        fs::create_dir_all(&backend).unwrap();
-
-        let opts = parse_args_from(
-            [
-                "--jobs=6".to_string(),
-                "--root=backend".to_string(),
-                "--base=main".to_string(),
-                "--serial-pattern=*excel*".to_string(),
-                "--cache-file=custom.json".to_string(),
-                "--pytest=python -m pytest".to_string(),
-            ],
-            tmp.path(),
-        )
-        .unwrap()
-        .expect("expected CliOptions");
-
-        assert_eq!(opts.explicit_jobs, Some((6, JobsSource::Cli)));
-        assert_eq!(opts.root, resolve_path(Path::new("backend"), tmp.path()));
-        assert!(opts.changed);
-        assert_eq!(opts.base_ref.as_deref(), Some("main"));
-        assert_eq!(opts.serial_patterns, vec!["*excel*".to_string()]);
-        assert_eq!(
-            opts.cache_file,
-            resolve_path(Path::new("custom.json"), tmp.path())
-        );
-        let cmd = opts.pytest_cmd.expect("expected pytest_cmd");
-        assert_eq!(cmd.program, PathBuf::from("python"));
-        assert_eq!(cmd.args, vec!["-m", "pytest"]);
-
-        let compact = parse_args_from(["-j3".to_string()], tmp.path())
-            .unwrap()
-            .expect("expected CliOptions for -j3");
-        assert_eq!(compact.explicit_jobs, Some((3, JobsSource::Cli)));
-
-        for empty_flag in [
-            "--root=",
-            "--base=",
-            "--serial-pattern=",
-            "--cache-file=",
-            "--pytest=",
-            "--jobs=",
-            "-j=",
-        ] {
-            let err = parse_args_from([empty_flag.to_string()], tmp.path())
-                .expect_err(&format!("expected error for {empty_flag}"));
-            assert!(
-                err.contains("missing value") || err.contains("invalid --jobs"),
-                "unexpected error for {empty_flag}: {err}"
-            );
-        }
-        let err = parse_args_from(["--base=--output=/tmp/pwn".to_string()], tmp.path())
-            .expect_err("expected leading-dash --base error");
-        assert!(
-            err.contains("must not start with '-'"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
     fn empty_discovery_exit_code_should_be_5_outside_changed_mode_and_0_in_changed_mode() {
         assert_eq!(empty_discovery_exit_code(false), ExitCode::from(5));
         assert_eq!(empty_discovery_exit_code(true), ExitCode::SUCCESS);
     }
 
     #[test]
-    fn parse_args_from_should_apply_pyproject_config_and_allow_cli_overrides() {
+    fn collect_extra_pytest_flag_sources_should_include_pytest_cmd_addopts_and_env() {
         let tmp = make_temp_dir();
-        let proj = tmp.path().join("proj");
-        fs::create_dir_all(&proj).unwrap();
+        let root = tmp.path();
         fs::write(
-            proj.join("pyproject.toml"),
-            r#"
-[tool.fast-pytest]
-jobs = 3
-serial_patterns = ["*excel*"]
-cache_file = ".cache/timings.json"
-no_cache = false
-junitxml = "reports/junit.xml"
-pytest = "python -m pytest"
-"#,
+            root.join("pyproject.toml"),
+            "[tool.pytest.ini_options]\naddopts = [\"-k\", \"from_config\"]\n",
         )
         .unwrap();
-
-        // 1. Defaults come from [tool.fast-pytest].
-        let opts = parse_args_from(["--root".to_string(), "proj".to_string()], tmp.path())
-            .unwrap()
-            .expect("expected CliOptions");
-        assert_eq!(opts.explicit_jobs, Some((3, JobsSource::Config)));
-        assert_eq!(opts.serial_patterns, vec!["*excel*"]);
-        assert_eq!(
-            opts.cache_file,
-            resolve_path(Path::new("proj/.cache/timings.json"), tmp.path())
-        );
-        assert!(opts.use_cache);
-        assert_eq!(
-            opts.junit_output,
-            Some(resolve_path(
-                Path::new("proj/reports/junit.xml"),
-                tmp.path()
-            ))
-        );
-        let cmd = opts.pytest_cmd.expect("expected pytest_cmd from config");
-        assert_eq!(cmd.program, PathBuf::from("python"));
-        assert_eq!(cmd.args, vec!["-m", "pytest"]);
-
-        // 2. CLI flags override scalar config options and append serial patterns.
-        let opts2 = parse_args_from(
-            [
-                "--root=proj".to_string(),
-                "-j5".to_string(),
-                "--serial-pattern=tests/db/*".to_string(),
-                "--no-cache".to_string(),
-                "--junitxml=custom.xml".to_string(),
+        let forwarded = vec!["--deselect=test_b.py::test_two".to_string()];
+        let pytest_cmd = PytestCmd::new(
+            "python",
+            vec![
+                "-m".to_string(),
+                "pytest".to_string(),
+                "-x".to_string(),
+                "--markers".to_string(),
             ],
-            tmp.path(),
-        )
-        .unwrap()
-        .expect("expected overridden CliOptions");
-        assert_eq!(opts2.explicit_jobs, Some((5, JobsSource::Cli)));
-        assert_eq!(opts2.serial_patterns, vec!["*excel*", "tests/db/*"]);
-        assert!(!opts2.use_cache);
+        );
+
+        let sources = collect_extra_pytest_flag_sources(
+            root,
+            None,
+            &forwarded,
+            &pytest_cmd,
+            Some("-m smoke --lf"),
+        );
+
+        assert!(sources.iter().any(|s| s == &forwarded));
+        assert!(sources
+            .iter()
+            .any(|s| s == &vec!["-x".to_string(), "--markers".to_string()]));
+        assert!(sources
+            .iter()
+            .any(|s| s == &vec!["-k".to_string(), "from_config".to_string()]));
+        assert!(sources
+            .iter()
+            .any(|s| s == &vec!["-m".to_string(), "smoke".to_string(), "--lf".to_string()]));
+        assert!(flag_sources_match(&sources, &[], has_partial_run_flags));
+        assert!(flag_sources_match(&sources, &[], has_fail_fast_flag));
+    }
+
+    #[test]
+    fn build_pytest_config_pin_args_should_pin_root_config_and_isolate_foreign_configs() {
+        let tmp = make_temp_dir();
+        let root = tmp.path();
+        let no_sources: [&[String]; 0] = [];
+        let default_overrides = PytestOverrides::default();
+        let tests = ["tests/test_a.py"];
+
+        let pinned = build_pytest_config_pin_args(
+            root,
+            tests,
+            &default_overrides,
+            Some("pytest.ini"),
+            &no_sources,
+            &[],
+        );
         assert_eq!(
-            opts2.junit_output,
-            Some(resolve_path(Path::new("custom.xml"), tmp.path()))
+            pinned,
+            vec![
+                "-c".to_string(),
+                root.join("pytest.ini").to_string_lossy().into_owned()
+            ]
+        );
+
+        let explicit_config = PytestOverrides {
+            config_file: Some("custom.ini".to_string()),
+            ..Default::default()
+        };
+        assert!(build_pytest_config_pin_args(
+            root,
+            tests,
+            &explicit_config,
+            Some("pytest.ini"),
+            &no_sources,
+            &[]
+        )
+        .is_empty());
+
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(root.join("tests").join("pytest.ini"), "[pytest]\n").unwrap();
+
+        let pinned =
+            build_pytest_config_pin_args(root, tests, &default_overrides, None, &no_sources, &[]);
+        let no_config = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        assert_eq!(pinned[0], "-c");
+        assert_eq!(pinned[1], no_config);
+        assert!(pinned.contains(&format!("--rootdir={}", root.display())));
+        assert!(pinned.contains(&format!("--confcutdir={}", root.display())));
+
+        let rootdir_args = vec!["--rootdir".to_string(), "custom-root".to_string()];
+        let sources = [rootdir_args.as_slice()];
+        let pinned =
+            build_pytest_config_pin_args(root, tests, &default_overrides, None, &sources, &[]);
+        assert!(!pinned.iter().any(|arg| arg.starts_with("--rootdir")));
+        assert!(pinned.contains(&"--confcutdir=custom-root".to_string()));
+
+        let addopts = vec!["--confcutdir".to_string(), "from-addopts".to_string()];
+        let pinned = build_pytest_config_pin_args(
+            root,
+            tests,
+            &default_overrides,
+            None,
+            &no_sources,
+            &addopts,
+        );
+        assert!(!pinned.iter().any(|arg| arg.starts_with("--confcutdir")));
+    }
+
+    #[test]
+    fn last_pytest_long_option_value_should_ignore_override_ini_values() {
+        let args = vec![
+            "-o".to_string(),
+            "--rootdir=not-an-option".to_string(),
+            "--rootdir=first".to_string(),
+            "--rootdir".to_string(),
+            "second".to_string(),
+        ];
+        let sources = [args.as_slice()];
+        assert_eq!(
+            last_pytest_long_option_value(&sources, "--rootdir").as_deref(),
+            Some("second")
         );
     }
 
     #[test]
-    fn parse_args_from_should_handle_version_flags() {
+    fn collect_extra_pytest_flag_sources_should_compose_forwarded_cli_overrides() {
         let tmp = make_temp_dir();
-        assert!(parse_args_from(["-V".to_string()], tmp.path())
-            .unwrap()
-            .is_none());
-        assert!(parse_args_from(["--version".to_string()], tmp.path())
-            .unwrap()
-            .is_none());
-        assert_eq!(
-            version_string(),
-            format!("fast-pytest {}", env!("CARGO_PKG_VERSION"))
-        );
+        let root = tmp.path();
+        fs::write(root.join("pytest.ini"), "[pytest]\naddopts = -q\n").unwrap();
+        let forwarded = vec!["-o".to_string(), "addopts=--cache-show -q".to_string()];
+        let pytest_cmd = PytestCmd::new("pytest", Vec::new());
 
-        let err = parse_args_from(["--version=1".to_string()], tmp.path())
-            .expect_err("expected error for --version=1");
-        assert!(err.contains("unknown option"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn parse_args_from_should_parse_scheduler_flags_and_config_override() {
-        let tmp = make_temp_dir();
-        let proj = tmp.path().join("proj");
-        fs::create_dir_all(&proj).unwrap();
-        fs::write(
-            proj.join("pyproject.toml"),
-            "[tool.fast-pytest]\nscheduler = \"static\"\n",
-        )
-        .unwrap();
-
-        let from_cfg = parse_args_from(["--root=proj".to_string()], tmp.path())
-            .unwrap()
-            .expect("opts from config");
-        assert_eq!(from_cfg.scheduler, SchedulerMode::Static);
-
-        let cli_override = parse_args_from(
-            ["--root=proj".to_string(), "--scheduler=dynamic".to_string()],
-            tmp.path(),
-        )
-        .unwrap()
-        .expect("opts overridden to dynamic");
-        assert_eq!(cli_override.scheduler, SchedulerMode::Dynamic);
-
-        let static_alias = parse_args_from(["--static".to_string()], tmp.path())
-            .unwrap()
-            .expect("opts with --static");
-        assert_eq!(static_alias.scheduler, SchedulerMode::Static);
-
-        let err = parse_args_from(["--scheduler=invalid".to_string()], tmp.path())
-            .expect_err("expected error for invalid --scheduler");
+        let sources = collect_extra_pytest_flag_sources(root, None, &forwarded, &pytest_cmd, None);
         assert!(
-            err.contains("invalid --scheduler"),
-            "unexpected error: {err}"
+            flag_sources_match(&sources, &[], has_partial_run_flags),
+            "forwarded -o addopts override should mark run as partial: {sources:?}"
         );
-    }
-
-    fn make_sample_plan() -> ExecutionPlan {
-        ExecutionPlan {
-            parallel_buckets: vec![
-                planner::Bucket {
-                    id: 0,
-                    files: vec!["tests/test_a.py".to_string()],
-                    estimated_secs: 2.0,
-                    import_overhead_secs: 0.0,
-                    affinity_groups: vec!["pandas".to_string()],
-                },
-                planner::Bucket {
-                    id: 1,
-                    files: vec!["tests/test_b.py".to_string(), "tests/test_c.py".to_string()],
-                    estimated_secs: 1.5,
-                    import_overhead_secs: 0.0,
-                    affinity_groups: vec!["pure-unit".to_string()],
-                },
-            ],
-            work_units: vec![
-                planner::WorkUnit {
-                    target: "tests/test_a.py".to_string(),
-                    estimated_secs: 2.0,
-                    affinity_imports: std::sync::Arc::from(["pandas".to_string()]),
-                    conftest_dir: String::new(),
-                },
-                planner::WorkUnit {
-                    target: "tests/test_b.py".to_string(),
-                    estimated_secs: 1.0,
-                    affinity_imports: std::sync::Arc::from([]),
-                    conftest_dir: "tests".to_string(),
-                },
-                planner::WorkUnit {
-                    target: "tests/test_c.py".to_string(),
-                    estimated_secs: 0.5,
-                    affinity_imports: std::sync::Arc::from([]),
-                    conftest_dir: String::new(),
-                },
-            ],
-            gui_files: Vec::new(),
-            serial_files: vec!["tests/test_serial.py".to_string()],
-            serial_affinity_imports: Vec::new(),
-            split_files: 0,
-            split_test_count: 0,
-            has_cold_estimates: false,
-        }
-    }
-
-    #[test]
-    fn format_scheduler_description_should_include_fallback_and_auto_reason() {
-        let explicit_dyn = SchedulerSelection {
-            mode: SchedulerMode::Dynamic,
-            reason: "explicit".to_string(),
-        };
-        assert_eq!(
-            format_scheduler_description(&explicit_dyn, None),
-            "dynamic (explicit)"
-        );
-        assert_eq!(
-            format_scheduler_description(&explicit_dyn, Some("non-Python pytest command")),
-            "static (fallback from dynamic: non-Python pytest command)"
-        );
-
-        let auto_dyn = SchedulerSelection {
-            mode: SchedulerMode::Dynamic,
-            reason: "auto: 0/3 parallel files cached (<80%)".to_string(),
-        };
-        assert_eq!(
-            format_scheduler_description(&auto_dyn, Some("only 1 parallel worker")),
-            "static (fallback from dynamic: only 1 parallel worker; auto: 0/3 parallel files cached (<80%))"
-        );
-    }
-
-    #[test]
-    fn format_plan_summary_and_details_should_show_work_queue_in_dynamic_mode() {
-        let plan = make_sample_plan();
-        let summary = format_plan_summary(4, &plan, true, 1.2);
-        assert_eq!(
-            summary,
-            "fast-pytest: planned 4 test file(s) across 2 dynamic worker(s) + 1 serial file(s) in 1.2 ms"
-        );
-
-        let details = format_plan_details(&plan, true);
-        assert!(details.contains(
-            "work queue (3 files across 2 dynamic workers, LPT order; pulled at runtime):"
-        ));
-        assert!(details.contains("- tests/test_a.py (est 2.00s, affinity: pandas)"));
-        assert!(details.contains("- tests/test_b.py (est 1.00s, affinity: conftest:tests)"));
-        assert!(details.contains("- tests/test_c.py (est 0.50s, affinity: pure-unit)"));
-        assert!(details.contains("serial (1 files):"));
-        assert!(!details.contains("shard-0"));
-    }
-
-    #[test]
-    fn format_plan_summary_and_details_should_show_shards_in_static_mode() {
-        let plan = make_sample_plan();
-        let summary = format_plan_summary(4, &plan, false, 1.2);
-        assert_eq!(
-            summary,
-            "fast-pytest: planned 4 test file(s) into 2 parallel shard(s) + 1 serial file(s) in 1.2 ms"
-        );
-
-        let details = format_plan_details(&plan, false);
-        assert!(details.contains("shard-0 (1 files, est 2.00s, affinity: pandas):"));
-        assert!(details.contains("shard-1 (2 files, est 1.50s, affinity: pure-unit):"));
-        assert!(details.contains("serial (1 files):"));
-        assert!(!details.contains("work queue"));
+        let empty_cmd = PytestCmd::new("pytest", vec!["--cache-show=*".to_string()]);
+        let sources = collect_extra_pytest_flag_sources(root, None, &[], &empty_cmd, None);
+        assert!(flag_sources_match(&sources, &[], has_partial_run_flags));
+        assert!(!flag_sources_match(&sources, &[], has_fail_fast_flag));
     }
 }

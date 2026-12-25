@@ -302,6 +302,26 @@ def counts_signature(counts: dict[str, int] | None) -> tuple[int, ...] | None:
     return tuple(counts.get(k, 0) for k in _OUTCOME_ORDER)
 
 
+def normalize_counts_for_junit_comparison(
+    counts: dict[str, int] | None,
+) -> dict[str, int] | None:
+    """Normalize pytest stdout counts to match JUnit XML aggregate semantics.
+
+    Pytest reports xpassed tests as plain ``<testcase>`` elements with no
+    ``<skipped>`` child, so ``parse_junit_report`` counts them as passed, while
+    the stdout summary lists ``xpassed=N`` separately and excludes them from
+    ``passed``. Fold ``xpassed`` into ``passed`` and drop the slot so the two
+    representations compare equal.
+    """
+    if counts is None:
+        return None
+    normalized = {k: v for k, v in counts.items() if k != "xpassed"}
+    xpassed = counts.get("xpassed", 0)
+    if xpassed:
+        normalized["passed"] = normalized.get("passed", 0) + xpassed
+    return normalized
+
+
 def has_junitxml_flag(pytest_args: list[str]) -> bool:
     """Return True if the user already forwarded --junitxml / --junit-xml."""
     for arg in pytest_args:

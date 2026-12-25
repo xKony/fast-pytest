@@ -23,6 +23,7 @@ from .parity import (
     diff_junit_reports,
     format_parity_diff_summary,
     has_junitxml_flag,
+    normalize_counts_for_junit_comparison,
     parse_junit_report,
 )
 from .repo_setup import RepoSpec, clone_or_update_repo, ensure_venv
@@ -588,6 +589,29 @@ def _build_fast_pytest_cmd(
     return cmd
 
 
+def _build_dry_run_cmd(
+    binary: BinarySpec,
+    *,
+    jobs: int,
+    scheduler: str,
+    cache_file: Path,
+    serial_patterns: list[str],
+    pytest_args: list[str],
+) -> list[str]:
+    """Build the dry-run command using the same configuration as measured runs."""
+    cmd = _build_fast_pytest_cmd(
+        binary,
+        jobs=jobs,
+        scheduler=scheduler,
+        cache_file=cache_file,
+        serial_patterns=serial_patterns,
+        pytest_args=pytest_args,
+    )
+    cache_idx = cmd.index("--cache-file")
+    cmd.insert(cache_idx + 2, "--dry-run")
+    return cmd
+
+
 def _run_changed_smoke(
     binary: BinarySpec,
     repo_dir: Path,
@@ -705,12 +729,25 @@ def run_repo_benchmark(cfg: RunConfig) -> dict[str, Any]:
         proc_env = os.environ.copy()
         proc_env.update(cfg.env_overrides)
 
-    # Dry-run discovery report for each binary.
+    base_pytest_args = cfg.pytest_args or ["-q"]
+
+    # Dry-run discovery report for each binary. The report is keyed by binary
+    # label (backward-compatible rendering), so when multiple schedulers are
+    # configured the dry-run uses the first one.
     dry_runs: dict[str, Any] = {}
+    dry_scheduler = cfg.schedulers[0] if cfg.schedulers else "auto"
     for binary in cfg.binaries:
-        dry_cmd = [str(binary.path), "-j", str(cfg.jobs), "--dry-run"]
-        for pat in cfg.serial_patterns:
-            dry_cmd.extend(["--serial-pattern", pat])
+        dry_cache_file = (
+            cache_dir / f"{_safe_filename(binary.label)}_{dry_scheduler}.json"
+        )
+        dry_cmd = _build_dry_run_cmd(
+            binary,
+            jobs=cfg.jobs,
+            scheduler=dry_scheduler,
+            cache_file=dry_cache_file,
+            serial_patterns=cfg.serial_patterns,
+            pytest_args=base_pytest_args,
+        )
         proc = subprocess.run(
             dry_cmd,
             cwd=str(repo_dir),
@@ -728,7 +765,6 @@ def run_repo_benchmark(cfg: RunConfig) -> dict[str, Any]:
     steps: list[dict[str, Any]] = []
     baseline_step: dict[str, Any] | None = None
     if not cfg.dry_run_only:
-        base_pytest_args = cfg.pytest_args or ["-q"]
         junit_enabled = cfg.verify_junit and not has_junitxml_flag(base_pytest_args)
 
         # 1. Sequential pytest baseline
@@ -1030,7 +1066,11 @@ def _check_stdout_vs_junit(step: dict[str, Any], trials: list[dict[str, Any]]) -
         junit_counts = t.get("junit_counts")
         if stdout_counts is None or junit_counts is None:
             continue
-        if counts_signature(stdout_counts) != counts_signature(junit_counts):
+        # Pytest JUnit XML counts xpassed tests as passed while the stdout
+        # summary reports xpassed separately; normalize before comparing.
+        stdout_norm = normalize_counts_for_junit_comparison(stdout_counts)
+        junit_norm = normalize_counts_for_junit_comparison(junit_counts)
+        if counts_signature(stdout_norm) != counts_signature(junit_norm):
             step["stdout_summary_mismatch"] = True
             if "stdout_summary_diff" not in step:
                 step["stdout_summary_diff"] = {

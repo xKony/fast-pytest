@@ -4,21 +4,28 @@
 //! On non-TTY outputs (CI logs, pipes, test harnesses), all operations are fast no-ops so
 //! `stdout` and `stderr` remain completely clean and machine-parseable.
 
+mod platform;
+mod text;
+
 use std::collections::BTreeMap;
-use std::env;
 use std::fmt::Write as _;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+use platform::{
+    enable_ansi_mode, restore_console_mode, should_enable_progress, supports_unicode,
+    terminal_width,
+};
+use text::{display_width, shorten_target, truncate_to_width};
 
 use crate::reports::TestCounts;
 
 const UNICODE_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const ASCII_FRAMES: &[&str] = &["-", "\\", "|", "/"];
 const TICK_INTERVAL: Duration = Duration::from_millis(80);
-const DEFAULT_TERM_WIDTH: usize = 100;
 const SYNC_BEGIN: &str = "\x1b[?2026h";
 const SYNC_END: &str = "\x1b[?2026l";
 const HIDE_CURSOR: &str = "\x1b[?25l";
@@ -155,9 +162,11 @@ impl ProgressState {
     }
 
     fn worker_finish_task(&mut self, worker_id: &str, units_done: usize, final_counts: LiveCounts) {
+        if matches!(self.phase, Phase::Starting { .. }) {
+            self.phase = Phase::Running;
+        }
         self.active_workers.remove(worker_id);
-        self.completed_units = (self.completed_units + units_done)
-            .min(self.total_units.max(self.completed_units + units_done));
+        self.completed_units = (self.completed_units + units_done).min(self.total_units);
         self.completed_counts.add_assign(final_counts);
     }
 
@@ -238,25 +247,25 @@ impl ProgressState {
 
         let active_summary = format_active_targets(&self.active_workers);
         let mut line = prefix;
-        let suffix_len = suffix.chars().count();
-        let prefix_len = line.chars().count();
+        let suffix_len = display_width(&suffix);
+        let prefix_len = display_width(&line);
 
         if let Some(targets) = active_summary {
-            let sep_len = sep.chars().count();
+            let sep_len = display_width(sep);
             let remaining = width_budget.saturating_sub(prefix_len + sep_len + suffix_len);
             if remaining >= 8 {
                 line.push_str(sep);
-                line.push_str(&truncate_chars(&targets, remaining, ellipsis));
+                line.push_str(&truncate_to_width(&targets, remaining, ellipsis));
             }
         }
 
         let max_before_suffix = width_budget.saturating_sub(suffix_len);
-        if line.chars().count() > max_before_suffix {
-            line = truncate_chars(&line, max_before_suffix, ellipsis);
+        if display_width(&line) > max_before_suffix {
+            line = truncate_to_width(&line, max_before_suffix, ellipsis);
         }
         line.push_str(&suffix);
-        if line.chars().count() > width_budget {
-            line = truncate_chars(&line, width_budget, ellipsis);
+        if display_width(&line) > width_budget {
+            line = truncate_to_width(&line, width_budget, ellipsis);
         }
         line
     }
@@ -293,40 +302,6 @@ fn format_active_targets(active: &BTreeMap<String, ActiveWorker>) -> Option<Stri
     }
 }
 
-/// Strip leading directory components from a pytest target/nodeid so the filename and
-/// test function name stay visible in compact single-line status output.
-fn shorten_target(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let (file_part, rest) = match trimmed.split_once("::") {
-        Some((f, r)) => (f, Some(r)),
-        None => (trimmed, None),
-    };
-    let short_file = file_part
-        .rsplit(['/', '\\'])
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(file_part);
-    match rest {
-        Some(r) if !r.is_empty() => format!("{short_file}::{r}"),
-        _ => short_file.to_string(),
-    }
-}
-
-fn truncate_chars(s: &str, max_chars: usize, ellipsis: &str) -> String {
-    let count = s.chars().count();
-    if count <= max_chars {
-        return s.to_string();
-    }
-    let ell_len = ellipsis.chars().count();
-    if max_chars <= ell_len {
-        return ellipsis.chars().take(max_chars).collect();
-    }
-    let keep = max_chars - ell_len;
-    let mut out: String = s.chars().take(keep).collect();
-    out.push_str(ellipsis);
-    out
-}
-
 fn build_draw_frame(
     out: &mut String,
     line: &str,
@@ -346,7 +321,7 @@ fn build_draw_frame(
         out.push_str(CLEAR_TO_EOL);
         out.push_str(SYNC_END);
     } else {
-        let new_len = line.chars().count();
+        let new_len = display_width(line);
         let pad = last_rendered_len.saturating_sub(new_len);
         out.push('\r');
         out.push_str(line);
@@ -433,7 +408,7 @@ impl SharedInner {
         );
         let _ = err.write_all(self.frame_buf.as_bytes());
         let _ = err.flush();
-        self.last_rendered_len = line.chars().count();
+        self.last_rendered_len = display_width(&line);
         self.last_rendered = line;
         if hide_cursor {
             self.cursor_hidden = true;
@@ -620,203 +595,9 @@ impl Drop for ProgressReporter {
     }
 }
 
-fn should_enable_progress() -> bool {
-    if !io::stderr().is_terminal() {
-        return false;
-    }
-    if env::var("TERM")
-        .map(|t| t.eq_ignore_ascii_case("dumb"))
-        .unwrap_or(false)
-    {
-        return false;
-    }
-    true
-}
-
-#[cfg(windows)]
-fn supports_unicode() -> bool {
-    if env::var_os("WT_SESSION").is_some() {
-        return true;
-    }
-    extern "system" {
-        fn GetConsoleOutputCP() -> u32;
-    }
-    // 65001 is CP_UTF8.
-    unsafe { GetConsoleOutputCP() == 65001 }
-}
-
-#[cfg(not(windows))]
-fn supports_unicode() -> bool {
-    for var in ["LC_ALL", "LC_CTYPE", "LANG"] {
-        if let Ok(val) = env::var(var) {
-            if !val.is_empty() {
-                let lower = val.to_ascii_lowercase();
-                return lower.contains("utf-8") || lower.contains("utf8");
-            }
-        }
-    }
-    true
-}
-
-#[cfg(windows)]
-fn enable_ansi_mode() -> (bool, Option<u32>) {
-    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
-    const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
-
-    extern "system" {
-        fn GetStdHandle(n_std_handle: u32) -> isize;
-        fn GetConsoleMode(h_console_handle: isize, lp_mode: *mut u32) -> i32;
-        fn SetConsoleMode(h_console_handle: isize, dw_mode: u32) -> i32;
-    }
-
-    unsafe {
-        let handle = GetStdHandle(STD_ERROR_HANDLE);
-        if handle == 0 || handle == -1 {
-            return (false, None);
-        }
-        let mut mode: u32 = 0;
-        if GetConsoleMode(handle, &mut mode) == 0 {
-            let ansi = env::var_os("WT_SESSION").is_some()
-                || env::var("TERM")
-                    .map(|t| !t.eq_ignore_ascii_case("dumb"))
-                    .unwrap_or(false);
-            return (ansi, None);
-        }
-        if (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0 {
-            return (true, None);
-        }
-        if SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0 {
-            (true, Some(mode))
-        } else {
-            (false, None)
-        }
-    }
-}
-
-#[cfg(windows)]
-fn restore_console_mode(mode: u32) {
-    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
-
-    extern "system" {
-        fn GetStdHandle(n_std_handle: u32) -> isize;
-        fn SetConsoleMode(h_console_handle: isize, dw_mode: u32) -> i32;
-    }
-
-    unsafe {
-        let handle = GetStdHandle(STD_ERROR_HANDLE);
-        if handle != 0 && handle != -1 {
-            SetConsoleMode(handle, mode);
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn enable_ansi_mode() -> (bool, Option<u32>) {
-    (true, None)
-}
-
-#[cfg(not(windows))]
-fn restore_console_mode(_mode: u32) {}
-
-#[cfg(windows)]
-fn terminal_width() -> usize {
-    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
-
-    #[repr(C)]
-    struct Coord {
-        x: i16,
-        y: i16,
-    }
-
-    #[repr(C)]
-    struct SmallRect {
-        left: i16,
-        top: i16,
-        right: i16,
-        bottom: i16,
-    }
-
-    #[repr(C)]
-    struct ConsoleScreenBufferInfo {
-        size: Coord,
-        cursor_position: Coord,
-        attributes: u16,
-        window: SmallRect,
-        maximum_window_size: Coord,
-    }
-
-    extern "system" {
-        fn GetStdHandle(n_std_handle: u32) -> isize;
-        fn GetConsoleScreenBufferInfo(
-            h_console_output: isize,
-            lp_console_screen_buffer_info: *mut ConsoleScreenBufferInfo,
-        ) -> i32;
-    }
-
-    unsafe {
-        let handle = GetStdHandle(STD_ERROR_HANDLE);
-        if handle == 0 || handle == -1 {
-            return DEFAULT_TERM_WIDTH;
-        }
-        let mut info = std::mem::zeroed::<ConsoleScreenBufferInfo>();
-        if GetConsoleScreenBufferInfo(handle, &mut info) != 0 {
-            let cols = (info.window.right - info.window.left + 1).max(0) as usize;
-            if cols > 0 {
-                return cols;
-            }
-        }
-    }
-    DEFAULT_TERM_WIDTH
-}
-
-#[cfg(unix)]
-fn terminal_width() -> usize {
-    #[repr(C)]
-    struct WinSize {
-        ws_row: u16,
-        ws_col: u16,
-        ws_xpixel: u16,
-        ws_ypixel: u16,
-    }
-
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly"
-    ))]
-    const TIOCGWINSZ: u64 = 0x4008_7468;
-
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly"
-    )))]
-    const TIOCGWINSZ: u64 = 0x5413;
-
-    extern "C" {
-        fn ioctl(fd: i32, request: u64, ...) -> i32;
-    }
-
-    unsafe {
-        let mut ws = std::mem::zeroed::<WinSize>();
-        if ioctl(2, TIOCGWINSZ, &mut ws) == 0 && ws.ws_col > 0 {
-            return usize::from(ws.ws_col);
-        }
-    }
-    DEFAULT_TERM_WIDTH
-}
-
-#[cfg(not(any(windows, unix)))]
-fn terminal_width() -> usize {
-    DEFAULT_TERM_WIDTH
-}
-
 #[cfg(test)]
 mod tests {
+    use super::text::char_width;
     use super::*;
 
     #[test]
@@ -960,5 +741,71 @@ mod tests {
 
         build_clear_frame(&mut buf, 5, false, true);
         assert_eq!(buf, "\r     \r");
+    }
+
+    #[test]
+    fn worker_finish_task_should_clamp_completed_units_to_total() {
+        let mut state = ProgressState::new(2, 5, UnitKind::Units);
+        state.worker_finish_task("worker-0", 7, LiveCounts::default());
+        assert_eq!(state.completed_units, 5);
+
+        let line = state.render_line(0, Duration::from_secs(1), 100, false);
+        assert!(line.contains("[5/5]"), "line should clamp to total: {line}");
+        assert!(
+            !line.contains("[7/5]"),
+            "line must never exceed total: {line}"
+        );
+    }
+
+    #[test]
+    fn display_width_and_truncate_should_handle_wide_and_combining_chars() {
+        assert_eq!(char_width('a'), 1);
+        assert_eq!(char_width('中'), 2);
+        assert_eq!(char_width('😀'), 2);
+        assert_eq!(char_width('\u{0301}'), 0);
+        assert_eq!(display_width("a中e\u{0301}"), 4);
+
+        let truncated = truncate_to_width("中文测试中文", 7, "…");
+        assert!(display_width(&truncated) <= 7, "too wide: {truncated:?}");
+        assert!(truncated.ends_with('…'));
+        assert_eq!(truncated, "中文测…");
+
+        let narrow = truncate_to_width("中文", 3, "...");
+        assert!(display_width(&narrow) <= 3, "too wide: {narrow:?}");
+    }
+
+    #[test]
+    fn render_line_should_fit_display_width_with_wide_targets() {
+        let mut state = ProgressState::new(2, 5, UnitKind::Units);
+        state.worker_start_task(
+            "worker-0",
+            "tests/测试模块.py::测试类::test_很长的函数名称😀",
+        );
+        let line = state.render_line(0, Duration::from_secs(5), 40, true);
+        assert!(
+            display_width(&line) <= 40,
+            "line exceeded display width ({} > 40): {line}",
+            display_width(&line)
+        );
+    }
+
+    #[test]
+    fn shorten_target_should_strip_ansi_escapes_and_control_characters() {
+        let raw = "\x1b[31mtests/test_a.py\x1b[0m::test_\x07one\r\n";
+        let cleaned = shorten_target(raw);
+        assert_eq!(cleaned, "test_a.py::test_one");
+        assert!(!cleaned.chars().any(|c| c.is_control()), "{cleaned:?}");
+
+        let osc = "\x1b]8;;https://example.test\x07tests/test_b.py\x1b]8;;\x07::test_b";
+        assert_eq!(shorten_target(osc), "test_b.py::test_b");
+
+        let mut state = ProgressState::new(2, 5, UnitKind::Units);
+        state.worker_start_task("worker-0", raw);
+        let line = state.render_line(0, Duration::from_secs(1), 100, false);
+        assert!(!line.contains('\x1b'), "escape leaked into line: {line:?}");
+        assert!(
+            !line.chars().any(|c| c.is_control()),
+            "control leaked: {line:?}"
+        );
     }
 }

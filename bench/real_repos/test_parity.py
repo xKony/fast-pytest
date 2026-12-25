@@ -16,6 +16,7 @@ from real_repos.parity import (  # noqa: E402
     diff_junit_reports,
     format_parity_diff_summary,
     has_junitxml_flag,
+    normalize_counts_for_junit_comparison,
     parse_junit_report,
     render_parity_diff_markdown,
 )
@@ -241,6 +242,17 @@ class TestJunitParity(unittest.TestCase):
         self.assertTrue(baseline["count_match"])
         self.assertTrue(baseline["baseline_flaky"])
         self.assertEqual(baseline["parity_diff"]["mismatches"][0]["id"], "a::t2")
+
+    def test_normalize_counts_folds_xpassed_into_passed(self) -> None:
+        self.assertIsNone(normalize_counts_for_junit_comparison(None))
+        self.assertEqual(
+            normalize_counts_for_junit_comparison({"passed": 1, "xfailed": 1, "xpassed": 1}),
+            {"passed": 2, "xfailed": 1},
+        )
+        self.assertEqual(
+            normalize_counts_for_junit_comparison({"total": 3, "passed": 2, "xfailed": 1}),
+            {"total": 3, "passed": 2, "xfailed": 1},
+        )
 
     def test_has_junitxml_flag(self) -> None:
         self.assertTrue(has_junitxml_flag(["-q", "--junitxml=out.xml"]))

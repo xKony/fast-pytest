@@ -6,6 +6,41 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
+### Added
+- Process-tree peak/average memory and CPU usage metrics in benchmark scripts (`bench/run_bench.ps1`, `bench/run_excel_bench.ps1`, shared `bench/bench_telemetry.py`) (#64).
+
+### Changed
+- Extracted the embedded worker and coverage finalizer Python scripts into standalone `src/worker_script.py` and `src/coverage_finalize.py` files included via `include_str!`, added Python compile checks to CI, and deduplicated the flat JSON map parser (#80).
+
+### Fixed
+- Pinned pytest's root config selection on worker invocations (`-c <root config>`), and isolated explicit worker targets from nested or ancestor configs when no root config exists, preventing rootdir/classname drift such as nested `tests/pytest.ini` overriding the root config.
+- Isolated coverage and JUnit flags across config `addopts`, `PYTEST_ADDOPTS`, embedded `--pytest` arguments, and forwarded arguments; honored pytest-cov `--no-cov-on-fail`, `--cov-precision`, markdown reports, and configured data files; fixed coverage no-tests exit behavior, deselect-all `--cov-fail-under`, and dynamic `--cov-append` data handling (#77, #125, #153, #154, #155, #156).
+- Made JUnit XML scanning/merging XML-aware (CDATA, comments, quoted `>`), XML-unescaped durations and attributes, prevented test-printed summary lines from being parsed as pytest summaries, and retained aborted shard counts, JUnit suites, and coverage files (#147, #157, #158, #159).
+- Fixed conftest `collect_ignore` mutations/shadowing, conditional/glob ignores, ancestor conftest GUI imports, fixture scope detection, GUI toolkit detection (`gi`), aliased serial markers, split analyzer default test names, relative import resolution, and positional pytest node IDs (#79, #115, #122, #126, #128, #132, #136, #137, #139, #143).
+- Honored forwarded `-c` custom configs when pre-creating pytest cache directories and avoided stray `.pytest_cache` creation (#165).
+- Honored forwarded `--rootdir` overrides when pre-creating pytest cache directories so concurrent workers do not race on `pytest-cache-files-*` under a relocated rootdir.
+- Pinned macOS CI and release jobs to the `macos-15` runner label so jobs schedule reliably instead of staying queued/cancelled on `macos-latest`.
+- Skipped ignore filtering for explicit pytest targets, removed redundant `-u` worker flags, memoized `_split_nodeid`, clamped progress units, used display-width/ANSI-sanitized progress rendering, streamed dynamic worker results, bounded leaked-pipe drains, and hardened Windows Job Object attachment against races (#74, #152, #160, #161, #162, #163, #164).
+- Added deterministic changed module precedence, parallelized local-module resolution, cached the changed import graph, optimized data-file matching and planner/scheduler hot paths, and fixed single-unit planner auto-tuning (#108, #140, #141, #142, #148, #149, #150, #151).
+- Labeled non-GUI files folded into the GUI lane separately from detected GUI files in the plan summary (`1 gui lane (K gui + M non-gui file(s))`) and details (`gui lane (K gui + M non-gui file(s)):` with `(folded non-gui)` markers), instead of reporting all folded files as `gui` (#107).
+- Restricted GUI-lane folding to fully cached non-GUI test sets so uncached files keep parallel execution and outlier-splitting eligibility instead of being serialized behind the GUI lane on optimistic cold estimates (#146).
+- Collected partial-run, inspection, and fail-fast flags from `--pytest` arguments, configured `addopts` (including `-o addopts=...` overrides), and `PYTEST_ADDOPTS` before deciding timing-cache updates and fail-fast behavior, so partial runs no longer overwrite or prune cached timings (#144).
+- Treated pytest inspection/reporting flags (`--help`/`-h`, `--version`/`-V`, `--fixtures`/`--funcargs`, `--fixtures-per-test`, `--markers`, `--cache-show`) as non-executing runs so they do not mutate timing cache entries (#145).
+- Rejected missing option values when the next token looks like another option (e.g. `--serial-pattern --dry-run`), instead of swallowing it; inline `--flag=value` forms still accept leading-dash values (#114).
+- Rejected empty or whitespace-only `--pytest` program tokens during CLI parsing while preserving empty later arguments such as `python -c ""` (#117).
+- Reported `missing value for --junitxml` for forwarded `--junitxml`/`--junit-xml` arguments with missing, empty, or option-like values during CLI parsing instead of silently dropping them (#118).
+- Returned a clean CLI error instead of panicking on non-Unicode command-line arguments by parsing `env::args_os()` (#119).
+- Wrote an empty merged JUnit XML report (`tests="0"`) when discovery finds no tests (including clean `--changed` runs) so stale reports are overwritten, while skipping report writes on `--dry-run` (#113).
+- Resolved positional `PATHS` and CLI path options relative to the invocation working directory (matching `pytest`), keeping configuration paths root-relative (#116).
+- Terminated the full process tree on benchmark timeouts so sleeping grandchildren cannot hang a step past `--timeout` (#120).
+- Normalized xpassed counts before comparing stdout summaries against JUnit XML in benchmark parity checks, eliminating false `STDOUT_SUMMARY_MISMATCH` reports (#121).
+- Included `--cache-file`, scheduler, serial patterns, and forwarded pytest arguments in benchmark dry-run commands so dry-run reports match measured runs (#124).
+
+### Security
+- No security vulnerabilities fixed in this release.
+
 ## [0.2.6] - 2026-12-22
 
 ### Fixed
@@ -158,7 +193,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Security
 - Initial release; no security vulnerabilities fixed in this release.
 
-[Unreleased]: https://github.com/xKony/fast-pytest/compare/v0.2.6...HEAD
+[Unreleased]: https://github.com/xKony/fast-pytest/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/xKony/fast-pytest/compare/v0.2.6...v0.3.0
 [0.2.6]: https://github.com/xKony/fast-pytest/compare/v0.2.5...v0.2.6
 [0.2.5]: https://github.com/xKony/fast-pytest/compare/v0.2.4...v0.2.5
 [0.2.4]: https://github.com/xKony/fast-pytest/compare/v0.2.3...v0.2.4

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -12,10 +15,15 @@ _PKG_PARENT = Path(__file__).resolve().parent.parent
 if str(_PKG_PARENT) not in sys.path:
     sys.path.insert(0, str(_PKG_PARENT))
 
+from real_repos.env_info import run_monitored_subprocess  # noqa: E402
 from real_repos.orchestrator import _parse_env_pairs  # noqa: E402
+from real_repos.parity import normalize_counts_for_junit_comparison, parse_junit_report  # noqa: E402
 from real_repos.repo_setup import _detect_dependency_groups, resolve_dependency_groups  # noqa: E402
 from real_repos.report import compare_runs, render_markdown_report  # noqa: E402
 from real_repos.runner import (  # noqa: E402
+    BinarySpec,
+    _build_dry_run_cmd,
+    _build_fast_pytest_cmd,
     _evaluate_step_parity,
     _execute_step,
     _inspect_cache,
@@ -188,6 +196,190 @@ class TestTelemetryAndSetup(unittest.TestCase):
         self.assertIn("[B stdout!=junit]", cmp_out)
         self.assertIn("[NOT_WARM]", cmp_out)
         self.assertIn("[B crash]", cmp_out)
+
+    def test_stdout_vs_junit_xpassed_not_flagged(self) -> None:
+        junit_counts = {
+            "total": 3,
+            "passed": 2,
+            "failed": 0,
+            "errors": 0,
+            "skipped": 0,
+            "xfailed": 1,
+        }
+        stdout_counts = {"passed": 1, "xfailed": 1, "xpassed": 1}
+        trial = {
+            "counts": dict(junit_counts),
+            "stdout_counts": dict(stdout_counts),
+            "stdout_summary_line": "1 passed, 1 xfailed, 1 xpassed in 0.05s",
+            "junit_counts": dict(junit_counts),
+        }
+        step = {
+            "label": "fast-pytest[dev] -j 4 (auto, warm)",
+            "kind": "fast-pytest",
+            "exit_code": 0,
+            "wall_seconds": 0.05,
+            "counts": dict(junit_counts),
+            **{k: v for k, v in trial.items() if k != "counts"},
+            "_trials": [dict(trial)],
+        }
+        _evaluate_step_parity(step, None)
+        self.assertFalse(step.get("stdout_summary_mismatch", False))
+        self.assertNotIn("stdout_summary_diff", step)
+
+        # A genuine count mismatch must still be flagged after folding xpassed into passed.
+        bad_trial = {
+            "counts": dict(junit_counts),
+            "stdout_counts": {"passed": 1, "xpassed": 3},
+            "stdout_summary_line": "1 passed, 3 xpassed in 0.05s",
+            "junit_counts": dict(junit_counts),
+        }
+        bad_step = {
+            "label": "fast-pytest[dev] -j 4 (auto, warm)",
+            "kind": "fast-pytest",
+            "exit_code": 0,
+            "wall_seconds": 0.05,
+            "counts": dict(junit_counts),
+            **{k: v for k, v in bad_trial.items() if k != "counts"},
+            "_trials": [dict(bad_trial)],
+        }
+        _evaluate_step_parity(bad_step, None)
+        self.assertTrue(bad_step["stdout_summary_mismatch"])
+        self.assertEqual(
+            bad_step["stdout_summary_diff"]["stdout_counts"],
+            {"passed": 1, "xpassed": 3},
+        )
+
+    def test_real_pytest_xpassed_stdout_matches_junit(self) -> None:
+        if importlib.util.find_spec("pytest") is None:
+            self.skipTest("pytest not installed")
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "test_xp.py").write_text(
+                "import pytest\n\n"
+                "@pytest.mark.xfail\n"
+                "def test_xfail():\n"
+                "    assert False\n\n"
+                "@pytest.mark.xfail\n"
+                "def test_xpass():\n"
+                "    assert True\n\n"
+                "def test_ok():\n"
+                "    pass\n",
+                encoding="utf-8",
+            )
+            junit = d / "out.xml"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "pytest",
+                    "-q",
+                    "-p",
+                    "no:cacheprovider",
+                    "--junitxml",
+                    str(junit),
+                ],
+                cwd=str(d),
+                capture_output=True,
+                text=True,
+                timeout=60.0,
+                check=False,
+            )
+            parsed = parse_junit_report(junit) if junit.is_file() else None
+            if parsed is None:
+                self.fail(f"pytest produced no JUnit XML: {proc.stdout}\n{proc.stderr}")
+            stdout_counts, summary_line = _parse_counts_from_text(proc.stdout + "\n" + proc.stderr)
+            self.assertEqual(stdout_counts, {"passed": 1, "xfailed": 1, "xpassed": 1})
+            self.assertEqual(parsed["counts"]["passed"], 2)
+            self.assertEqual(parsed["counts"]["xfailed"], 1)
+            step = {
+                "label": "pytest smoke",
+                "kind": "fast-pytest",
+                "exit_code": proc.returncode,
+                "counts": dict(parsed["counts"]),
+                "stdout_counts": stdout_counts,
+                "stdout_summary_line": summary_line,
+                "junit_counts": dict(parsed["counts"]),
+                "_trials": [
+                    {
+                        "counts": dict(parsed["counts"]),
+                        "stdout_counts": stdout_counts,
+                        "stdout_summary_line": summary_line,
+                        "junit_counts": dict(parsed["counts"]),
+                    }
+                ],
+            }
+            _evaluate_step_parity(step, None)
+            self.assertFalse(step.get("stdout_summary_mismatch", False))
+
+    def test_timeout_kills_grandchild_holding_pipes(self) -> None:
+        grandchild = "import time; time.sleep(10)"
+        parent = (
+            "import subprocess, sys, time; "
+            "print('parent-start', flush=True); "
+            f"subprocess.Popen([sys.executable, '-c', {grandchild!r}]); "
+            "time.sleep(10)"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            t0 = time.perf_counter()
+            exit_code, stdout, _stderr, timed_out, _metrics = run_monitored_subprocess(
+                [sys.executable, "-c", parent],
+                cwd=Path(td),
+                timeout_secs=0.75,
+            )
+            elapsed = time.perf_counter() - t0
+        self.assertTrue(timed_out)
+        self.assertEqual(exit_code, -1)
+        self.assertIn("parent-start", stdout)
+        self.assertLess(elapsed, 4.0)
+
+    def test_build_dry_run_cmd_matches_measured_config(self) -> None:
+        binary = BinarySpec(label="fp dev", path=Path("/opt/bin/fast-pytest"))
+        cache_file = Path("/tmp/results/_caches/fp_dev_static.json")
+        pytest_args = ["-m", "not slow", "-o", "addopts="]
+        serial_patterns = ["tests/conftest.py", "tests/gui"]
+        dry_cmd = _build_dry_run_cmd(
+            binary,
+            jobs=6,
+            scheduler="static",
+            cache_file=cache_file,
+            serial_patterns=serial_patterns,
+            pytest_args=pytest_args,
+        )
+        self.assertEqual(dry_cmd[0], str(binary.path))
+        self.assertEqual(dry_cmd[dry_cmd.index("-j") + 1], "6")
+        self.assertEqual(dry_cmd[dry_cmd.index("--scheduler") + 1], "static")
+        self.assertIn("--cache-file", dry_cmd)
+        self.assertEqual(dry_cmd[dry_cmd.index("--cache-file") + 1], str(cache_file))
+        self.assertIn("--dry-run", dry_cmd)
+        serial_values = [
+            dry_cmd[i + 1] for i, tok in enumerate(dry_cmd) if tok == "--serial-pattern"
+        ]
+        self.assertEqual(serial_values, serial_patterns)
+        self.assertIn("--", dry_cmd)
+        self.assertEqual(dry_cmd[dry_cmd.index("--") + 1 :], pytest_args)
+        self.assertLess(dry_cmd.index("--dry-run"), dry_cmd.index("--"))
+
+        measured_cmd = _build_fast_pytest_cmd(
+            binary,
+            jobs=6,
+            scheduler="static",
+            cache_file=cache_file,
+            serial_patterns=serial_patterns,
+            pytest_args=pytest_args,
+        )
+        self.assertEqual([tok for tok in dry_cmd if tok != "--dry-run"], measured_cmd)
+
+        dry_no_args = _build_dry_run_cmd(
+            binary,
+            jobs=6,
+            scheduler="static",
+            cache_file=cache_file,
+            serial_patterns=[],
+            pytest_args=[],
+        )
+        self.assertIn("--dry-run", dry_no_args)
+        self.assertNotIn("--", dry_no_args)
+        self.assertNotIn("--serial-pattern", dry_no_args)
 
     def test_execute_step_env_override_and_not_warm_flag(self) -> None:
         with tempfile.TemporaryDirectory() as td:

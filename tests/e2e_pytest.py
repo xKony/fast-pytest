@@ -67,6 +67,27 @@ def write_file(path: Path, content: str) -> None:
     path.write_text(content, encoding="utf-8")
 
 
+def run_dry_plan(
+    binary: Path,
+    pytest_override: str,
+    repo: Path,
+    extra_args: list[str] | None = None,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    cmd = [str(binary), "--dry-run", "-v", "--no-cache", "--pytest", pytest_override]
+    if extra_args:
+        cmd += ["--", *extra_args]
+    return run_cmd(cmd, repo, env=env)
+
+
+def isolated_git_env() -> dict[str, str]:
+    env = os.environ.copy()
+    if os.name == "nt":
+        env["GIT_CONFIG_GLOBAL"] = "NUL"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    return env
+
+
 def setup_sample_repo(repo: Path) -> None:
     write_file(
         repo / "pyproject.toml",
@@ -161,6 +182,138 @@ def test_serial_lane_env():
     run_cmd(["git", "config", "user.name", "E2E"], repo)
     run_cmd(["git", "add", "."], repo)
     run_cmd(["git", "commit", "-q", "-m", "initial"], repo)
+
+
+def run_discovery_regression_checks(
+    binary: Path, pytest_override: str, tmp_dir: Path
+) -> None:
+    # #115: positional pytest node IDs are accepted and forwarded.
+    node_repo = tmp_dir / "discovery-node-id"
+    write_file(
+        node_repo / "tests" / "test_a.py",
+        "def test_ok():\n    assert True\n\ndef test_other():\n    assert False\n",
+    )
+    res_node = run_cmd(
+        [
+            str(binary),
+            "tests/test_a.py::test_ok",
+            "--dry-run",
+            "-v",
+            "--no-cache",
+            "--pytest",
+            pytest_override,
+        ],
+        node_repo,
+    )
+    assert "tests/test_a.py::test_ok" in res_node.stdout, res_node.stdout
+    assert "test_other" not in res_node.stdout, res_node.stdout
+    res_node_run = run_cmd(
+        [
+            str(binary),
+            "tests/test_a.py::test_ok",
+            "--no-cache",
+            "--pytest",
+            pytest_override,
+        ],
+        node_repo,
+    )
+    assert "PASSED (1 passed)" in res_node_run.stdout, res_node_run.stdout
+
+    # #128: function-local collect_ignore reassignment must not clear module list.
+    ignore_repo = tmp_dir / "discovery-collect-ignore-local"
+    write_file(
+        ignore_repo / "conftest.py",
+        "collect_ignore = ['tests/test_a.py']\ndef helper():\n    collect_ignore = ['local']\n",
+    )
+    write_file(
+        ignore_repo / "tests" / "test_a.py",
+        "def test_a():\n    assert False, 'ignored by collect_ignore'\n",
+    )
+    write_file(
+        ignore_repo / "tests" / "test_b.py",
+        "def test_b():\n    assert True\n",
+    )
+    res_ignore = run_cmd(
+        [str(binary), "--no-cache", "--pytest", pytest_override], ignore_repo
+    )
+    assert "PASSED (1 passed)" in res_ignore.stdout, res_ignore.stdout
+
+    # #132: GUI imports in ancestor conftest.py route tests to GUI lane.
+    conftest_gui_repo = tmp_dir / "discovery-conftest-gui"
+    write_file(
+        conftest_gui_repo / "tests" / "conftest.py",
+        "import pytest\nimport PySide6\n\n@pytest.fixture\ndef qapp():\n    return PySide6\n",
+    )
+    for name in ("test_a.py", "test_b.py"):
+        write_file(
+            conftest_gui_repo / "tests" / name,
+            "def test_uses_qapp(qapp):\n    assert qapp is not None\n",
+        )
+    live_env = os.environ.copy()
+    live_env["QT_QPA_PLATFORM"] = "xcb"
+    res_conftest_gui = run_cmd(
+        [str(binary), "-j", "4", "--dry-run", "-v", "--no-cache", "--pytest", pytest_override],
+        conftest_gui_repo,
+        env=live_env,
+    )
+    assert "grouped 2 GUI test file(s) (PySide6)" in res_conftest_gui.stdout, (
+        res_conftest_gui.stdout
+    )
+
+    # #165: forwarded -c custom.ini cache_dir is pre-created without stray .pytest_cache.
+    cache_repo = tmp_dir / "discovery-custom-config-cache"
+    write_file(
+        cache_repo / "custom.ini",
+        "[pytest]\ncache_dir = .customcache\n",
+    )
+    for name in ("test_a.py", "test_b.py"):
+        write_file(
+            cache_repo / name,
+            f"def test_{name[5]}():\n    assert True\n",
+        )
+    res_cache = run_cmd(
+        [
+            str(binary),
+            "-j",
+            "2",
+            "--no-cache",
+            "--pytest",
+            pytest_override,
+            "--",
+            "-c",
+            "custom.ini",
+        ],
+        cache_repo,
+    )
+    assert "PASSED (2 passed)" in res_cache.stdout, res_cache.stdout
+    assert (cache_repo / ".customcache").is_dir(), "configured cache dir missing"
+    assert not (cache_repo / ".pytest_cache").exists(), "stray .pytest_cache created"
+
+    # #79 item 4: positional path outside --root errors clearly.
+    outside_parent = tmp_dir / "discovery-outside-root"
+    outside_repo = outside_parent / "repo"
+    outside_file = outside_parent / "test_outside.py"
+    write_file(
+        outside_repo / "tests" / "test_in.py",
+        "def test_in():\n    assert True\n",
+    )
+    write_file(outside_file, "def test_outside():\n    assert True\n")
+    res_outside = run_cmd(
+        [
+            str(binary),
+            "--root",
+            str(outside_repo),
+            str(outside_file),
+            "--dry-run",
+            "--no-cache",
+            "--pytest",
+            pytest_override,
+        ],
+        outside_parent,
+        check=False,
+    )
+    assert res_outside.returncode == 2, (res_outside.returncode, res_outside.stderr)
+    assert "outside --root" in res_outside.stderr, res_outside.stderr
 
 
 def main() -> None:
@@ -906,7 +1059,7 @@ def test_popup_two():
         assert "QT_QPA_PLATFORM=offscreen" in res_gui_live_dry.stdout, (
             res_gui_live_dry.stdout
         )
-        assert "gui (2 files):" in res_gui_live_dry.stdout, res_gui_live_dry.stdout
+        assert "gui lane (2 file(s)):" in res_gui_live_dry.stdout, res_gui_live_dry.stdout
 
         res_gui_live = run_cmd(
             [
@@ -941,10 +1094,15 @@ def test_popup_two():
             env=live_env,
         )
         assert "split into" not in res_gui_live_warm.stdout, res_gui_live_warm.stdout
-        assert "into 1 gui lane (3 file(s))" in res_gui_live_warm.stdout, (
+        assert "into 1 gui lane (2 gui + 1 non-gui file(s))" in res_gui_live_warm.stdout, (
             res_gui_live_warm.stdout
         )
-        assert "gui (3 files):" in res_gui_live_warm.stdout, res_gui_live_warm.stdout
+        assert "gui lane (2 gui + 1 non-gui file(s)):" in res_gui_live_warm.stdout, (
+            res_gui_live_warm.stdout
+        )
+        assert "- tests/test_unit.py (folded non-gui)" in res_gui_live_warm.stdout, (
+            res_gui_live_warm.stdout
+        )
 
         # With QT_QPA_PLATFORM=offscreen, Qt files run in parallel and outlier splitting works.
         offscreen_env = os.environ.copy()
@@ -964,7 +1122,7 @@ def test_popup_two():
             env=offscreen_env,
         )
         assert "grouped" not in res_gui_offscreen.stdout, res_gui_offscreen.stdout
-        assert "gui (" not in res_gui_offscreen.stdout, res_gui_offscreen.stdout
+        assert "gui lane (" not in res_gui_offscreen.stdout, res_gui_offscreen.stdout
 
         print("[11/11] [tool.pytest], conftest collect_ignore, pytest 9 subtests, and worker newlines...")
         compat_repo = tmp_dir / "compat-repo"
@@ -1232,6 +1390,82 @@ collect_ignore_glob = ["test_glob_*.py"]
                 f"{flag} mutated timing cache: {cache_before} -> {cache_after}"
             )
 
+        # #144/#145: partial-run and inspection flags from all argument sources must
+        # not mutate or prune the timing cache.
+        partial_cache_repo = tmp_dir / "partial-cache-repo"
+        write_file(
+            partial_cache_repo / "tests" / "test_partial.py",
+            (
+                "import time\n\n"
+                "def test_one():\n    time.sleep(0.05)\n\n"
+                "def test_two():\n    assert True\n"
+            ),
+        )
+        run_cmd(
+            [str(binary), "-j", "1", "--pytest", pytest_override],
+            partial_cache_repo,
+        )
+        partial_cache_path = partial_cache_repo / ".fast-pytest-cache.json"
+        partial_cache_before = json.loads(
+            partial_cache_path.read_text(encoding="utf-8")
+        )
+        assert "tests/test_partial.py" in partial_cache_before
+        assert "tests/test_partial.py::test_two" in partial_cache_before, (
+            partial_cache_before
+        )
+
+        partial_env = os.environ.copy()
+        partial_env["PYTEST_ADDOPTS"] = "-k test_one"
+        res_partial_env = run_cmd(
+            [str(binary), "-j", "1", "--pytest", pytest_override],
+            partial_cache_repo,
+            env=partial_env,
+        )
+        assert "1 passed" in res_partial_env.stdout, res_partial_env.stdout
+        assert "1 deselected" in res_partial_env.stdout, res_partial_env.stdout
+        assert json.loads(partial_cache_path.read_text(encoding="utf-8")) == (
+            partial_cache_before
+        ), "PYTEST_ADDOPTS partial run mutated timing cache"
+
+        res_partial_cmd = run_cmd(
+            [
+                str(binary),
+                "-j",
+                "1",
+                "--pytest",
+                f'"{sys.executable}" -m pytest -k test_one',
+            ],
+            partial_cache_repo,
+        )
+        assert "1 passed" in res_partial_cmd.stdout, res_partial_cmd.stdout
+        assert json.loads(partial_cache_path.read_text(encoding="utf-8")) == (
+            partial_cache_before
+        ), "--pytest -k partial run mutated timing cache"
+
+        write_file(
+            partial_cache_repo / "pyproject.toml",
+            '[tool.pytest.ini_options]\naddopts = ["-k", "test_one"]\n',
+        )
+        res_partial_cfg = run_cmd(
+            [str(binary), "-j", "1", "--pytest", pytest_override],
+            partial_cache_repo,
+        )
+        assert "1 passed" in res_partial_cfg.stdout, res_partial_cfg.stdout
+        assert json.loads(partial_cache_path.read_text(encoding="utf-8")) == (
+            partial_cache_before
+        ), "configured addopts partial run mutated timing cache"
+        (partial_cache_repo / "pyproject.toml").unlink()
+
+        for flag in ("--help", "--fixtures", "--markers", "--cache-show"):
+            res_inspect = run_cmd(
+                [str(binary), "-j", "1", "--pytest", pytest_override, "--", flag],
+                partial_cache_repo,
+            )
+            assert res_inspect.returncode == 0, (flag, res_inspect.stdout)
+            assert json.loads(partial_cache_path.read_text(encoding="utf-8")) == (
+                partial_cache_before
+            ), f"{flag} mutated timing cache"
+
         # Verify Unicode test and class names split across shards (#92).
         utf8_split_repo = tmp_dir / "utf8-split-repo"
         write_file(
@@ -1360,9 +1594,1597 @@ collect_ignore_glob = ["test_glob_*.py"]
         assert "1 test file(s)" in res_wt_cli.stdout, res_wt_cli.stdout
         assert "test_wt_plain" not in res_wt_cli.stdout, res_wt_cli.stdout
 
+        # 12. Pytest config/discovery parity regressions (#129, #130, #127, #111,
+        #     #112, #110, #131).
+        print("Pytest config/discovery parity regressions (#129, #130, #127, #111, #112, #110, #131)...")
+
+        # #129: INI parsing edge cases (quoted value, colon delimiter, trailing
+        # comment on section header).
+        ini_cases = [
+            ("ini-quoted-testpaths", 'testpaths = "my tests"\n', "my tests/test_u.py"),
+            ("ini-colon-delimiter", "testpaths: unit\n", "unit/test_u.py"),
+            (
+                "ini-section-header-comment",
+                "testpaths = unit\n",
+                "unit/test_u.py",
+            ),
+        ]
+        for repo_name, body, expected in ini_cases:
+            ini_repo = tmp_dir / repo_name
+            header = (
+                "[pytest] # comment\n"
+                if repo_name == "ini-section-header-comment"
+                else "[pytest]\n"
+            )
+            write_file(ini_repo / "pytest.ini", header + body)
+            target_dir = expected.rsplit("/", 1)[0]
+            write_file(
+                ini_repo / target_dir / "test_u.py",
+                "def test_u():\n    assert True\n",
+            )
+            write_file(
+                ini_repo / "other" / "test_decoy.py",
+                "def test_decoy():\n    assert True\n",
+            )
+            res_ini = run_dry_plan(binary, pytest_override, ini_repo)
+            assert expected in res_ini.stdout, (repo_name, res_ini.stdout)
+            assert "other/test_decoy.py" not in res_ini.stdout, (repo_name, res_ini.stdout)
+
+        # #130: forwarded pytest config overrides after `--`.
+        fwd_c_repo = tmp_dir / "fwd-config-custom-ini"
+        write_file(fwd_c_repo / "custom.ini", "[pytest]\ntestpaths = unit\n")
+        write_file(fwd_c_repo / "unit" / "test_u.py", "def test_u():\n    assert True\n")
+        write_file(fwd_c_repo / "other" / "test_o.py", "def test_o():\n    assert False\n")
+        res_fwd_c = run_dry_plan(
+            binary, pytest_override, fwd_c_repo, ["-c", "custom.ini"]
+        )
+        assert "unit/test_u.py" in res_fwd_c.stdout, res_fwd_c.stdout
+        assert "other/test_o.py" not in res_fwd_c.stdout, res_fwd_c.stdout
+
+        fwd_o_repo = tmp_dir / "fwd-config-o-testpaths"
+        write_file(fwd_o_repo / "unit" / "test_u.py", "def test_u():\n    assert True\n")
+        write_file(
+            fwd_o_repo / "other" / "test_o.py",
+            "def test_o():\n    assert False, 'decoy should not run'\n",
+        )
+        res_fwd_o_dry = run_dry_plan(
+            binary, pytest_override, fwd_o_repo, ["-o", "testpaths=unit"]
+        )
+        assert "unit/test_u.py" in res_fwd_o_dry.stdout, res_fwd_o_dry.stdout
+        assert "other/test_o.py" not in res_fwd_o_dry.stdout, res_fwd_o_dry.stdout
+
+        res_fwd_o_run = run_cmd(
+            [
+                str(binary),
+                "-j",
+                "2",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+                "--",
+                "-o",
+                "testpaths=unit",
+            ],
+            fwd_o_repo,
+            check=False,
+        )
+        assert res_fwd_o_run.returncode == 0, (
+            res_fwd_o_run.returncode,
+            res_fwd_o_run.stdout,
+            res_fwd_o_run.stderr,
+        )
+        assert "PASSED (1 passed)" in res_fwd_o_run.stdout, res_fwd_o_run.stdout
+
+        # #127: python_files config/override and Windows case-insensitive matching.
+        pyfiles_repo = tmp_dir / "python-files-config"
+        write_file(pyfiles_repo / "pytest.ini", "[pytest]\npython_files = check_*.py\n")
+        write_file(pyfiles_repo / "check_x.py", "def test_check():\n    assert True\n")
+        write_file(pyfiles_repo / "test_y.py", "def test_should_not_collect():\n    assert True\n")
+        res_pyfiles = run_dry_plan(binary, pytest_override, pyfiles_repo)
+        assert "check_x.py" in res_pyfiles.stdout, res_pyfiles.stdout
+        assert "test_y.py" not in res_pyfiles.stdout, res_pyfiles.stdout
+
+        pyfiles_override_repo = tmp_dir / "python-files-override"
+        write_file(
+            pyfiles_override_repo / "spec_a.py",
+            "def test_spec():\n    assert True\n",
+        )
+        write_file(
+            pyfiles_override_repo / "test_fail.py",
+            "def test_decoy():\n    assert False, 'test_fail.py should be excluded by -o python_files'\n",
+        )
+        res_pyfiles_override = run_dry_plan(
+            binary,
+            pytest_override,
+            pyfiles_override_repo,
+            ["-o", "python_files=spec_*.py"],
+        )
+        assert "spec_a.py" in res_pyfiles_override.stdout, res_pyfiles_override.stdout
+        assert "test_fail.py" not in res_pyfiles_override.stdout, (
+            res_pyfiles_override.stdout
+        )
+        res_pyfiles_override_run = run_cmd(
+            [
+                str(binary),
+                "-j",
+                "2",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+                "--",
+                "-o",
+                "python_files=spec_*.py",
+            ],
+            pyfiles_override_repo,
+            check=False,
+        )
+        assert res_pyfiles_override_run.returncode == 0, (
+            res_pyfiles_override_run.returncode,
+            res_pyfiles_override_run.stdout,
+            res_pyfiles_override_run.stderr,
+        )
+        assert "PASSED (1 passed)" in res_pyfiles_override_run.stdout, (
+            res_pyfiles_override_run.stdout
+        )
+
+        if os.name == "nt":
+            case_repo = tmp_dir / "windows-case-insensitive-testname"
+            write_file(
+                case_repo / "tests" / "Test_Foo.py",
+                "def test_upper():\n    assert True\n",
+            )
+            res_case = run_dry_plan(binary, pytest_override, case_repo)
+            assert "Test_Foo.py" in res_case.stdout, res_case.stdout
+
+        # #111: pytest.ini beats pyproject.toml even when fast-pytest parses no
+        # keys from pytest.ini.
+        precedence_repo = tmp_dir / "config-precedence-pytestini"
+        write_file(precedence_repo / "pytest.ini", "[pytest]\naddopts = -q\n")
+        write_file(
+            precedence_repo / "pyproject.toml",
+            '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n',
+        )
+        write_file(precedence_repo / "tests" / "test_t.py", "def test_t():\n    assert True\n")
+        write_file(precedence_repo / "test_root.py", "def test_root():\n    assert True\n")
+        res_precedence = run_dry_plan(binary, pytest_override, precedence_repo)
+        assert "tests/test_t.py" in res_precedence.stdout, res_precedence.stdout
+        assert "test_root.py" in res_precedence.stdout, res_precedence.stdout
+
+        # #112: pytest 9 config filenames (pytest.toml and .pytest.ini).
+        toml_repo = tmp_dir / "pytest9-toml-config"
+        write_file(toml_repo / "pytest.toml", '[pytest]\ntestpaths = ["tests"]\n')
+        write_file(toml_repo / "tests" / "test_t.py", "def test_t():\n    assert True\n")
+        write_file(toml_repo / "test_root.py", "def test_root():\n    assert True\n")
+        res_toml = run_dry_plan(binary, pytest_override, toml_repo)
+        assert "tests/test_t.py" in res_toml.stdout, res_toml.stdout
+        assert "test_root.py" not in res_toml.stdout, res_toml.stdout
+
+        dot_ini_repo = tmp_dir / "pytest9-dot-ini-config"
+        write_file(dot_ini_repo / ".pytest.ini", "[pytest]\ntestpaths = tests\n")
+        write_file(dot_ini_repo / "tests" / "test_t.py", "def test_t():\n    assert True\n")
+        write_file(dot_ini_repo / "test_root.py", "def test_root():\n    assert True\n")
+        res_dot_ini = run_dry_plan(binary, pytest_override, dot_ini_repo)
+        assert "tests/test_t.py" in res_dot_ini.stdout, res_dot_ini.stdout
+        assert "test_root.py" not in res_dot_ini.stdout, res_dot_ini.stdout
+
+        changed_toml_repo = tmp_dir / "changed-pytest-toml-trigger"
+        write_file(
+            changed_toml_repo / "pytest.toml", '[pytest]\ntestpaths = ["tests"]\n'
+        )
+        write_file(
+            changed_toml_repo / "tests" / "test_t.py",
+            "def test_t():\n    assert True\n",
+        )
+        write_file(
+            changed_toml_repo / "test_root.py",
+            "def test_root():\n    assert True\n",
+        )
+        git_env = isolated_git_env()
+        run_cmd(["git", "init", "-q"], changed_toml_repo, env=git_env)
+        run_cmd(
+            ["git", "config", "user.email", "e2e@example.com"],
+            changed_toml_repo,
+            env=git_env,
+        )
+        run_cmd(
+            ["git", "config", "user.name", "E2E"],
+            changed_toml_repo,
+            env=git_env,
+        )
+        run_cmd(["git", "add", "."], changed_toml_repo, env=git_env)
+        run_cmd(
+            ["git", "commit", "-q", "-m", "initial"],
+            changed_toml_repo,
+            env=git_env,
+        )
+        write_file(
+            changed_toml_repo / "pytest.toml",
+            '# changed config marker\n[pytest]\ntestpaths = ["tests"]\n',
+        )
+        res_changed_toml = run_cmd(
+            [
+                str(binary),
+                "--changed",
+                "--dry-run",
+                "-v",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+            ],
+            changed_toml_repo,
+            env=git_env,
+        )
+        assert "no affected test files" not in res_changed_toml.stdout, (
+            res_changed_toml.stdout
+        )
+        assert "tests/test_t.py" in res_changed_toml.stdout, res_changed_toml.stdout
+
+        # #110: hardcoded IGNORED_DIRS no longer drops target/env; empty
+        # -o norecursedirs= discovers venv tests while still skipping any
+        # directory containing pyvenv.cfg.
+        ignored_dirs_repo = tmp_dir / "ignored-dirs-default"
+        write_file(
+            ignored_dirs_repo / "test_root.py",
+            "def test_root():\n    assert True\n",
+        )
+        write_file(
+            ignored_dirs_repo / "target" / "test_t.py",
+            "def test_t():\n    assert True\n",
+        )
+        write_file(
+            ignored_dirs_repo / "env" / "test_e.py",
+            "def test_e():\n    assert True\n",
+        )
+        res_ignored_default = run_dry_plan(binary, pytest_override, ignored_dirs_repo)
+        for expected in (
+            "test_root.py",
+            "target/test_t.py",
+            "env/test_e.py",
+        ):
+            assert expected in res_ignored_default.stdout, (
+                expected,
+                res_ignored_default.stdout,
+            )
+
+        venv_repo = tmp_dir / "ignored-dirs-venv-override"
+        write_file(venv_repo / "test_root.py", "def test_root():\n    assert True\n")
+        write_file(venv_repo / "venv" / "test_v.py", "def test_v():\n    assert True\n")
+        res_venv_default = run_dry_plan(binary, pytest_override, venv_repo)
+        assert "venv/test_v.py" not in res_venv_default.stdout, (
+            res_venv_default.stdout
+        )
+        res_venv_override = run_dry_plan(
+            binary, pytest_override, venv_repo, ["-o", "norecursedirs="]
+        )
+        assert "test_root.py" in res_venv_override.stdout, res_venv_override.stdout
+        assert "venv/test_v.py" in res_venv_override.stdout, res_venv_override.stdout
+
+        fakevenv_repo = tmp_dir / "ignored-dirs-fake-venv"
+        write_file(fakevenv_repo / "test_root.py", "def test_root():\n    assert True\n")
+        write_file(fakevenv_repo / "fakevenv" / "pyvenv.cfg", "home = /usr/bin\n")
+        write_file(
+            fakevenv_repo / "fakevenv" / "test_fake.py",
+            "def test_fake():\n    assert True\n",
+        )
+        res_fakevenv = run_dry_plan(
+            binary, pytest_override, fakevenv_repo, ["-o", "norecursedirs="]
+        )
+        assert "test_root.py" in res_fakevenv.stdout, res_fakevenv.stdout
+        assert "fakevenv/test_fake.py" not in res_fakevenv.stdout, (
+            res_fakevenv.stdout
+        )
+
+        # #131: fnmatch_ex semantics for norecursedirs (char class and path
+        # pattern anchored at root).
+        fnmatch_repo = tmp_dir / "norecursedirs-fnmatch-class"
+        write_file(
+            fnmatch_repo / "pytest.ini", "[pytest]\nnorecursedirs = env[12]\n"
+        )
+        for idx in (1, 2, 3):
+            write_file(
+                fnmatch_repo / f"env{idx}" / f"test_{idx}.py",
+                f"def test_{idx}():\n    assert True\n",
+            )
+        res_fnmatch = run_dry_plan(binary, pytest_override, fnmatch_repo)
+        assert "env3/test_3.py" in res_fnmatch.stdout, res_fnmatch.stdout
+        assert "env1/test_1.py" not in res_fnmatch.stdout, res_fnmatch.stdout
+        assert "env2/test_2.py" not in res_fnmatch.stdout, res_fnmatch.stdout
+
+        fnmatch_path_repo = tmp_dir / "norecursedirs-fnmatch-path"
+        write_file(
+            fnmatch_path_repo / "pytest.ini", "[pytest]\nnorecursedirs = tests/skip\n"
+        )
+        write_file(
+            fnmatch_path_repo / "tests" / "test_a.py",
+            "def test_a():\n    assert True\n",
+        )
+        write_file(
+            fnmatch_path_repo / "tests" / "skip" / "test_s.py",
+            "def test_s():\n    assert True\n",
+        )
+        res_fnmatch_path = run_dry_plan(binary, pytest_override, fnmatch_path_repo)
+        assert "tests/test_a.py" in res_fnmatch_path.stdout, res_fnmatch_path.stdout
+        assert "tests/skip/test_s.py" not in res_fnmatch_path.stdout, (
+            res_fnmatch_path.stdout
+        )
+
+        # #133: explicitly passed files are not filtered by collect_ignore, while
+        # explicitly passed directories still apply their own conftest ignores.
+        explicit_ig_repo = tmp_dir / "explicit-collect-ignore"
+        write_file(
+            explicit_ig_repo / "tests" / "conftest.py",
+            'collect_ignore = ["test_ig.py"]\n',
+        )
+        write_file(
+            explicit_ig_repo / "tests" / "test_ig.py",
+            "def test_ig():\n    assert True\n",
+        )
+        write_file(
+            explicit_ig_repo / "tests" / "test_ok.py",
+            "def test_ok():\n    assert True\n",
+        )
+        # Positional PATHS must come before `--`.
+        res_explicit_ig_file = run_cmd(
+            [
+                str(binary),
+                "--dry-run",
+                "-v",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+                "tests/test_ig.py",
+            ],
+            explicit_ig_repo,
+        )
+        assert "tests/test_ig.py" in res_explicit_ig_file.stdout, (
+            res_explicit_ig_file.stdout
+        )
+        res_explicit_ig_dir = run_cmd(
+            [
+                str(binary),
+                "--dry-run",
+                "-v",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+                "tests",
+            ],
+            explicit_ig_repo,
+        )
+        assert "tests/test_ok.py" in res_explicit_ig_dir.stdout, (
+            res_explicit_ig_dir.stdout
+        )
+        assert "tests/test_ig.py" not in res_explicit_ig_dir.stdout, (
+            res_explicit_ig_dir.stdout
+        )
+
+        # #134: collect_ignore entries with `..` must not leak into sibling subtrees.
+        dotdot_repo = tmp_dir / "collect-ignore-dotdot"
+        write_file(
+            dotdot_repo / "tests" / "conftest.py",
+            'collect_ignore = ["../other/test_x.py"]\n',
+        )
+        write_file(
+            dotdot_repo / "tests" / "test_a.py",
+            "def test_a():\n    assert True\n",
+        )
+        write_file(
+            dotdot_repo / "other" / "test_x.py",
+            "def test_x():\n    assert True\n",
+        )
+        res_dotdot = run_dry_plan(binary, pytest_override, dotdot_repo)
+        assert "tests/test_a.py" in res_dotdot.stdout, res_dotdot.stdout
+        assert "other/test_x.py" in res_dotdot.stdout, res_dotdot.stdout
+
+        # #123: --changed honors explicitly targeted files/dirs under norecursedirs.
+        changed_hidden_repo = tmp_dir / "changed-explicit-hidden"
+        write_file(
+            changed_hidden_repo / ".hidden" / "test_h.py",
+            "def test_h():\n    assert True\n",
+        )
+        write_file(
+            changed_hidden_repo / "test_root.py",
+            "def test_root():\n    assert True\n",
+        )
+        git_env = isolated_git_env()
+        run_cmd(["git", "init", "-q"], changed_hidden_repo, env=git_env)
+        run_cmd(
+            ["git", "config", "user.email", "e2e@example.com"],
+            changed_hidden_repo,
+            env=git_env,
+        )
+        run_cmd(
+            ["git", "config", "user.name", "E2E"],
+            changed_hidden_repo,
+            env=git_env,
+        )
+        run_cmd(["git", "add", "-f", "."], changed_hidden_repo, env=git_env)
+        run_cmd(
+            ["git", "commit", "-q", "-m", "initial"],
+            changed_hidden_repo,
+            env=git_env,
+        )
+        write_file(
+            changed_hidden_repo / ".hidden" / "test_h.py",
+            "def test_h():\n    assert True\n# changed\n",
+        )
+        res_changed_hidden = run_cmd(
+            [
+                str(binary),
+                "--changed",
+                ".hidden/test_h.py",
+                "--dry-run",
+                "-v",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+            ],
+            changed_hidden_repo,
+            env=git_env,
+        )
+        assert ".hidden/test_h.py" in res_changed_hidden.stdout, (
+            res_changed_hidden.stdout
+        )
+        write_file(
+            changed_hidden_repo / ".hidden" / "test_h.py",
+            "def test_h():\n    assert True\n# changed again\n",
+        )
+        res_changed_hidden_dir = run_cmd(
+            [
+                str(binary),
+                "--changed",
+                ".hidden",
+                "--dry-run",
+                "-v",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+            ],
+            changed_hidden_repo,
+            env=git_env,
+        )
+        assert ".hidden/test_h.py" in res_changed_hidden_dir.stdout, (
+            res_changed_hidden_dir.stdout
+        )
+
+        # 13. CLI argument parsing, path resolution, and empty-discovery JUnit
+        #     handling (#114, #117, #118, #113, #116).
+        print("CLI parsing, path resolution, and empty-discovery JUnit regressions...")
+        cli_repo = tmp_dir / "cli-args-repo"
+        write_file(
+            cli_repo / "tests" / "test_a.py",
+            "def test_a():\n    assert True\n",
+        )
+
+        # #114: missing option value must not swallow the next option token.
+        res_missing_val = run_cmd(
+            [
+                str(binary),
+                "--serial-pattern",
+                "--dry-run",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+            ],
+            cli_repo,
+            check=False,
+        )
+        assert res_missing_val.returncode == 2, (
+            res_missing_val.returncode,
+            res_missing_val.stdout,
+            res_missing_val.stderr,
+        )
+        assert "missing value for --serial-pattern" in res_missing_val.stderr, (
+            res_missing_val.stderr
+        )
+        assert "PASSED" not in res_missing_val.stdout, res_missing_val.stdout
+
+        # Inline leading-dash values remain accepted (validated downstream where relevant).
+        res_inline_dash = run_cmd(
+            [
+                str(binary),
+                "--serial-pattern=-weird",
+                "--dry-run",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+            ],
+            cli_repo,
+        )
+        assert "planned 1 test file(s)" in res_inline_dash.stdout, res_inline_dash.stdout
+        assert "tests/test_a.py" in res_inline_dash.stdout, res_inline_dash.stdout
+
+        # #117: empty quoted --pytest program fails during CLI parsing.
+        res_empty_prog = run_cmd(
+            [
+                str(binary),
+                "--pytest",
+                '""',
+                "--dry-run",
+                "--no-cache",
+            ],
+            cli_repo,
+            check=False,
+        )
+        assert res_empty_prog.returncode == 2, (
+            res_empty_prog.returncode,
+            res_empty_prog.stdout,
+            res_empty_prog.stderr,
+        )
+        assert "--pytest command cannot be empty" in res_empty_prog.stderr, (
+            res_empty_prog.stderr
+        )
+
+        # #118: forwarded --junitxml with missing/empty/option-like value is rejected
+        # before the dry-run early return.
+        for bad_junit_args in (
+            ["--junitxml"],
+            ["--junitxml", ""],
+            ["--junitxml", "--changed"],
+            ["--junit-xml"],
+        ):
+            res_bad_junit = run_cmd(
+                [str(binary), "--dry-run", "--", *bad_junit_args],
+                cli_repo,
+                check=False,
+            )
+            assert res_bad_junit.returncode == 2, (
+                bad_junit_args,
+                res_bad_junit.returncode,
+                res_bad_junit.stdout,
+                res_bad_junit.stderr,
+            )
+            assert "missing value for --junitxml" in res_bad_junit.stderr, (
+                bad_junit_args,
+                res_bad_junit.stderr,
+            )
+
+        # #113: stale JUnit XML is replaced with an empty merged report on empty discovery.
+        empty_proj = tmp_dir / "empty-discovery-junit-repo"
+        write_file(empty_proj / "README.txt", "no tests here\n")
+        stale_xml = empty_proj / "stale.xml"
+        write_file(stale_xml, "STALE\n")
+        res_empty_junit = run_cmd(
+            [
+                str(binary),
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+                "--junitxml",
+                "stale.xml",
+            ],
+            empty_proj,
+            check=False,
+        )
+        assert res_empty_junit.returncode == 5, (
+            res_empty_junit.returncode,
+            res_empty_junit.stdout,
+            res_empty_junit.stderr,
+        )
+        assert "no matching test files found" in res_empty_junit.stdout, (
+            res_empty_junit.stdout
+        )
+        assert str(stale_xml.read_text(encoding="utf-8")).startswith("<?xml"), (
+            stale_xml.read_text(encoding="utf-8")
+        )
+        stale_tree = ET.parse(stale_xml)
+        assert stale_tree.getroot().tag == "testsuites"
+        assert int(stale_tree.getroot().attrib["tests"]) == 0
+
+        # Forwarded -- --junitxml also overwrites stale report on empty discovery.
+        write_file(stale_xml, "STALE2\n")
+        res_empty_fwd_junit = run_cmd(
+            [
+                str(binary),
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+                "--",
+                "--junitxml",
+                "stale.xml",
+            ],
+            empty_proj,
+            check=False,
+        )
+        assert res_empty_fwd_junit.returncode == 5, (
+            res_empty_fwd_junit.returncode,
+            res_empty_fwd_junit.stdout,
+            res_empty_fwd_junit.stderr,
+        )
+        fwd_stale_tree = ET.parse(stale_xml)
+        assert int(fwd_stale_tree.getroot().attrib["tests"]) == 0
+
+        # --dry-run must never write reports, even when discovery is empty.
+        write_file(stale_xml, "STALE3\n")
+        res_empty_dry_junit = run_cmd(
+            [
+                str(binary),
+                "--dry-run",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+                "--junitxml",
+                "stale.xml",
+            ],
+            empty_proj,
+            check=False,
+        )
+        assert res_empty_dry_junit.returncode == 5, res_empty_dry_junit.returncode
+        assert stale_xml.read_text(encoding="utf-8") == "STALE3\n", (
+            stale_xml.read_text(encoding="utf-8")
+        )
+
+        # #113: --changed with no affected tests exits 0 and overwrites stale report.
+        changed_junit_repo = tmp_dir / "changed-empty-junit-repo"
+        write_file(
+            changed_junit_repo / "tests" / "test_only.py",
+            "def test_only():\n    assert True\n",
+        )
+        changed_stale_xml = changed_junit_repo / "stale.xml"
+        write_file(changed_stale_xml, "STALE\n")
+        git_env = isolated_git_env()
+        run_cmd(["git", "init", "-q"], changed_junit_repo, env=git_env)
+        run_cmd(
+            ["git", "config", "user.email", "e2e@example.com"],
+            changed_junit_repo,
+            env=git_env,
+        )
+        run_cmd(
+            ["git", "config", "user.name", "E2E"],
+            changed_junit_repo,
+            env=git_env,
+        )
+        run_cmd(["git", "add", "."], changed_junit_repo, env=git_env)
+        run_cmd(
+            ["git", "commit", "-q", "-m", "initial"],
+            changed_junit_repo,
+            env=git_env,
+        )
+        res_changed_junit = run_cmd(
+            [
+                str(binary),
+                "--changed",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+                "--junitxml",
+                "stale.xml",
+            ],
+            changed_junit_repo,
+            env=git_env,
+            check=False,
+        )
+        assert res_changed_junit.returncode == 0, (
+            res_changed_junit.returncode,
+            res_changed_junit.stdout,
+            res_changed_junit.stderr,
+        )
+        assert "no affected test files to run" in res_changed_junit.stdout, (
+            res_changed_junit.stdout
+        )
+        changed_stale_text = changed_stale_xml.read_text(encoding="utf-8")
+        assert changed_stale_text.startswith("<?xml"), changed_stale_text
+        changed_tree = ET.parse(changed_stale_xml)
+        assert int(changed_tree.getroot().attrib["tests"]) == 0
+
+        # #116: relative positional PATHS resolve against invocation cwd, not --root;
+        # config paths remain root-relative.
+        path_parent = tmp_dir / "path-resolution-parent"
+        sub_proj = path_parent / "sub"
+        write_file(
+            sub_proj / "tests" / "test_a.py",
+            "def test_a():\n    assert True\n",
+        )
+        write_file(
+            sub_proj / "tests" / "test_b.py",
+            "def test_b():\n    assert False, 'test_b should not run'\n",
+        )
+        res_path_dry = run_cmd(
+            [
+                str(binary),
+                "--root",
+                "sub",
+                "sub/tests/test_a.py",
+                "--dry-run",
+                "-v",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+            ],
+            path_parent,
+        )
+        assert "tests/test_a.py" in res_path_dry.stdout, res_path_dry.stdout
+        assert "tests/test_b.py" not in res_path_dry.stdout, res_path_dry.stdout
+
+        res_path_run = run_cmd(
+            [
+                str(binary),
+                "--root",
+                "sub",
+                "sub/tests/test_a.py",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+            ],
+            path_parent,
+        )
+        assert "PASSED (1 passed)" in res_path_run.stdout, res_path_run.stdout
+
+        # --changed with an absolute in-root positional path works from outside root.
+        git_env = isolated_git_env()
+        run_cmd(["git", "init", "-q"], sub_proj, env=git_env)
+        run_cmd(
+            ["git", "config", "user.email", "e2e@example.com"],
+            sub_proj,
+            env=git_env,
+        )
+        run_cmd(["git", "config", "user.name", "E2E"], sub_proj, env=git_env)
+        run_cmd(["git", "add", "."], sub_proj, env=git_env)
+        run_cmd(
+            ["git", "commit", "-q", "-m", "initial"], sub_proj, env=git_env
+        )
+        write_file(
+            sub_proj / "tests" / "test_a.py",
+            "def test_a():\n    assert True\n# touched\n",
+        )
+        res_abs_changed = run_cmd(
+            [
+                str(binary),
+                "--root",
+                "sub",
+                "--changed",
+                str(sub_proj / "tests" / "test_a.py"),
+                "--dry-run",
+                "-v",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+            ],
+            path_parent,
+            env=git_env,
+        )
+        assert "tests/test_a.py" in res_abs_changed.stdout, res_abs_changed.stdout
+
+        test_wrapper_fallback_regressions(binary, tmp_dir, pytest_override)
+        test_junit_merge_cdata_and_nested_suite_regression(
+            binary, tmp_dir, pytest_override
+        )
+        run_ignore_collect_explicit_target_regression(binary, pytest_override, tmp_dir)
+        run_discovery_regression_checks(binary, pytest_override, tmp_dir)
+        run_coverage_junit_flag_sources_regression(binary, pytest_override, tmp_dir)
+        run_changed_graph_cache_regression(binary, pytest_override, tmp_dir)
+        run_coverage_semantics_regressions(binary, pytest_override, tmp_dir)
+        run_subdir_rootdir_timing_cache_regression(binary, pytest_override, tmp_dir)
+        run_root_config_pin_regression(binary, pytest_override, tmp_dir)
+
         print("All E2E tests passed!")
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def make_pytest_wrapper(directory: Path) -> str:
+    """Create a custom pytest wrapper so the timing-plugin path is unavailable."""
+    # A Python wrapper avoids shell argument mangling (e.g. `&` in paths on cmd.exe)
+    # and is not recognized as `<python> -m pytest`, so fast-pytest falls back to
+    # classic static sharding without the timing plugin.
+    script = directory / "wrap_pytest.py"
+    write_file(
+        script,
+        "import sys\n"
+        "import pytest\n"
+        "sys.exit(pytest.main(sys.argv[1:]))\n",
+    )
+    return f'"{sys.executable}" "{script}"'
+
+
+def test_wrapper_fallback_regressions(
+    binary: Path, tmp_dir: Path, pytest_override: str
+) -> None:
+    # #157: a test printing a summary-like line must not corrupt fallback counts.
+    print("Wrapper fallback summary parsing regression (#157)...")
+    summary_repo = tmp_dir / "wrapper-summary-repo"
+    write_file(
+        summary_repo / "test_a.py",
+        "def test_fail():\n    print('1 passed in 0.01s')\n    assert False\n",
+    )
+    wrapper = make_pytest_wrapper(summary_repo)
+    res_summary = run_cmd(
+        [
+            str(binary),
+            "--no-cache",
+            "--pytest",
+            wrapper,
+        ],
+        summary_repo,
+        check=False,
+    )
+    assert res_summary.returncode == 1, (res_summary.stdout, res_summary.stderr)
+    assert "FAILED (1 failed)" in res_summary.stdout, res_summary.stdout
+    assert "1 failed, 1 passed" not in res_summary.stdout, res_summary.stdout
+
+    # Also check quiet mode where pytest's final summary has no `===` banner.
+    res_summary_q = run_cmd(
+        [
+            str(binary),
+            "--no-cache",
+            "--pytest",
+            wrapper,
+            "--",
+            "-q",
+        ],
+        summary_repo,
+        check=False,
+    )
+    assert res_summary_q.returncode == 1, (res_summary_q.stdout, res_summary_q.stderr)
+    assert "FAILED (1 failed)" in res_summary_q.stdout, res_summary_q.stdout
+    assert "1 failed, 1 passed" not in res_summary_q.stdout, res_summary_q.stdout
+
+    # #147: paths with XML entities in JUnit attributes must populate the timing cache.
+    print("Wrapper JUnit entity unescape cache regression (#147)...")
+    entity_repo = tmp_dir / "wrapper-entity-repo"
+    write_file(
+        entity_repo / "a&b" / "test_x.py",
+        "def test_x():\n    assert True\n",
+    )
+    entity_wrapper = make_pytest_wrapper(entity_repo)
+    res_entity = run_cmd(
+        [
+            str(binary),
+            "--pytest",
+            entity_wrapper,
+        ],
+        entity_repo,
+    )
+    assert "PASSED (1 passed)" in res_entity.stdout, res_entity.stdout
+    entity_cache = entity_repo / ".fast-pytest-cache.json"
+    assert entity_cache.is_file(), (
+        "timing cache must be written for paths with XML entities\n"
+        + res_entity.stdout
+    )
+    entity_timings = json.loads(entity_cache.read_text(encoding="utf-8"))
+    assert "a&b/test_x.py" in entity_timings, entity_timings
+
+
+def test_junit_merge_cdata_and_nested_suite_regression(
+    binary: Path, tmp_dir: Path, pytest_override: str
+) -> None:
+    # #159: CDATA containing a literal `</testsuite>` and quoted `>` in attributes
+    # must not truncate or mis-total merged JUnit XML.
+    print("JUnit XML merge/scanner regression (#159)...")
+    repo = tmp_dir / "junit-cdata-repo"
+    write_file(
+        repo / "tests" / "test_a.py",
+        "def test_fail():\n"
+        "    print('</testsuite><testsuite name=\"fake\" tests=\"99\">')\n"
+        "    assert False\n",
+    )
+    res = run_cmd(
+        [
+            str(binary),
+            "--no-cache",
+            "--pytest",
+            pytest_override,
+            "--junitxml",
+            "reports/merged.xml",
+        ],
+        repo,
+        check=False,
+    )
+    assert res.returncode == 1, (res.stdout, res.stderr)
+    xml_path = repo / "reports" / "merged.xml"
+    assert xml_path.is_file(), res.stdout
+    xml_text = xml_path.read_text(encoding="utf-8")
+    tree = ET.parse(xml_path)
+    root = tree.getroot()
+    assert root.tag == "testsuites"
+    assert int(root.attrib["tests"]) == 1, root.attrib
+    assert int(root.attrib["failures"]) == 1, root.attrib
+    assert len(root.findall("testsuite")) == 1, xml_text
+    assert "<testsuite name=\"fake\"" not in xml_text, xml_text
+    assert "&lt;/testsuite&gt;" in xml_text, xml_text
+
+
+def run_ignore_collect_explicit_target_regression(
+    binary: Path, pytest_override: str, tmp_dir: Path
+) -> None:
+    """#152: explicit target files must run even when pytest_ignore_collect ignores them."""
+    repo = tmp_dir / "ignore-collect-explicit-repo"
+    write_file(
+        repo / "conftest.py",
+        """def pytest_ignore_collect(collection_path, config):
+    return collection_path.name == "test_a.py"
+""",
+    )
+    write_file(repo / "test_a.py", "def test_a():\n    assert True\n")
+    write_file(repo / "test_b.py", "def test_b():\n    assert True\n")
+
+    direct = run_cmd([sys.executable, "-m", "pytest", "-q", "test_a.py"], repo)
+    assert "1 passed" in direct.stdout, direct.stdout
+
+    for scheduler in ("dynamic", "static"):
+        res = run_cmd(
+            [
+                str(binary),
+                "--no-cache",
+                "-j",
+                "2",
+                "--scheduler",
+                scheduler,
+                "--pytest",
+                pytest_override,
+                "test_a.py",
+            ],
+            repo,
+        )
+        assert "PASSED (1 passed)" in res.stdout, (scheduler, res.stdout, res.stderr)
+
+    # Directory-root discovery still honors pytest_ignore_collect.
+    for scheduler in ("dynamic", "static"):
+        res = run_cmd(
+            [
+                str(binary),
+                "--no-cache",
+                "-j",
+                "2",
+                "--scheduler",
+                scheduler,
+                "--pytest",
+                pytest_override,
+            ],
+            repo,
+        )
+        assert "PASSED (1 passed)" in res.stdout, (scheduler, res.stdout, res.stderr)
+
+
+def run_coverage_junit_flag_sources_regression(
+    binary: Path, pytest_override: str, tmp_dir: Path
+) -> None:
+    """#153: isolate/merge coverage and JUnit flags from addopts, --pytest, and PYTEST_ADDOPTS."""
+    print("Coverage/JUnit flag sources regression (#153)...")
+    repo = tmp_dir / "flag-sources-repo"
+    write_file(
+        repo / "pyproject.toml",
+        """[tool.pytest.ini_options]
+addopts = "--cov=calc --cov-report=xml:cov.xml"
+""",
+    )
+    write_file(
+        repo / "calc.py",
+        "def add(a, b):\n    return a + b\n",
+    )
+    write_file(
+        repo / "test_a.py",
+        "from calc import add\n\ndef test_a():\n    assert add(1, 2) == 3\n",
+    )
+    write_file(
+        repo / "test_b.py",
+        "from calc import add\n\ndef test_b():\n    assert add(2, 2) == 4\n",
+    )
+
+    has_pytest_cov = (
+        importlib.util.find_spec("pytest_cov") is not None
+        and importlib.util.find_spec("coverage") is not None
+    )
+
+    # 1. Coverage report in pyproject addopts with parallel shards.
+    if has_pytest_cov:
+        for scheduler in ("dynamic", "static"):
+            res = run_cmd(
+                [
+                    str(binary),
+                    "--no-cache",
+                    "-j",
+                    "2",
+                    "--scheduler",
+                    scheduler,
+                    "--pytest",
+                    pytest_override,
+                ],
+                repo,
+            )
+            assert "PASSED (2 passed)" in res.stdout, (scheduler, res.stdout, res.stderr)
+            cov_xml = repo / "cov.xml"
+            assert cov_xml.is_file(), (scheduler, "cov.xml missing from addopts coverage")
+            cov_text = cov_xml.read_text(encoding="utf-8")
+            assert "calc.py" in cov_text, (scheduler, cov_text)
+            assert int(ET.parse(cov_xml).getroot().attrib["lines-valid"]) > 0
+
+        # --cov-fail-under in addopts must be enforced once after combining.
+        write_file(
+            repo / "pyproject.toml",
+            """[tool.pytest.ini_options]
+addopts = "--cov=calc --cov-report=xml:cov-fail.xml --cov-fail-under=100"
+""",
+        )
+        write_file(
+            repo / "calc.py",
+            "def add(a, b):\n    return a + b\n\ndef unused(x):\n    return x\n",
+        )
+        res_fail = run_cmd(
+            [str(binary), "--no-cache", "-j", "2", "--pytest", pytest_override],
+            repo,
+            check=False,
+        )
+        assert res_fail.returncode == 1, (res_fail.stdout, res_fail.stderr)
+
+        # Coverage flags embedded in --pytest command are isolated too.
+        write_file(
+            repo / "pyproject.toml",
+            "[tool.pytest.ini_options]\n",
+        )
+        embedded_cov_cmd = (
+            f'"{sys.executable}" -m pytest '
+            "--cov=calc --cov-report=xml:embedded-cov.xml"
+        )
+        res_embed = run_cmd(
+            [
+                str(binary),
+                "--no-cache",
+                "-j",
+                "2",
+                "--pytest",
+                embedded_cov_cmd,
+            ],
+            repo,
+        )
+        assert "PASSED (2 passed)" in res_embed.stdout, (res_embed.stdout, res_embed.stderr)
+        assert (repo / "embedded-cov.xml").is_file()
+
+        # Coverage flags from PYTEST_ADDOPTS are stripped for shards and finalized once.
+        env_cov = os.environ.copy()
+        env_cov["PYTEST_ADDOPTS"] = "--cov=calc --cov-report=xml:env-cov.xml"
+        for scheduler in ("dynamic", "static"):
+            res_env = run_cmd(
+                [
+                    str(binary),
+                    "--no-cache",
+                    "-j",
+                    "2",
+                    "--scheduler",
+                    scheduler,
+                    "--pytest",
+                    pytest_override,
+                ],
+                repo,
+                env=env_cov,
+            )
+            assert "PASSED (2 passed)" in res_env.stdout, (
+                scheduler,
+                res_env.stdout,
+                res_env.stderr,
+            )
+            assert (repo / "env-cov.xml").is_file(), (scheduler, res_env.stdout)
+        # Coverage in --pytest args must work after addopts were cleared.
+        res_plain_cov = run_cmd(
+            [
+                str(binary),
+                "--no-cache",
+                "-j",
+                "2",
+                "--pytest",
+                embedded_cov_cmd,
+            ],
+            repo,
+        )
+        assert "PASSED (2 passed)" in res_plain_cov.stdout, res_plain_cov.stdout
+        assert (repo / "embedded-cov.xml").is_file()
+
+    # 2. JUnit XML embedded in --pytest must be merged across all shards.
+    junit_embed_cmd = f'"{sys.executable}" -m pytest --junitxml=reports/user.xml'
+    res_junit = run_cmd(
+        [
+            str(binary),
+            "--no-cache",
+            "-j",
+            "2",
+            "--pytest",
+            junit_embed_cmd,
+        ],
+        repo,
+    )
+    assert "PASSED (2 passed)" in res_junit.stdout, (res_junit.stdout, res_junit.stderr)
+    user_xml = repo / "reports" / "user.xml"
+    assert user_xml.is_file(), "JUnit XML from --pytest args was not written"
+    xml_text = user_xml.read_text(encoding="utf-8")
+    assert "test_a" in xml_text and "test_b" in xml_text, xml_text
+    root = ET.parse(user_xml).getroot()
+    assert root.tag == "testsuites", xml_text
+    assert int(root.attrib["tests"]) == 2, root.attrib
+
+    # 3. JUnit XML in pyproject addopts must be merged across all shards.
+    write_file(
+        repo / "pyproject.toml",
+        """[tool.pytest.ini_options]
+addopts = "--junitxml=reports/from-addopts.xml"
+""",
+    )
+    res_addopts_junit = run_cmd(
+        [str(binary), "--no-cache", "-j", "2", "--pytest", pytest_override],
+        repo,
+    )
+    assert "PASSED (2 passed)" in res_addopts_junit.stdout, (
+        res_addopts_junit.stdout,
+        res_addopts_junit.stderr,
+    )
+    addopts_xml = repo / "reports" / "from-addopts.xml"
+    assert addopts_xml.is_file(), "JUnit XML from addopts was not written"
+    addopts_text = addopts_xml.read_text(encoding="utf-8")
+    assert "test_a" in addopts_text and "test_b" in addopts_text, addopts_text
+    root = ET.parse(addopts_xml).getroot()
+    assert root.tag == "testsuites", addopts_text
+    assert int(root.attrib["tests"]) == 2, root.attrib
+
+    # 4. JUnit XML from PYTEST_ADDOPTS must also be merged, not raced.
+    write_file(repo / "pyproject.toml", "[tool.pytest.ini_options]\n")
+    env_junit = os.environ.copy()
+    env_junit["PYTEST_ADDOPTS"] = "--junitxml=reports/from-env.xml"
+    res_env_junit = run_cmd(
+        [str(binary), "--no-cache", "-j", "2", "--pytest", pytest_override],
+        repo,
+        env=env_junit,
+    )
+    assert "PASSED (2 passed)" in res_env_junit.stdout, (
+        res_env_junit.stdout,
+        res_env_junit.stderr,
+    )
+    env_xml = repo / "reports" / "from-env.xml"
+    assert env_xml.is_file(), "JUnit XML from PYTEST_ADDOPTS was not written"
+    env_text = env_xml.read_text(encoding="utf-8")
+    assert "test_a" in env_text and "test_b" in env_text, env_text
+    root = ET.parse(env_xml).getroot()
+    assert int(root.attrib["tests"]) == 2, root.attrib
+
+    # 5. `-o addopts=...` overrides must also be scanned and isolated.
+    write_file(
+        repo / "pyproject.toml",
+        """[tool.pytest.ini_options]
+addopts = "-q"
+""",
+    )
+    res_override = run_cmd(
+        [
+            str(binary),
+            "--no-cache",
+            "-j",
+            "2",
+            "--pytest",
+            pytest_override,
+            "--",
+            "-o",
+            "addopts=--junitxml=reports/from-override.xml",
+        ],
+        repo,
+    )
+    assert "PASSED (2 passed)" in res_override.stdout, (
+        res_override.stdout,
+        res_override.stderr,
+    )
+    override_xml = repo / "reports" / "from-override.xml"
+    assert override_xml.is_file(), "JUnit XML from -o addopts override was not written"
+    override_text = override_xml.read_text(encoding="utf-8")
+    assert "test_a" in override_text and "test_b" in override_text, override_text
+    root = ET.parse(override_xml).getroot()
+    assert int(root.attrib["tests"]) == 2, root.attrib
+
+
+def run_changed_graph_cache_regression(
+    binary: Path, pytest_override: str, tmp_dir: Path
+) -> None:
+    """#140: --changed persists and reuses a reverse-import-graph sidecar cache."""
+    print("--changed persistent import-graph cache regression (#140)...")
+    repo = tmp_dir / "changed-graph-cache-repo"
+    write_file(repo / "pkg" / "__init__.py", "")
+    write_file(repo / "pkg" / "helper.py", "VALUE = 1\n")
+    write_file(
+        repo / "tests" / "test_helper.py",
+        "import pkg.helper\n\ndef test_helper():\n    assert pkg.helper.VALUE == 1\n",
+    )
+    write_file(
+        repo / "tests" / "test_unrelated.py",
+        "def test_unrelated():\n    assert True\n",
+    )
+    env = isolated_git_env()
+    run_cmd(["git", "init", "-q"], repo, env=env)
+    run_cmd(["git", "config", "user.email", "e2e@example.com"], repo, env=env)
+    run_cmd(["git", "config", "user.name", "E2E"], repo, env=env)
+    run_cmd(["git", "add", "."], repo, env=env)
+    run_cmd(["git", "commit", "-q", "-m", "initial"], repo, env=env)
+
+    write_file(repo / "pkg" / "helper.py", "VALUE = 2\n")
+    res = run_cmd(
+        [str(binary), "--changed", "--dry-run", "-v"],
+        repo,
+        env=env,
+    )
+    assert "tests/test_helper.py" in res.stdout, res.stdout
+    assert "tests/test_unrelated.py" not in res.stdout, res.stdout
+    graph_cache = repo / ".fast-pytest-cache.json.changed-graph"
+    assert graph_cache.is_file(), "changed-graph sidecar cache was not written"
+
+    # Running --changed again reuses the cache without re-parsing unchanged files.
+    res_hit = run_cmd(
+        [str(binary), "--changed", "--dry-run", "-v"],
+        repo,
+        env=env,
+    )
+    assert "tests/test_helper.py" in res_hit.stdout, res_hit.stdout
+
+    # Corrupt sidecar cache must fall back to a full scan and rewrite a valid cache.
+    graph_cache.write_text("{corrupt", encoding="utf-8")
+    res_corrupt = run_cmd(
+        [str(binary), "--changed", "--dry-run", "-v"],
+        repo,
+        env=env,
+    )
+    assert "tests/test_helper.py" in res_corrupt.stdout, res_corrupt.stdout
+    reparsed = json.loads(graph_cache.read_text(encoding="utf-8"))
+    assert isinstance(reparsed.get("version"), int) and reparsed["version"] >= 1, reparsed
+    assert "files" in reparsed, reparsed
+
+    # Sidecar must not be reported as a changed file that triggers a full run.
+    res_sidecar_only = run_cmd(
+        [str(binary), "--changed", "--dry-run", "-v"],
+        repo,
+        env=env,
+    )
+    assert "tests/test_helper.py" in res_sidecar_only.stdout, res_sidecar_only.stdout
+    assert "tests/test_unrelated.py" not in res_sidecar_only.stdout, res_sidecar_only.stdout
+
+
+def run_coverage_semantics_regressions(
+    binary: Path, pytest_override: str, tmp_dir: Path
+) -> None:
+    has_pytest_cov = (
+        importlib.util.find_spec("pytest_cov") is not None
+        and importlib.util.find_spec("coverage") is not None
+    )
+    if not has_pytest_cov:
+        print("Skipping coverage semantics regressions (pytest-cov not installed)")
+        return
+
+    repo = tmp_dir / "coverage-semantics-repo"
+    write_file(repo / "pkg" / "__init__.py", "")
+    write_file(
+        repo / "pkg" / "mod.py",
+        "def f():\n    return 1\n\n\ndef g():\n    return 2\n",
+    )
+    write_file(
+        repo / "tests" / "test_pass.py",
+        "from pkg.mod import f\n\n\ndef test_pass():\n    assert f() == 1\n",
+    )
+    write_file(
+        repo / "tests" / "test_fail.py",
+        "from pkg.mod import f\n\n\ndef test_fail():\n    assert f() == 2\n",
+    )
+
+    # #125: no coverage data must warn and preserve exit code 5, even with fail-under.
+    for extra in (
+        ["--cov=math", "-k", "nonexistent_test_xyz"],
+        ["--cov=math", "-k", "nonexistent_test_xyz", "--cov-fail-under=100"],
+    ):
+        res_no_data = run_cmd(
+            [str(binary), "--no-cache", "--pytest", pytest_override, "--", *extra],
+            repo,
+            check=False,
+        )
+        assert res_no_data.returncode == 5, (extra, res_no_data.stdout, res_no_data.stderr)
+        assert "No data to report" in res_no_data.stdout, (extra, res_no_data.stdout)
+        assert "coverage finalization failed" not in res_no_data.stderr, res_no_data.stderr
+
+    # #156: fail-under violation fails the run even when all tests were deselected.
+    res_no_tests_fail_under = run_cmd(
+        [
+            str(binary),
+            "--no-cache",
+            "--pytest",
+            pytest_override,
+            "--",
+            "--cov=pkg",
+            "-k",
+            "nonexistent_test_xyz",
+            "--cov-fail-under=100",
+        ],
+        repo,
+        check=False,
+    )
+    assert res_no_tests_fail_under.returncode == 1, (
+        res_no_tests_fail_under.stdout,
+        res_no_tests_fail_under.stderr,
+    )
+    assert "Coverage failure" in res_no_tests_fail_under.stdout, res_no_tests_fail_under.stdout
+
+    # #154: --cov-precision propagates to report output and threshold messages.
+    res_precision = run_cmd(
+        [
+            str(binary),
+            "--no-cache",
+            "--pytest",
+            pytest_override,
+            "tests/test_pass.py",
+            "--",
+            "--cov=pkg",
+            "--cov-precision=2",
+            "--cov-report=term",
+            "--cov-fail-under=100",
+        ],
+        repo,
+        check=False,
+    )
+    assert res_precision.returncode == 1, (res_precision.stdout, res_precision.stderr)
+    assert "75.00%" in res_precision.stdout, res_precision.stdout
+    assert "total of 75.00 is less than fail-under=100.00" in res_precision.stdout, (
+        res_precision.stdout
+    )
+
+    # #154: markdown and markdown-append coverage report kinds are created.
+    cov_md = repo / "cov.md"
+    cov_md_append = repo / "cov_append.md"
+    res_md = run_cmd(
+        [
+            str(binary),
+            "--no-cache",
+            "--pytest",
+            pytest_override,
+            "tests/test_pass.py",
+            "--",
+            "--cov=pkg",
+            "--cov-report=markdown:cov.md",
+            "--cov-report=markdown-append:cov_append.md",
+        ],
+        repo,
+    )
+    assert cov_md.is_file(), res_md.stdout
+    assert cov_md_append.is_file(), res_md.stdout
+    assert "Cover" in cov_md.read_text(encoding="utf-8"), cov_md.read_text(encoding="utf-8")
+    res_md2 = run_cmd(
+        [
+            str(binary),
+            "--no-cache",
+            "--pytest",
+            pytest_override,
+            "tests/test_pass.py",
+            "--",
+            "--cov=pkg",
+            "--cov-report=markdown-append:cov_append.md",
+        ],
+        repo,
+    )
+    assert cov_md_append.read_text(encoding="utf-8").count("| Name") == 2, res_md2.stdout
+
+    # #154: --no-cov-on-fail skips reports on failing tests but still reports on success.
+    cov_fail_xml = repo / "cov_fail.xml"
+    res_cov_fail = run_cmd(
+        [
+            str(binary),
+            "--no-cache",
+            "--pytest",
+            pytest_override,
+            "tests/test_fail.py",
+            "--",
+            "--cov=pkg",
+            "--cov-report=xml:cov_fail.xml",
+            "--no-cov-on-fail",
+        ],
+        repo,
+        check=False,
+    )
+    assert res_cov_fail.returncode == 1, (res_cov_fail.stdout, res_cov_fail.stderr)
+    assert not cov_fail_xml.exists(), res_cov_fail.stdout
+
+    cov_pass_xml = repo / "cov_pass.xml"
+    res_cov_pass = run_cmd(
+        [
+            str(binary),
+            "--no-cache",
+            "--pytest",
+            pytest_override,
+            "tests/test_pass.py",
+            "--",
+            "--cov=pkg",
+            "--cov-report=xml:cov_pass.xml",
+            "--no-cov-on-fail",
+        ],
+        repo,
+    )
+    assert cov_pass_xml.is_file(), res_cov_pass.stdout
+
+    # #155: configured [run] data_file in .coveragerc is honored, and COVERAGE_FILE wins.
+    data_repo = tmp_dir / "coverage-data-file-repo"
+    write_file(data_repo / ".coveragerc", "[run]\ndata_file = custom.cov\n")
+    write_file(data_repo / "pkg" / "__init__.py", "")
+    write_file(data_repo / "pkg" / "mod.py", "def f():\n    return 1\n")
+    write_file(
+        data_repo / "tests" / "test_a.py",
+        "from pkg.mod import f\n\n\ndef test_a():\n    assert f() == 1\n",
+    )
+    res_data_file = run_cmd(
+        [str(binary), "--no-cache", "--pytest", pytest_override, "--", "--cov=pkg"],
+        data_repo,
+    )
+    assert (data_repo / "custom.cov").is_file(), res_data_file.stdout
+    assert not (data_repo / ".coverage").exists(), res_data_file.stdout
+
+    (data_repo / "custom.cov").unlink()
+    env_cov = data_repo / "env.cov"
+    env = os.environ.copy()
+    env["COVERAGE_FILE"] = str(env_cov)
+    res_env_file = run_cmd(
+        [str(binary), "--no-cache", "--pytest", pytest_override, "--", "--cov=pkg"],
+        data_repo,
+        env=env,
+    )
+    assert env_cov.is_file(), res_env_file.stdout
+    assert not (data_repo / "custom.cov").exists(), res_env_file.stdout
+
+    # #77: dynamic scheduler with --cov across multiple batches on one worker.
+    dyn_repo = tmp_dir / "coverage-dynamic-multibatch-repo"
+    write_file(dyn_repo / "pkg" / "__init__.py", "")
+    write_file(
+        dyn_repo / "pkg" / "mod.py",
+        "def f():\n    return 1\n\n\ndef g():\n    return 2\n",
+    )
+    write_file(
+        dyn_repo / "conftest.py",
+        "import os\n\n\n"
+        "def pytest_sessionfinish(session, exitstatus):\n"
+        "    with open('batch-pids.log', 'a', encoding='utf-8') as fh:\n"
+        "        fh.write(f'{os.getpid()} {len(session.config.args)}\\n')\n",
+    )
+    timing_cache = {}
+    for idx in range(12):
+        func = "f" if idx % 2 == 0 else "g"
+        expected = 1 if func == "f" else 2
+        write_file(
+            dyn_repo / "tests" / f"test_{idx}.py",
+            f"from pkg.mod import {func}\n\n\ndef test_{idx}():\n"
+            f"    assert {func}() == {expected}\n",
+        )
+        timing_cache[f"tests/test_{idx}.py"] = 1.0
+    write_file(dyn_repo / ".fast-pytest-cache.json", json.dumps(timing_cache))
+    res_dyn_cov = run_cmd(
+        [
+            str(binary),
+            "--pytest",
+            pytest_override,
+            "--scheduler",
+            "dynamic",
+            "-j",
+            "2",
+            "--",
+            "--cov=pkg",
+            "--cov-report=term",
+            "--cov-report=json:cov.json",
+        ],
+        dyn_repo,
+    )
+    assert "across 2 dynamic worker(s)" in res_dyn_cov.stdout, res_dyn_cov.stdout
+    assert "PASSED (12 passed)" in res_dyn_cov.stdout, res_dyn_cov.stdout
+    batch_log = (dyn_repo / "batch-pids.log").read_text(encoding="utf-8").splitlines()
+    pid_counts: dict[str, int] = {}
+    for line in batch_log:
+        pid = line.split()[0]
+        pid_counts[pid] = pid_counts.get(pid, 0) + 1
+    assert pid_counts and max(pid_counts.values()) >= 2, batch_log
+    cov_json = json.loads((dyn_repo / "cov.json").read_text(encoding="utf-8"))
+    assert cov_json["totals"]["percent_covered"] == 100.0, cov_json["totals"]
+
+
+def run_subdir_rootdir_timing_cache_regression(
+    binary: Path, pytest_override: str, tmp_dir: Path
+) -> None:
+    """An explicit --rootdir override can move pytest's rootdir to a subdirectory, so
+    nodeids drop the `tests/` prefix. Timing entries must still be recorded against
+    fast-pytest's invocation-root-relative file keys."""
+    print("Subdirectory rootdir timing cache regression...")
+    repo = tmp_dir / "subdir-rootdir-repo"
+    write_file(
+        repo / "tests" / "pytest.ini",
+        "[pytest]\n",
+    )
+    write_file(
+        repo / "tests" / "test_a.py",
+        "def test_a():\n    assert True\n",
+    )
+    write_file(
+        repo / "tests" / "test_b.py",
+        "def test_b():\n    assert True\n",
+    )
+    cache_file = repo / ".timing-cache.json"
+
+    res = run_cmd(
+        [
+            str(binary),
+            "--cache-file",
+            str(cache_file),
+            "--pytest",
+            pytest_override,
+            "-j",
+            "2",
+            "--",
+            "--rootdir",
+            "tests",
+        ],
+        repo,
+    )
+    assert "PASSED (2 passed)" in res.stdout, (res.stdout, res.stderr)
+    cache = json.loads(cache_file.read_text(encoding="utf-8"))
+    file_keys = [k for k in cache if not k.startswith("__meta__")]
+    assert "tests/test_a.py" in file_keys, cache
+    assert "tests/test_b.py" in file_keys, cache
+
+
+def run_root_config_pin_regression(
+    binary: Path, pytest_override: str, tmp_dir: Path
+) -> None:
+    """Workers receive explicit file targets, so pytest must still use fast-pytest's
+    root config instead of a nested `tests/pytest.ini` or an ancestor config."""
+    print("Root pytest config pinning regression...")
+    repo = tmp_dir / "root-config-pin-repo"
+    write_file(
+        repo / "pyproject.toml",
+        '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n',
+    )
+    write_file(
+        repo / "tests" / "pytest.ini",
+        "[pytest]\naddopts = -k nonexistent\n",
+    )
+    write_file(
+        repo / "tests" / "test_a.py",
+        "def test_a():\n    assert True\n",
+    )
+    write_file(
+        repo / "tests" / "test_b.py",
+        "def test_b():\n    assert True\n",
+    )
+    junit_path = repo / "reports" / "root-config.xml"
+
+    res = run_cmd(
+        [
+            str(binary),
+            "-j",
+            "2",
+            "--no-cache",
+            "--junitxml",
+            str(junit_path),
+            "--pytest",
+            pytest_override,
+        ],
+        repo,
+    )
+    assert "PASSED (2 passed)" in res.stdout, (res.stdout, res.stderr)
+    tree = ET.parse(junit_path)
+    classnames = {
+        tc.attrib.get("classname", "")
+        for tc in tree.getroot().iter("testcase")
+    }
+    assert {"tests.test_a", "tests.test_b"} <= classnames, classnames
+
+    # With no root config, explicit targets must not discover a nested config either.
+    nested_repo = tmp_dir / "nested-config-no-root-repo"
+    write_file(
+        nested_repo / "tests" / "pytest.ini",
+        "[pytest]\naddopts = -k nonexistent\n",
+    )
+    write_file(
+        nested_repo / "tests" / "test_a.py",
+        "def test_a():\n    assert True\n",
+    )
+    write_file(
+        nested_repo / "tests" / "test_b.py",
+        "def test_b():\n    assert True\n",
+    )
+    res = run_cmd(
+        [
+            str(binary),
+            "-j",
+            "2",
+            "--no-cache",
+            "--pytest",
+            pytest_override,
+        ],
+        nested_repo,
+    )
+    assert "PASSED (2 passed)" in res.stdout, (res.stdout, res.stderr)
 
 
 if __name__ == "__main__":
