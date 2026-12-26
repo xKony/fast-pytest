@@ -2356,6 +2356,7 @@ collect_ignore_glob = ["test_glob_*.py"]
         run_coverage_semantics_regressions(binary, pytest_override, tmp_dir)
         run_subdir_rootdir_timing_cache_regression(binary, pytest_override, tmp_dir)
         run_root_config_pin_regression(binary, pytest_override, tmp_dir)
+        run_static_shard_order_regression(binary, pytest_override, tmp_dir)
 
         print("All E2E tests passed!")
     finally:
@@ -3185,6 +3186,67 @@ def run_root_config_pin_regression(
         nested_repo,
     )
     assert "PASSED (2 passed)" in res.stdout, (res.stdout, res.stderr)
+
+
+def run_static_shard_order_regression(
+    binary: Path, pytest_override: str, tmp_dir: Path
+) -> None:
+    """Issue #171: finalized static shards must sort files in pytest's alphabetical
+    order after LPT assignment so suites with latent alphabetical test-order
+    dependencies match sequential pytest, while the dynamic work queue stays LPT."""
+    print("Static shard alphabetical ordering regression (#171)...")
+    repo = tmp_dir / "static-shard-order-repo"
+    write_file(
+        repo / "shared_box.py",
+        'ASCII = {"border": "|-+--+---|"}\n',
+    )
+    write_file(
+        repo / "tests" / "test_box.py",
+        'import shared_box\n\n\ndef test_get_row():\n    assert shared_box.ASCII["border"] == "|-+--+---|"\n',
+    )
+    write_file(
+        repo / "tests" / "test_table.py",
+        'import shared_box\n\n\n'
+        'def test_placement_table_box_elements():\n'
+        '    shared_box.ASCII["border"] = "ijkjjkjjjl"\n'
+        '    assert shared_box.ASCII["border"] == "ijkjjkjjjl"\n',
+    )
+    write_file(
+        repo / "tests" / "test_other.py",
+        "def test_other():\n    assert True\n",
+    )
+    write_file(
+        repo / ".fast-pytest-cache.json",
+        json.dumps(
+            {
+                "tests/test_other.py": 3.0,
+                "tests/test_table.py": 2.0,
+                "tests/test_box.py": 0.5,
+            }
+        ),
+    )
+
+    res_dry_static = run_cmd(
+        [str(binary), "--static", "-j", "2", "--dry-run", "--pytest", pytest_override],
+        repo,
+    )
+    box_idx = res_dry_static.stdout.index("tests/test_box.py")
+    table_idx = res_dry_static.stdout.index("tests/test_table.py")
+    assert box_idx < table_idx, res_dry_static.stdout
+
+    res_dry_dyn = run_cmd(
+        [str(binary), "--dynamic", "-j", "2", "--dry-run", "--pytest", pytest_override],
+        repo,
+    )
+    dyn_table_idx = res_dry_dyn.stdout.index("tests/test_table.py")
+    dyn_box_idx = res_dry_dyn.stdout.index("tests/test_box.py")
+    assert dyn_table_idx < dyn_box_idx, res_dry_dyn.stdout
+
+    res_run = run_cmd(
+        [str(binary), "--static", "-j", "2", "--pytest", pytest_override],
+        repo,
+    )
+    assert "PASSED (3 passed)" in res_run.stdout, (res_run.stdout, res_run.stderr)
 
 
 if __name__ == "__main__":

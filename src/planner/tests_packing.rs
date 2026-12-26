@@ -421,3 +421,109 @@ fn score_work_units_interned_should_match_full_bucket_packing() {
         assert!((summary.total_bucket_imports - expected_total_imp).abs() < 1e-12);
     }
 }
+
+#[test]
+fn build_plan_should_sort_static_bucket_files_in_pytest_order_while_keeping_lpt_work_units() {
+    let tests = vec![
+        make_test("tests/test_other.py", &["pkg_other"], "", false),
+        make_test("tests/test_table.py", &["rich"], "", false),
+        make_test("tests/test_box.py", &["rich"], "", false),
+        make_test("tests/a-b/test_2.py", &["rich"], "", false),
+        make_test("tests/a/test_1.py", &["rich"], "", false),
+        make_test("tests/test_a.py", &["rich"], "", false),
+        make_test("tests/test_a/test_3.py", &["rich"], "", false),
+    ];
+    let mut cache = TimingCache::new();
+    cache.insert("tests/test_other.py".to_string(), 6.0);
+    // Assign descending durations opposite to pytest's alphabetical order.
+    cache.insert("tests/test_table.py".to_string(), 2.0);
+    cache.insert("tests/test_box.py".to_string(), 1.5);
+    cache.insert("tests/test_a.py".to_string(), 1.0);
+    cache.insert("tests/test_a/test_3.py".to_string(), 0.8);
+    cache.insert("tests/a-b/test_2.py".to_string(), 0.5);
+    cache.insert("tests/a/test_1.py".to_string(), 0.2);
+
+    let plan = build_plan(&tests, &cache, 2);
+    assert_eq!(plan.parallel_buckets.len(), 2);
+
+    // Dynamic work queue must remain in LPT (slowest-first) order.
+    let work_unit_targets: Vec<&str> = plan.work_units.iter().map(|u| u.target.as_str()).collect();
+    assert_eq!(
+        work_unit_targets,
+        vec![
+            "tests/test_other.py",
+            "tests/test_table.py",
+            "tests/test_box.py",
+            "tests/test_a.py",
+            "tests/test_a/test_3.py",
+            "tests/a-b/test_2.py",
+            "tests/a/test_1.py",
+        ]
+    );
+
+    // Finalized static bucket must be sorted in pytest's directory-entry collection order.
+    let rich_bucket = plan
+        .parallel_buckets
+        .iter()
+        .find(|b| b.files.iter().any(|f| f == "tests/test_table.py"))
+        .expect("rich bucket");
+    assert_eq!(
+        rich_bucket.files,
+        vec![
+            "tests/a/test_1.py".to_string(),
+            "tests/a-b/test_2.py".to_string(),
+            "tests/test_a/test_3.py".to_string(),
+            "tests/test_a.py".to_string(),
+            "tests/test_box.py".to_string(),
+            "tests/test_table.py".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn build_plan_should_sort_split_node_ids_lexicographically_within_static_shard() {
+    let tests = vec![
+        super::tests_plan::make_splittable_test(
+            "tests/test_big.py",
+            &["pandas"],
+            &["test_a", "test_b", "test_c", "test_d"],
+            true,
+        ),
+        make_test("tests/test_other.py", &["polars"], "", false),
+        make_test("tests/test_zebra.py", &["pandas"], "", false),
+    ];
+    let mut cache = TimingCache::new();
+    // Total = 16.0s across 2 workers -> split cutoff = 8.0 * 1.25 = 10.0s, so 12.0s splits.
+    cache.insert("tests/test_other.py".to_string(), 3.0);
+    cache.insert("tests/test_big.py".to_string(), 12.0);
+    // Reverse duration order within the split file so LPT inserts test_d before test_a.
+    cache.insert("tests/test_big.py::test_a".to_string(), 1.5);
+    cache.insert("tests/test_big.py::test_b".to_string(), 2.0);
+    cache.insert("tests/test_big.py::test_c".to_string(), 3.5);
+    cache.insert("tests/test_big.py::test_d".to_string(), 5.0);
+    cache.insert("tests/test_zebra.py".to_string(), 1.0);
+
+    let plan = build_plan(&tests, &cache, 2);
+    assert_eq!(plan.split_files, 1);
+
+    // Every bucket containing multiple items must be sorted in pytest target order.
+    let mut saw_multi_split_bucket = false;
+    for bucket in &plan.parallel_buckets {
+        let mut expected = bucket.files.clone();
+        expected.sort_unstable_by(|a, b| super::packing::cmp_pytest_target_order(a, b));
+        assert_eq!(bucket.files, expected, "bucket {} not sorted", bucket.id);
+        let split_count = bucket
+            .files
+            .iter()
+            .filter(|f| f.starts_with("tests/test_big.py::"))
+            .count();
+        if split_count >= 2 {
+            saw_multi_split_bucket = true;
+        }
+    }
+    assert!(
+        saw_multi_split_bucket,
+        "expected at least one bucket with multiple split nodes: {:?}",
+        plan.parallel_buckets
+    );
+}

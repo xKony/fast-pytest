@@ -16,7 +16,7 @@ mod tests_plan;
 mod tests_tuning;
 
 use intern::build_packing_context_for_units;
-use packing::{pack_work_units_interned, PackScratch};
+use packing::{cmp_pytest_target_order, pack_work_units_interned, PackScratch};
 use tuning::{choose_worker_count_internal, resolve_overhead_model};
 
 /// Default multiplier over target bucket duration above which a slow file is split
@@ -305,6 +305,8 @@ fn build_plan_internal<'a>(
     }
     let serial_affinity_imports: Vec<String> =
         serial_import_set.into_iter().map(str::to_owned).collect();
+    gui_files.sort_unstable_by(|a, b| cmp_pytest_target_order(a, b));
+    serial_files.sort_unstable_by(|a, b| cmp_pytest_target_order(a, b));
 
     // When live-display GUI files are present and all cached non-GUI tests together take
     // no longer than spawning a separate Python worker, run them inside the single GUI
@@ -320,7 +322,7 @@ fn build_plan_internal<'a>(
         let shard_overhead = worker_startup + collection_overhead;
         if all_cached && total_non_gui_est <= shard_overhead {
             gui_folded_files.extend(parallel_tests.drain(..).map(|(t, _)| t.key.clone()));
-            gui_folded_files.sort();
+            gui_folded_files.sort_unstable_by(|a, b| cmp_pytest_target_order(a, b));
         }
     }
 

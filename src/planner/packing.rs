@@ -340,6 +340,21 @@ pub(super) fn score_work_units_interned(
     }
 }
 
+/// Compare pytest target strings (`path/to/test_file.py` or `path/to/test_file.py::node`)
+/// in pytest's default directory-entry lexicographical collection order: compare `/` path
+/// components first so `tests/a/test_1.py` precedes `tests/a-b/test_2.py` and
+/// `tests/test_a/test_1.py` precedes `tests/test_a.py`, then compare node IDs within the
+/// same file.
+pub(super) fn cmp_pytest_target_order(a: &str, b: &str) -> Ordering {
+    let (a_file, a_node) = a.split_once("::").unwrap_or((a, ""));
+    let (b_file, b_node) = b.split_once("::").unwrap_or((b, ""));
+    a_file
+        .split('/')
+        .cmp(b_file.split('/'))
+        .then_with(|| a_node.cmp(b_node))
+        .then_with(|| a.cmp(b))
+}
+
 pub(super) fn pack_work_units_interned(
     ctx: &PackingContext<'_>,
     work_units: &[InternedUnit<'_>],
@@ -354,9 +369,13 @@ pub(super) fn pack_work_units_interned(
             continue;
         }
         let id = buckets.len();
+        let mut files = std::mem::take(&mut scratch.bucket_files[idx]);
+        // Preserve pytest's default lexicographical collection/execution order within
+        // each static shard after LPT shard assignment finishes (#171).
+        files.sort_unstable_by(|a, b| cmp_pytest_target_order(a, b));
         buckets.push(Bucket {
             id,
-            files: std::mem::take(&mut scratch.bucket_files[idx]),
+            files,
             estimated_secs: scratch.estimated_secs[idx],
             import_overhead_secs: scratch.import_secs[idx],
             affinity_groups: summarize_affinity(
