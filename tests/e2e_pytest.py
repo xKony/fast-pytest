@@ -2357,6 +2357,7 @@ collect_ignore_glob = ["test_glob_*.py"]
         run_subdir_rootdir_timing_cache_regression(binary, pytest_override, tmp_dir)
         run_root_config_pin_regression(binary, pytest_override, tmp_dir)
         run_static_shard_order_regression(binary, pytest_override, tmp_dir)
+        run_collinear_import_cost_regression(binary, pytest_override, tmp_dir)
 
         print("All E2E tests passed!")
     finally:
@@ -3247,6 +3248,115 @@ def run_static_shard_order_regression(
         repo,
     )
     assert "PASSED (3 passed)" in res_run.stdout, (res_run.stdout, res_run.stderr)
+
+
+def run_collinear_import_cost_regression(
+    binary: Path, pytest_override: str, tmp_dir: Path
+) -> None:
+    """Issue #170: collinear non-ubiquitous imports must share attributed collection
+    cost symmetrically instead of piling onto the first library alphabetically, and
+    single-run warm collection spikes must be damped."""
+    print("Collinear import-cost symmetry and spike dampening regression (#170)...")
+    repo = tmp_dir / "collinear-import-cost-repo"
+    fake_pkgs = tmp_dir / "collinear-fake-site-packages"
+    collinear_pkgs = [
+        ("dotenv", 0.01),
+        ("lightgbm", 0.12),
+        ("openai", 0.30),
+        ("pandas", 0.12),
+        ("sklearn", 0.15),
+        ("xgboost", 0.12),
+        ("yfinance", 0.12),
+    ]
+    for pkg, sleep_s in [*collinear_pkgs, ("plotly", 0.25)]:
+        spike_hook = (
+            "spike = float(os.environ.get('FAST_PYTEST_E2E_DOTENV_SPIKE', '0'))\n"
+            "if spike > 0:\n"
+            "    time.sleep(spike)\n"
+            if pkg == "dotenv"
+            else ""
+        )
+        write_file(
+            fake_pkgs / f"{pkg}.py",
+            f"import os, time\ntime.sleep({sleep_s})\n{spike_hook}VALUE = '{pkg}'\n",
+        )
+
+    write_file(
+        repo / "tests" / "test_ml_a.py",
+        "import dotenv, lightgbm, openai, pandas, sklearn, xgboost, yfinance\n\n\n"
+        "def test_ml_a():\n"
+        "    assert openai.VALUE == 'openai'\n",
+    )
+    write_file(
+        repo / "tests" / "test_ml_b.py",
+        "import dotenv, lightgbm, openai, pandas, plotly, sklearn, xgboost, yfinance\n\n\n"
+        "def test_ml_b():\n"
+        "    assert plotly.VALUE == 'plotly'\n",
+    )
+    write_file(
+        repo / "tests" / "test_pure.py",
+        "def test_pure():\n    assert True\n",
+    )
+
+    env = os.environ.copy()
+    prev_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = str(fake_pkgs) + (os.pathsep + prev_pp if prev_pp else "")
+
+    res = run_cmd(
+        [str(binary), "--static", "-j", "3", "--pytest", pytest_override],
+        repo,
+        env=env,
+    )
+    assert "PASSED (3 passed)" in res.stdout, (res.stdout, res.stderr)
+
+    cache = json.loads((repo / ".fast-pytest-cache.json").read_text(encoding="utf-8"))
+    costs = {
+        k.removeprefix("__meta__/import_cost/"): v
+        for k, v in cache.items()
+        if k.startswith("__meta__/import_cost/")
+    }
+    collinear_names = [name for name, _ in collinear_pkgs]
+    for name in collinear_names:
+        assert name in costs, costs
+        assert costs[name] > 0.05, f"collinear library {name} collapsed near zero: {costs}"
+        assert abs(costs[name] - costs["dotenv"]) < 0.01, (
+            f"collinear libraries diverged ({name}={costs[name]} vs dotenv={costs['dotenv']}): {costs}"
+        )
+    assert costs["plotly"] > 0.15, costs
+
+    # Single-run warm spike on an isolated library must stay strongly damped.
+    spike_repo = tmp_dir / "warm-spike-import-cost-repo"
+    write_file(
+        spike_repo / "tests" / "test_env.py",
+        "import dotenv\n\n\ndef test_env():\n    assert dotenv.VALUE == 'dotenv'\n",
+    )
+    write_file(
+        spike_repo / "tests" / "test_pure.py",
+        "def test_pure():\n    assert True\n",
+    )
+    write_file(
+        spike_repo / ".fast-pytest-cache.json",
+        json.dumps(
+            {
+                "tests/test_env.py": 0.05,
+                "tests/test_pure.py": 0.05,
+                "__meta__/base_collection_secs": 0.05,
+                "__meta__/import_cost/dotenv": 0.05,
+            }
+        ),
+    )
+    spike_env = env.copy()
+    spike_env["FAST_PYTEST_E2E_DOTENV_SPIKE"] = "2.5"
+    res_spike = run_cmd(
+        [str(binary), "--static", "-j", "2", "--pytest", pytest_override],
+        spike_repo,
+        env=spike_env,
+    )
+    assert "PASSED (2 passed)" in res_spike.stdout, (res_spike.stdout, res_spike.stderr)
+    spike_cache = json.loads(
+        (spike_repo / ".fast-pytest-cache.json").read_text(encoding="utf-8")
+    )
+    assert spike_cache["__meta__/import_cost/dotenv"] < 0.50, spike_cache
 
 
 if __name__ == "__main__":

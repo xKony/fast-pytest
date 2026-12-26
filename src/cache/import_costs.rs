@@ -1,6 +1,6 @@
-//! Non-negative projected coordinate descent estimator for per-library import costs.
+//! Symmetric, spike-resistant non-negative estimator for per-library import costs.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use super::{TimingCache, BASE_COLLECTION_KEY, IMPORT_COST_PREFIX, MAX_STARTUP_OVERHEAD_SECS};
 
@@ -9,13 +9,181 @@ const IMPORT_PRIOR_RIDGE: f64 = 0.05;
 const BASE_PRIOR_RIDGE_NO_EMPTY: f64 = 0.5;
 const IMPORT_NEW_RIDGE: f64 = 1e-3;
 const BASE_NEW_RIDGE: f64 = 0.05;
-const IMPORT_FIT_MAX_ITERS: usize = 60;
-const IMPORT_FIT_TOL: f64 = 1e-6;
+const IMPORT_FIT_MAX_ITERS: usize = 400;
+const IMPORT_FIT_TOL: f64 = 1e-7;
+/// Positive-residual Huber transition threshold (seconds). Rows whose observed
+/// collection time exceeds prediction by more than this contribute bounded linear
+/// gradient so one CPU-starved sample cannot drag clean rows upward.
+const POSITIVE_HUBER_DELTA_SECS: f64 = 0.35;
+/// Maximum single-library cost (seconds) committed from a cold or reset fit so an
+/// uncorroborated collection spike cannot poison the next warm auto-tuning run.
+const COLD_MAX_IMPORT_COST_SECS: f64 = 5.0;
+/// Absolute upper bound (seconds) for any single library's cached import cost.
+const MAX_IMPORT_COST_SECS: f64 = 8.0;
+/// Upper bound (seconds) for baseline pytest collection overhead without new imports.
+const MAX_BASE_COLLECTION_SECS: f64 = 3.0;
+/// Warm-update upward spike dampening parameters: cap the EMA target for a
+/// non-contradicted prior at `prev * WARM_UPWARD_SPIKE_MULT + add`.
+const WARM_UPWARD_SPIKE_MULT: f64 = 2.0;
+const WARM_UPWARD_IMPORT_ADD_SECS: f64 = 1.0;
+const WARM_UPWARD_BASE_ADD_SECS: f64 = 0.5;
 const CONTRADICTION_MIN_SECS: f64 = 0.15;
 const CONTRADICTION_RATIO: f64 = 0.85;
 
+#[derive(Clone, Copy)]
+struct CostBounds {
+    cold_max: f64,
+    hard_max: f64,
+    warm_upward_add: f64,
+}
+
+const IMPORT_COST_BOUNDS: CostBounds = CostBounds {
+    cold_max: COLD_MAX_IMPORT_COST_SECS,
+    hard_max: MAX_IMPORT_COST_SECS,
+    warm_upward_add: WARM_UPWARD_IMPORT_ADD_SECS,
+};
+
+const BASE_COLLECTION_BOUNDS: CostBounds = CostBounds {
+    cold_max: MAX_BASE_COLLECTION_SECS,
+    hard_max: MAX_BASE_COLLECTION_SECS,
+    warm_upward_add: WARM_UPWARD_BASE_ADD_SECS,
+};
+
+#[derive(Clone, Copy)]
+enum CostUpdateKind {
+    Cold,
+    Warm { prev: f64 },
+    Contradicted { direct_upper_bound: Option<f64> },
+}
+
 fn is_lower_bound_contradiction(prior: f64, observed_upper: f64) -> bool {
     prior - observed_upper > CONTRADICTION_MIN_SECS && observed_upper < prior * CONTRADICTION_RATIO
+}
+
+fn commit_fitted_cost(fitted: f64, kind: CostUpdateKind, bounds: CostBounds) -> f64 {
+    match kind {
+        CostUpdateKind::Cold => fitted.clamp(0.0, bounds.cold_max),
+        CostUpdateKind::Contradicted { direct_upper_bound } => {
+            let bounded = direct_upper_bound.map_or(fitted, |upper| fitted.min(upper));
+            bounded.clamp(0.0, bounds.cold_max)
+        }
+        CostUpdateKind::Warm { prev } => {
+            let prev = prev.clamp(0.0, bounds.hard_max);
+            let upward_cap =
+                (prev * WARM_UPWARD_SPIKE_MULT + bounds.warm_upward_add).min(bounds.hard_max);
+            let damped_target = fitted.clamp(0.0, upward_cap);
+            ((1.0 - IMPORT_COST_EMA_ALPHA) * prev + IMPORT_COST_EMA_ALPHA * damped_target)
+                .clamp(0.0, bounds.hard_max)
+        }
+    }
+}
+
+fn compute_asymmetric_huber_row_grads(
+    rows: &[(Vec<usize>, f64)],
+    point: &[f64],
+    row_grads: &mut [f64],
+) {
+    for ((indices, y), grad) in rows.iter().zip(row_grads.iter_mut()) {
+        let pred: f64 = indices.iter().map(|&idx| point[idx]).sum();
+        // Derivative of asymmetric Huber loss w.r.t. prediction: quadratic when over-predicting
+        // or within delta (hard lower-bound signal), bounded at -delta for large positive spikes.
+        *grad = (pred - y).max(-POSITIVE_HUBER_DELTA_SECS);
+    }
+}
+
+/// Minimize the ridge-regularized asymmetric-Huber objective over `[0, MAX_STARTUP_OVERHEAD_SECS]`
+/// using diagonally preconditioned FISTA with adaptive gradient restart.
+///
+/// Every gradient update reads only the synchronized iterate `z`, so collinear columns with
+/// identical priors and ridge weights receive bit-for-bit identical estimates regardless of
+/// alphabetical variable order.
+fn solve_symmetric_huber_nnls(
+    rows: &[(Vec<usize>, f64)],
+    adj: &[Vec<usize>],
+    prior_vals: &[f64],
+    lambdas: &[f64],
+    initial_w: Vec<f64>,
+) -> Vec<f64> {
+    let num_vars = initial_w.len();
+    let num_rows = rows.len();
+    // Exact separable diagonal majorizer from Jensen's inequality on each binary row:
+    // L_j = lambda_j + sum_{r in adj[j]} |R_r|.
+    let lip: Vec<f64> = (0..num_vars)
+        .map(|var_idx| {
+            let row_weight: f64 = adj[var_idx]
+                .iter()
+                .map(|&row_idx| rows[row_idx].0.len() as f64)
+                .sum();
+            lambdas[var_idx] + row_weight
+        })
+        .collect();
+
+    let mut w = initial_w;
+    let mut z = w.clone();
+    let mut w_next = vec![0.0_f64; num_vars];
+    let mut row_grads = vec![0.0_f64; num_rows];
+    let mut t = 1.0_f64;
+
+    for _ in 0..IMPORT_FIT_MAX_ITERS {
+        compute_asymmetric_huber_row_grads(rows, &z, &mut row_grads);
+
+        let mut restart_dot = 0.0_f64;
+        let mut max_step = 0.0_f64;
+        let mut max_grad_step = 0.0_f64;
+
+        for var_idx in 0..num_vars {
+            if adj[var_idx].is_empty() {
+                w_next[var_idx] = w[var_idx];
+                continue;
+            }
+            let data_grad: f64 = adj[var_idx].iter().map(|&r| row_grads[r]).sum();
+            let grad = lambdas[var_idx] * (z[var_idx] - prior_vals[var_idx]) + data_grad;
+            let next = (z[var_idx] - grad / lip[var_idx]).clamp(0.0, MAX_STARTUP_OVERHEAD_SECS);
+            w_next[var_idx] = next;
+            let grad_step = z[var_idx] - next;
+            let move_step = next - w[var_idx];
+            restart_dot += lip[var_idx] * grad_step * move_step;
+            max_grad_step = max_grad_step.max(grad_step.abs());
+            max_step = max_step.max(move_step.abs());
+        }
+
+        if restart_dot > 0.0 {
+            // Momentum overshot: restart from `w` with a guaranteed-monotone MM step.
+            z.copy_from_slice(&w);
+            t = 1.0;
+            compute_asymmetric_huber_row_grads(rows, &z, &mut row_grads);
+            max_step = 0.0;
+            for var_idx in 0..num_vars {
+                if adj[var_idx].is_empty() {
+                    continue;
+                }
+                let data_grad: f64 = adj[var_idx].iter().map(|&r| row_grads[r]).sum();
+                let grad = lambdas[var_idx] * (w[var_idx] - prior_vals[var_idx]) + data_grad;
+                let next = (w[var_idx] - grad / lip[var_idx]).clamp(0.0, MAX_STARTUP_OVERHEAD_SECS);
+                max_step = max_step.max((next - w[var_idx]).abs());
+                w[var_idx] = next;
+                z[var_idx] = next;
+            }
+            if max_step < IMPORT_FIT_TOL {
+                break;
+            }
+            continue;
+        }
+
+        let t_next = 0.5 * (1.0 + (1.0 + 4.0 * t * t).sqrt());
+        let beta = (t - 1.0) / t_next;
+        for var_idx in 0..num_vars {
+            z[var_idx] = w_next[var_idx] + beta * (w_next[var_idx] - w[var_idx]);
+            w[var_idx] = w_next[var_idx];
+        }
+        t = t_next;
+
+        if max_step < IMPORT_FIT_TOL && max_grad_step < IMPORT_FIT_TOL {
+            break;
+        }
+    }
+
+    w
 }
 
 /// One Python process's newly imported affinity libraries paired with its measured
@@ -54,7 +222,7 @@ pub fn cached_base_collection(cache: &TimingCache) -> Option<f64> {
 }
 
 /// Fit and EMA-smooth per-library import/collection costs and baseline collection overhead
-/// from observed `CollectionSample`s using non-negative projected coordinate descent.
+/// from observed `CollectionSample`s using symmetric, spike-resistant non-negative fitting.
 ///
 /// Only libraries appearing in `samples` are updated; previously cached libraries absent
 /// from a partial (e.g. `--changed`) run remain untouched.
@@ -110,7 +278,7 @@ pub fn update_import_costs(cache: &mut TimingCache, samples: &[CollectionSample]
     // ubiquitous with a prior contradicted by a faster observed sample).
     let mut active_libs: Vec<&str> = Vec::new();
     let mut frozen_prior_sum = 0.0_f64;
-    let mut frozen_libs: HashSet<&str> = HashSet::new();
+    let mut frozen_libs: Vec<&str> = Vec::new();
     let single_sample_multi_import = num_rows == 1 && deduped_samples[0].0.len() > 1;
 
     for (&lib, &count) in &lib_row_counts {
@@ -134,8 +302,8 @@ pub fn update_import_costs(cache: &mut TimingCache, samples: &[CollectionSample]
                 Some(p) if num_rows > 1 || single_sample_multi_import => {
                     // Hold an existing non-contradicted ubiquitous prior steady rather than
                     // letting it absorb the shared minimum collection time of sibling libraries.
-                    frozen_libs.insert(lib);
-                    frozen_prior_sum += p;
+                    frozen_libs.push(lib);
+                    frozen_prior_sum += p.clamp(0.0, MAX_IMPORT_COST_SECS);
                     continue;
                 }
                 Some(_) => {
@@ -145,6 +313,13 @@ pub fn update_import_costs(cache: &mut TimingCache, samples: &[CollectionSample]
             }
         }
         active_libs.push(lib);
+    }
+
+    if !frozen_libs.is_empty() && is_lower_bound_contradiction(frozen_prior_sum, min_raw_y_all) {
+        for lib in frozen_libs.drain(..) {
+            cache.remove(&format!("{IMPORT_COST_PREFIX}{lib}"));
+        }
+        frozen_prior_sum = 0.0;
     }
 
     // If no active libraries remain and there is no genuinely import-free sample, avoid
@@ -175,22 +350,15 @@ pub fn update_import_costs(cache: &mut TimingCache, samples: &[CollectionSample]
             adj[var_idx].push(row_idx);
         }
 
-        // Check whether the sum of all priors covering this row (including frozen ubiquitous
-        // libraries) significantly exceeds the observed collection time.
-        let all_libs_have_prior = unique_imports
+        // Non-negativity guarantees any sum of known priors in a row is a lower bound
+        // on the row's observed collection time, even when uncached libraries also appear.
+        let sum_known_priors: f64 = unique_imports
             .iter()
-            .all(|imp| frozen_libs.contains(imp) || existing_costs.contains_key(*imp));
-        if all_libs_have_prior {
-            if let Some(bp) = base_prior {
-                let sum_p: f64 = unique_imports
-                    .iter()
-                    .filter_map(|imp| existing_costs.get(*imp))
-                    .sum::<f64>()
-                    + bp;
-                if is_lower_bound_contradiction(sum_p, *y_raw) {
-                    raw_row_contradictions.push(indices.clone());
-                }
-            }
+            .filter_map(|imp| existing_costs.get(*imp))
+            .sum::<f64>()
+            + base_prior.unwrap_or(0.0);
+        if sum_known_priors > 0.0 && is_lower_bound_contradiction(sum_known_priors, *y_raw) {
+            raw_row_contradictions.push(indices.clone());
         }
 
         let y_adj = (y_raw - frozen_prior_sum).max(0.0);
@@ -226,7 +394,7 @@ pub fn update_import_costs(cache: &mut TimingCache, samples: &[CollectionSample]
 
     let has_empty_sample = rows.iter().any(|(indices, _)| indices.len() == 1);
     let mut lambdas: Vec<f64> = Vec::with_capacity(num_vars);
-    let mut w: Vec<f64> = Vec::with_capacity(num_vars);
+    let mut prior_vals: Vec<f64> = Vec::with_capacity(num_vars);
     for (idx, &prior) in priors.iter().enumerate() {
         let is_base = idx == base_idx;
         let lam = if contradicted[idx] || prior.is_none() {
@@ -241,80 +409,44 @@ pub fn update_import_costs(cache: &mut TimingCache, samples: &[CollectionSample]
             IMPORT_PRIOR_RIDGE
         };
         lambdas.push(lam);
-        w.push(if contradicted[idx] {
+        let hard_max = if is_base {
+            MAX_BASE_COLLECTION_SECS
+        } else {
+            MAX_IMPORT_COST_SECS
+        };
+        prior_vals.push(if contradicted[idx] {
             0.0
         } else {
-            prior.unwrap_or(0.0)
+            prior.unwrap_or(0.0).clamp(0.0, hard_max)
         });
     }
 
-    let mut residuals: Vec<f64> = rows
-        .iter()
-        .map(|(indices, y)| y - indices.iter().map(|&idx| w[idx]).sum::<f64>())
-        .collect();
-
-    for _ in 0..IMPORT_FIT_MAX_ITERS {
-        let mut max_delta = 0.0_f64;
-        for var_idx in 0..num_vars {
-            if adj[var_idx].is_empty() {
-                continue;
-            }
-            let prior_val = if contradicted[var_idx] {
-                0.0
-            } else {
-                priors[var_idx].unwrap_or(0.0)
-            };
-            let lam = lambdas[var_idx];
-            let mut num = lam * prior_val;
-            let mut den = lam;
-            for &row_idx in &adj[var_idx] {
-                num += residuals[row_idx] + w[var_idx];
-                den += 1.0;
-            }
-            let new_w = (num / den).clamp(0.0, MAX_STARTUP_OVERHEAD_SECS);
-            let delta = new_w - w[var_idx];
-            if delta != 0.0 {
-                w[var_idx] = new_w;
-                for &row_idx in &adj[var_idx] {
-                    residuals[row_idx] -= delta;
-                }
-                max_delta = max_delta.max(delta.abs());
-            }
-        }
-        if max_delta < IMPORT_FIT_TOL {
-            break;
-        }
-    }
+    let initial_w = prior_vals.clone();
+    let w = solve_symmetric_huber_nnls(&rows, &adj, &prior_vals, &lambdas, initial_w);
 
     for (idx, &lib) in active_libs.iter().enumerate() {
-        let updated = if contradicted[idx] {
-            if directly_contradicted[idx] {
-                w[idx].min(min_raw_ys[idx])
-            } else {
-                w[idx]
+        let kind = if contradicted[idx] {
+            CostUpdateKind::Contradicted {
+                direct_upper_bound: directly_contradicted[idx].then_some(min_raw_ys[idx]),
             }
+        } else if let Some(prev) = priors[idx] {
+            CostUpdateKind::Warm { prev }
         } else {
-            match priors[idx] {
-                Some(prev) => (1.0 - IMPORT_COST_EMA_ALPHA) * prev + IMPORT_COST_EMA_ALPHA * w[idx],
-                None => w[idx],
-            }
+            CostUpdateKind::Cold
         };
+        let updated = commit_fitted_cost(w[idx], kind, IMPORT_COST_BOUNDS);
         cache.insert(format!("{IMPORT_COST_PREFIX}{lib}"), updated);
     }
-    let updated_base = if contradicted[base_idx] {
-        if directly_contradicted[base_idx] {
-            w[base_idx].min(min_raw_ys[base_idx])
-        } else {
-            w[base_idx]
+    let base_kind = if contradicted[base_idx] {
+        CostUpdateKind::Contradicted {
+            direct_upper_bound: directly_contradicted[base_idx].then_some(min_raw_ys[base_idx]),
         }
+    } else if let Some(prev) = priors[base_idx] {
+        CostUpdateKind::Warm { prev }
     } else {
-        match priors[base_idx] {
-            Some(prev) => {
-                (1.0 - IMPORT_COST_EMA_ALPHA) * prev + IMPORT_COST_EMA_ALPHA * w[base_idx]
-            }
-            None => w[base_idx],
-        }
+        CostUpdateKind::Cold
     };
+    let updated_base = commit_fitted_cost(w[base_idx], base_kind, BASE_COLLECTION_BOUNDS);
     cache.insert(BASE_COLLECTION_KEY.to_string(), updated_base);
 }
 
@@ -465,5 +597,249 @@ mod tests {
         assert!((costs["polars"] - 0.92).abs() < 0.05, "costs={costs:?}");
         assert!((costs["openpyxl"] - 0.47).abs() < 0.05, "costs={costs:?}");
         assert!((costs["pandas"] - 1.92).abs() < 0.05, "costs={costs:?}");
+    }
+
+    #[test]
+    fn update_import_costs_should_split_collinear_non_ubiquitous_group_symmetrically() {
+        let group = [
+            "dotenv", "lightgbm", "openai", "pandas", "sklearn", "xgboost", "yfinance",
+        ];
+        let mut with_plotly: Vec<String> = group.iter().map(|s| (*s).to_string()).collect();
+        with_plotly.push("plotly".to_string());
+        let samples = vec![
+            CollectionSample {
+                imports: group.iter().map(|s| (*s).to_string()).collect(),
+                secs: 25.10,
+            },
+            CollectionSample {
+                imports: with_plotly,
+                secs: 28.80,
+            },
+            CollectionSample {
+                imports: Vec::new(),
+                secs: 0.10,
+            },
+        ];
+
+        let mut cache = TimingCache::new();
+        update_import_costs(&mut cache, &samples);
+        let costs = cached_import_costs(&cache);
+        let base = cached_base_collection(&cache).expect("base collection secs");
+
+        assert!((base - 0.10).abs() < 0.03, "base={base}");
+        assert!((costs["plotly"] - 3.70).abs() < 0.05, "costs={costs:?}");
+        let expected_share = 25.00 / 7.0;
+        for lib in group {
+            assert!(
+                (costs[lib] - expected_share).abs() < 0.05,
+                "expected {lib} near {expected_share:.3}s, got {:.4}s ({costs:?})",
+                costs[lib]
+            );
+            assert!(
+                (costs[lib] - costs[group[0]]).abs() < 1e-9,
+                "collinear libraries must be bit-for-bit symmetric: {costs:?}"
+            );
+        }
+
+        // Renaming the first library alphabetically to sort last must yield the exact same share.
+        let renamed_samples: Vec<CollectionSample> = samples
+            .into_iter()
+            .map(|s| CollectionSample {
+                imports: s
+                    .imports
+                    .into_iter()
+                    .map(|imp| {
+                        if imp == "dotenv" {
+                            "zzz_dotenv".to_string()
+                        } else {
+                            imp
+                        }
+                    })
+                    .collect(),
+                secs: s.secs,
+            })
+            .collect();
+        let mut renamed_cache = TimingCache::new();
+        update_import_costs(&mut renamed_cache, &renamed_samples);
+        let renamed_costs = cached_import_costs(&renamed_cache);
+        assert!(
+            (renamed_costs["zzz_dotenv"] - costs["dotenv"]).abs() < 1e-9,
+            "alphabetical order must not change attribution: orig={costs:?}, renamed={renamed_costs:?}"
+        );
+    }
+
+    #[test]
+    fn update_import_costs_should_dampen_in_batch_collection_spike() {
+        let mut cache = TimingCache::new();
+        let samples = vec![
+            CollectionSample {
+                imports: Vec::new(),
+                secs: 0.05,
+            },
+            CollectionSample {
+                imports: vec!["pandas".to_string()],
+                secs: 1.90,
+            },
+            CollectionSample {
+                imports: vec!["pandas".to_string()],
+                secs: 2.00,
+            },
+            CollectionSample {
+                imports: vec!["pandas".to_string()],
+                secs: 25.00,
+            },
+        ];
+
+        update_import_costs(&mut cache, &samples);
+        let costs = cached_import_costs(&cache);
+        let base = cached_base_collection(&cache).expect("base collection secs");
+        assert!((base - 0.05).abs() < 0.10, "base={base}");
+        assert!(
+            costs["pandas"] < 2.40 && costs["pandas"] > 1.75,
+            "single spiked row should be damped instead of averaging to ~9.6s: {costs:?}"
+        );
+
+        // Cross-row spike on a combined import set must not drag isolated clean rows upward.
+        let mut cross_cache = TimingCache::new();
+        let cross_samples = vec![
+            CollectionSample {
+                imports: Vec::new(),
+                secs: 0.05,
+            },
+            CollectionSample {
+                imports: vec!["dotenv".to_string()],
+                secs: 0.13,
+            },
+            CollectionSample {
+                imports: vec!["pandas".to_string()],
+                secs: 1.95,
+            },
+            CollectionSample {
+                imports: vec!["dotenv".to_string(), "pandas".to_string()],
+                secs: 25.00,
+            },
+        ];
+        update_import_costs(&mut cross_cache, &cross_samples);
+        let cross_costs = cached_import_costs(&cross_cache);
+        assert!(
+            cross_costs["dotenv"] < 0.60,
+            "cross-row spike poisoned dotenv: {cross_costs:?}"
+        );
+        assert!(
+            cross_costs["pandas"] < 2.50,
+            "cross-row spike poisoned pandas: {cross_costs:?}"
+        );
+    }
+
+    #[test]
+    fn update_import_costs_should_clamp_uncorroborated_cold_collection_spike() {
+        let mut cache = TimingCache::new();
+        let samples = vec![
+            CollectionSample {
+                imports: Vec::new(),
+                secs: 12.0,
+            },
+            CollectionSample {
+                imports: vec!["dotenv".to_string()],
+                secs: 37.0,
+            },
+        ];
+
+        update_import_costs(&mut cache, &samples);
+        let costs = cached_import_costs(&cache);
+        let base = cached_base_collection(&cache).expect("base collection secs");
+        assert!(
+            base <= MAX_BASE_COLLECTION_SECS + 1e-9,
+            "base collection spike should be clamped: {base}"
+        );
+        assert!(
+            costs["dotenv"] <= COLD_MAX_IMPORT_COST_SECS + 1e-9,
+            "cold single-library spike should be clamped: {costs:?}"
+        );
+    }
+
+    #[test]
+    fn update_import_costs_should_dampen_single_run_warm_collection_spike() {
+        let mut cache = TimingCache::new();
+        cache.insert(BASE_COLLECTION_KEY.to_string(), 0.05);
+        cache.insert(format!("{IMPORT_COST_PREFIX}dotenv"), 0.08);
+
+        // One CPU-starved run spikes `dotenv` from 0.08s to 25.0s.
+        update_import_costs(
+            &mut cache,
+            &[
+                CollectionSample {
+                    imports: Vec::new(),
+                    secs: 0.05,
+                },
+                CollectionSample {
+                    imports: vec!["dotenv".to_string()],
+                    secs: 25.00,
+                },
+            ],
+        );
+        let after_spike = cached_import_costs(&cache);
+        assert!(
+            after_spike["dotenv"] < 0.50,
+            "warm single-run spike should be strongly damped: {after_spike:?}"
+        );
+
+        // Next clean run contradicts the elevated estimate and snaps back near 0.08s.
+        update_import_costs(
+            &mut cache,
+            &[
+                CollectionSample {
+                    imports: Vec::new(),
+                    secs: 0.05,
+                },
+                CollectionSample {
+                    imports: vec!["dotenv".to_string()],
+                    secs: 0.13,
+                },
+            ],
+        );
+        let recovered = cached_import_costs(&cache);
+        assert!(
+            (recovered["dotenv"] - 0.08).abs() < 0.03,
+            "clean follow-up run should immediately recover: {recovered:?}"
+        );
+    }
+
+    #[test]
+    fn update_import_costs_should_heal_legacy_collinear_poisoned_cache() {
+        let mut cache = TimingCache::new();
+        // Seed the poisoned 0.3.0 cache reported in issue #170.
+        cache.insert(BASE_COLLECTION_KEY.to_string(), 0.05);
+        cache.insert(format!("{IMPORT_COST_PREFIX}dotenv"), 25.0391);
+        cache.insert(format!("{IMPORT_COST_PREFIX}plotly"), 3.7284);
+        for lib in [
+            "lightgbm", "openai", "pandas", "sklearn", "xgboost", "yfinance",
+        ] {
+            cache.insert(format!("{IMPORT_COST_PREFIX}{lib}"), 0.0);
+        }
+
+        let group = [
+            "dotenv", "lightgbm", "openai", "pandas", "sklearn", "xgboost", "yfinance",
+        ];
+        update_import_costs(
+            &mut cache,
+            &[
+                CollectionSample {
+                    imports: Vec::new(),
+                    secs: 0.05,
+                },
+                CollectionSample {
+                    imports: group.iter().map(|s| (*s).to_string()).collect(),
+                    secs: 14.05,
+                },
+            ],
+        );
+        let healed = cached_import_costs(&cache);
+        for lib in group {
+            assert!(
+                (healed[lib] - 2.0).abs() < 0.05,
+                "expected poisoned collinear group to heal symmetrically near 2.0s: {healed:?}"
+            );
+        }
     }
 }
