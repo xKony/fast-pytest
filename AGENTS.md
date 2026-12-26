@@ -9,6 +9,6 @@
 - If a unit/E2E test fails due to global `commit.gpgsign = true`, rerun with `GIT_CONFIG_GLOBAL=NUL` and `GIT_CONFIG_NOSYSTEM=1`.
 - After fixing a GitHub issue, commit the changes and close the issue via `gh issue close`. Keep commits local unless pushing is requested (or part of an explicit release task).
 - If `git commit` blocks on an SSH signing passphrase prompt, cancel it, leave changes staged, and report to the user (only use `--no-gpg-sign` when explicitly approved).
-- For releases, bump `Cargo.toml` and `Cargo.lock`, open and merge a PR from `dev` to `main`, wait for CI to pass on `main`, and tag `vX.Y.Z` once CI is green.
+- For releases, bump `Cargo.toml` and `Cargo.lock`, then open and merge a PR from `dev` to `main` once CI is green; pushing the new untagged version to `main` automatically creates tag `vX.Y.Z`, publishes the GitHub Release, and publishes to PyPI (manual `vX.Y.Z` tag pushes also still work).
 - On PowerShell, pass multi-line `gh` bodies/comments via a temp file (`--body-file`) or a single-quoted here-string, and run distinct commands separately instead of chaining unrelated commands.
 - If a package or tool is missing that is essential to properly test or verify a change before marking it done, ask the user to install it (or approve installing it) instead of skipping verification.
