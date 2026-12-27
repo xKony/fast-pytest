@@ -2546,9 +2546,7 @@ def run_coverage_junit_flag_sources_regression(
     repo = tmp_dir / "flag-sources-repo"
     write_file(
         repo / "pyproject.toml",
-        """[tool.pytest.ini_options]
-addopts = "--cov=calc --cov-report=xml:cov.xml"
-""",
+        "[tool.pytest.ini_options]\n",
     )
     write_file(
         repo / "calc.py",
@@ -2570,6 +2568,12 @@ addopts = "--cov=calc --cov-report=xml:cov.xml"
 
     # 1. Coverage report in pyproject addopts with parallel shards.
     if has_pytest_cov:
+        write_file(
+            repo / "pyproject.toml",
+            """[tool.pytest.ini_options]
+addopts = "--cov=calc --cov-report=xml:cov.xml"
+""",
+        )
         for scheduler in ("dynamic", "static"):
             res = run_cmd(
                 [
