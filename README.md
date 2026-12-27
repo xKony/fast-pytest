@@ -12,7 +12,7 @@ On Windows, `pytest-xdist` often feels slower than expected because it spawns N 
 
 ## How it works
 
-![pytest-xdist vs fast-pytest](assets/how-it-works.gif)
+![pytest vs pytest-xdist vs fast-pytest](assets/how-it-works.gif)
 
 | Capability | `pytest` | `pytest-xdist` | `fast-pytest` |
 | --- | --- | --- | --- |
@@ -103,27 +103,32 @@ See [docs/](docs/README.md) for the full [CLI & configuration reference](docs/cl
 
 ## Benchmarks
 
+All timings, memory, and CPU metrics below were measured on Windows 11 (AMD Ryzen 7 5700X, 8 physical / 16 logical threads, AC power / Balanced plan) with `fast-pytest` v0.3.0 and `pytest-xdist` 3.9.0. **Peak/Avg RAM** is summed Working Set across the root process and all live descendants; **CPU Time** is total user + kernel CPU time across the process tree (Win32 Job Object; **Avg CPU Util** = CPU time / wall time, where 100% = one full core). See [bench/README.md](bench/README.md) for telemetry methodology and OS notes.
+
 ### Real-world open-source repos
 
-Measured on Windows (16-thread CPU, Python 3.13 `.venv`, `-j 4`, wall-clock time):
+Measured with `python bench/real_repos/orchestrator.py` (3-run median, Python 3.13.5 `.venv`, `-j 4` / `-n 4`, JUnit per-test parity verified):
 
-| Repository | Test Files | `pytest` (sequential) | `fast-pytest -j 4` (cold) | `fast-pytest -j 4` (warm) | Warm Speedup |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| [pallets/flask](https://github.com/pallets/flask) | 22 | 6.63s | 2.37s | 1.78s | 3.7x |
-| [pallets/click](https://github.com/pallets/click) | 43 | 10.93s | 5.43s | 3.25s | 3.4x |
-| [Textualize/rich](https://github.com/Textualize/rich) | 63 | 8.89s | 4.44s | 2.81s | 3.2x |
-| [encode/starlette](https://github.com/encode/starlette) | 31 | 20.51s | 8.61s | 6.91s (`5.44s` at `-j 8`) | 3.0x (`3.8x` at `-j 8`) |
+| Repository | Files | `pytest` (seq) | `pytest-xdist -n 4` | `fast-pytest -j 4` (cold) | `fast-pytest -j 4` (warm) | Peak RAM (`xdist` → `fast-pytest`) | Proc CPU (`xdist` → `fast-pytest`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [pallets/flask](https://github.com/pallets/flask) (`49943b5`) | 22 | 3.66s | 3.66s (1.00x) | 2.79s (1.31x) | **2.33s (1.57x)** | 209.7 MB → **167.3 MB** (-20%) | 9.31s → **7.72s** |
+| [pallets/click](https://github.com/pallets/click) (`656c391`) | 43 | 7.16s | 7.35s (0.97x) | **4.87s (1.47x)** | 4.87s\* (1.47x) | 590.5 MB → **252.9 MB** (-57%) | 25.70s → **14.48s** |
+| [Textualize/rich](https://github.com/Textualize/rich) (`7d14833`) | 63 | 6.50s | 5.33s (1.22x) | 3.23s (2.01x) | **2.90s (2.24x)** | 257.7 MB → **190.9 MB** (-26%) | 11.58s → **6.66s** |
+| [encode/starlette](https://github.com/encode/starlette) (`2cbdcfb`)† | 31 | 14.90s | 7.48s (`8.32s` at `-n 8`) | 10.32s (1.44x) | 7.84s (**`5.43s` / 2.74x** at `-j 8`) | 415.0 MB → **347.4 MB** (`767.9` → **518.6 MB** at 8w) | 21.89s → 24.81s (`43.83s` → **33.47s** at 8w) |
 
-All four runs matched sequential `pytest` test counts identically. On `starlette`, editing `starlette/schemas.py` with `--changed` selected 1 of 31 test files; on `rich`, editing `rich/bar.py` selected 1 of 63 (`tests/test_block_bar.py`).
+- All four repositories matched sequential `pytest` test counts identically across runners (`flask`: 494 passed; `click`: 2,597 passed / 109 skipped / 1 xfailed; `rich`: 984 passed / 23 skipped; `starlette`: 1,407 passed / 2 skipped / 2 xfailed).
+- \*`pallets/click` sets `addopts = "-m 'not stress'"` in `pyproject.toml`, which `fast-pytest` treats as a filtered run and skips writing the timing cache so `auto` stays in dynamic mode — still 1.47x faster than sequential and using 57% less peak RAM than `pytest-xdist`.
+- †On Windows without symlink privileges, 14 upstream `starlette` tests (`tests/test_staticfiles.py`, `tests/test_config.py`) fail identically across all three runners.
+- With `--changed`: editing `rich/bar.py` selected 1 of 63 files (`tests/test_block_bar.py`) in **0.77s** (8.0x faster, 31.9 MB peak RAM); editing `starlette/schemas.py` selected 1 of 31 files in **1.31s** (11.4x faster, 51.9 MB peak RAM).
 
-Because sharding is file-level, a single slow file sets a floor on full-suite speedup (for example, `rich/tests/test_live.py` takes ~2.3s by itself). Suites with hardcoded shared ports (such as `encode/httpx`, whose `conftest.py` binds port `8000`) need `--serial-pattern` for the files that use that fixture so parallel workers do not collide on the port.
+Because sharding is file-level (with optional outlier splitting), a single slow file sets a floor on full-suite speedup. Suites with hardcoded shared ports (such as `encode/httpx`, whose `conftest.py` binds port `8000`) need `--serial-pattern` for the files that use that fixture so parallel workers do not collide on the port.
 
 ### Business Excel suite (1,000 tests: Polars, Pandas, openpyxl, golden `.xlsx` references)
 
 To benchmark a realistic enterprise Python test suite (heavy data-stack imports, real multi-sheet `.xlsx` input workbooks, golden reference `.xlsx` comparisons, skewed file durations, and shared-file serial tests), run:
 
 ```powershell
-pwsh -ExecutionPolicy Bypass -File .\bench\run_excel_bench.ps1 -Jobs 4 -HighJobs 8
+powershell -ExecutionPolicy Bypass -File .\bench\run_excel_bench.ps1 -Jobs 4 -HighJobs 8
 ```
 
 The generator (`bench/generate_excel_suite.py`) creates 22 real `.xlsx` workbooks (sales, inventory, general ledger inputs + golden references) and 72 test files totaling **1,000 tests**:
@@ -133,20 +138,20 @@ The generator (`bench/generate_excel_suite.py`) creates 22 real `.xlsx` workbook
 - 12 `openpyxl` golden-reference verification files (132 tests)
 - 2 `@pytest.mark.serial` shared-workbook export files (8 tests)
 
-Measured on Windows (Python 3.13 `.venv`, `fast-pytest` v0.2.0, all 1,000 tests passing, `--scheduler auto`):
+Measured on Windows 11 (Python 3.13.5 `.venv`, `pytest` 9.2.0, `pytest-xdist` 3.9.0, `fast-pytest` v0.3.0, all 1,000 tests passing, `--scheduler auto`):
 
-| Runner | Wall Time | Speedup vs Sequential |
-| --- | ---: | ---: |
-| `pytest` (sequential, 1,000 tests) | 42.77s | 1.00x |
-| `pytest-xdist -n 4` (`-m "not serial"` + `-m serial`) | 27.03s | 1.58x |
-| `pytest-xdist -n 8` (`-m "not serial"` + `-m serial`) | 23.69s | 1.81x |
-| `fast-pytest -j 4` (cold, auto → dynamic micro-batched) | 22.21s | 1.93x |
-| `fast-pytest -j 4` (warm cache, auto → static) | 19.73s | 2.17x |
-| `fast-pytest -j 8` (warm cache, auto → static) | 16.21s | 2.64x |
-| `fast-pytest --changed` (`bizapp/polars_pipeline.py` edited) | 11.15s | 3.84x |
-| `fast-pytest --changed` (`bizapp/rules.py` edited) | 3.19s | 13.41x |
+| Runner | Wall Time | Speedup | Peak RAM | Avg RAM | CPU Time | Avg CPU Util |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pytest` (sequential, 1,000 tests) | 15.02s | 1.00x | 130.0 MB | 113.2 MB | 15.94s | 106.1% |
+| `pytest-xdist -n 4` (`-m "not serial"` + `-m serial`) | 9.78s | 1.54x | 552.7 MB | 322.1 MB | 30.78s | 314.9% |
+| `fast-pytest -j 4` (cold, auto → dynamic) | 7.39s | 2.03x | 404.1 MB | 296.1 MB | 27.13s | 366.9% |
+| `fast-pytest -j 4` (warm cache, auto → static) | **6.84s** | **2.19x** | **388.5 MB** | 294.1 MB | **25.41s** | 371.3% |
+| `pytest-xdist -n 8` (`-m "not serial"` + `-m serial`) | 8.07s | 1.86x | 1,044.9 MB | 516.4 MB | 38.75s | 480.3% |
+| `fast-pytest -j 8` (warm cache, auto → static) | **4.36s** | **3.45x** | **742.5 MB** | 493.8 MB | **28.45s** | 653.0% |
+| `fast-pytest --changed` (`bizapp/polars_pipeline.py` edited) | 2.83s | 5.31x | 300.0 MB | 186.5 MB | 10.23s | 361.9% |
+| `fast-pytest --changed` (`bizapp/rules.py` edited) | **0.88s** | **17.01x** | **168.8 MB** | 97.8 MB | **2.53s** | 286.6% |
 
-Notice how `fast-pytest -j 4` beats both `pytest-xdist -n 4` (22.21s vs 27.03s) and even `pytest-xdist -n 8` (23.69s) on a **cold** cache via affinity-matched micro-batched dynamic workers. On a warm cache it switches automatically to balanced static LPT shards — cutting `-j 4` to 19.73s (2.17x) and `-j 8` down to 16.21s (2.64x, vs 23.69s for `pytest-xdist -n 8`) while handling `@pytest.mark.serial` automatically without a separate pass.
+Because `fast-pytest` groups heavy imports instead of loading every library in every worker, `fast-pytest -j 4` (warm) finishes **30% faster** than `pytest-xdist -n 4` (6.84s vs 9.78s) while using **30% less peak RAM** (388.5 MB vs 552.7 MB) and **17% less total CPU** (25.41s vs 30.78s). Even on a **cold** cache, `fast-pytest -j 4` (7.39s, 404.1 MB) beats `pytest-xdist -n 8` (8.07s, 1,044.9 MB) with **61% less peak RAM**. At 8 workers, `fast-pytest -j 8` reaches **4.36s (3.45x)** vs `pytest-xdist -n 8`'s 8.07s (1.86x) while handling `@pytest.mark.serial` automatically without a separate pass.
 
 ### Included synthetic suite
 
@@ -156,14 +161,15 @@ The repo also ships a small synthetic benchmark (22 test files: 12 pure-unit, 8 
 powershell -ExecutionPolicy Bypass -File .\bench\run_bench.ps1 -Jobs 4
 ```
 
-Measured on Windows (Python 3.15):
+Measured on Windows 11 (Python 3.15.1, `pytest` 9.2.0, `pytest-xdist` 3.9.0, `fast-pytest` v0.3.0):
 
-| Runner | Wall Time | Speedup |
-| --- | ---: | ---: |
-| `pytest` (sequential) | 4.40s | 1.0x |
-| `fast-pytest -j 4` (cold) | 2.59s | 1.7x |
-| `fast-pytest -j 4` (warm cache) | 2.54s | 1.7x |
-| `fast-pytest --changed` (1 module edited) | 1.50s | 2.9x |
+| Runner | Wall Time | Speedup | Peak RAM | Avg RAM | CPU Time | Avg CPU Util |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pytest` (sequential) | 4.64s | 1.00x | 42.7 MB | 40.6 MB | 0.67s | 14.5% |
+| `pytest-xdist -n 4` | 3.23s | 1.44x | 236.5 MB | 169.9 MB | 3.44s | 106.5% |
+| `fast-pytest -j 4` (cold) | 2.71s | 1.71x | 184.7 MB | 140.2 MB | 3.53s | 130.2% |
+| `fast-pytest -j 4` (warm cache) | **2.56s** | **1.81x** | **182.2 MB** | 139.0 MB | **3.12s** | 122.1% |
+| `fast-pytest --changed` (1 module edited) | **1.34s** | **3.48x** | **93.9 MB** | 58.6 MB | **1.42s** | 106.5% |
 
 ## Security & Supply Chain
 
