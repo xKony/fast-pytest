@@ -291,6 +291,7 @@ fn run_pack_interned(
         scratch.estimated_secs[best_idx] += unit.estimated_secs;
         if scratch.emit_buckets {
             scratch.bucket_files[best_idx].push(unit.target.to_string());
+            scratch.bucket_files[best_idx].extend(unit.extra_targets.iter().cloned());
         }
         for &imp_id in ctx.unit_import_ids(unit) {
             if scratch.bucket_imports.insert(best_idx, imp_id) {

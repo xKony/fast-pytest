@@ -18,6 +18,7 @@ pub(super) fn make_test(key: &str, imports: &[&str], conftest: &str, serial: boo
         conftest_dir: conftest.to_string(),
         is_serial: serial,
         test_nodes: BTreeSet::new(),
+        fixture_groups: Vec::new(),
         split_safe: !serial,
     }
 }
@@ -36,6 +37,7 @@ pub(super) fn make_splittable_test(
         conftest_dir: String::new(),
         is_serial: false,
         test_nodes: nodes.iter().map(|n| format!("{key}::{n}")).collect(),
+        fixture_groups: Vec::new(),
         split_safe,
     }
 }
@@ -285,6 +287,7 @@ fn build_plan_should_not_split_when_unsafe_or_disabled() {
 fn work_unit_affinity_summary_should_cap_imports_and_fallback_to_conftest_or_pure_unit() {
     let many_imports = WorkUnit {
         target: "tests/test_a.py".to_string(),
+        grouped_targets: Vec::new(),
         estimated_secs: 1.0,
         affinity_imports: Arc::from([
             "a".to_string(),
@@ -301,6 +304,7 @@ fn work_unit_affinity_summary_should_cap_imports_and_fallback_to_conftest_or_pur
 
     let conftest_only = WorkUnit {
         target: "tests/sub/test_b.py".to_string(),
+        grouped_targets: Vec::new(),
         estimated_secs: 0.5,
         affinity_imports: Arc::from([]),
         conftest_dir: "tests/sub".to_string(),
@@ -309,6 +313,7 @@ fn work_unit_affinity_summary_should_cap_imports_and_fallback_to_conftest_or_pur
 
     let pure = WorkUnit {
         target: "tests/test_c.py".to_string(),
+        grouped_targets: Vec::new(),
         estimated_secs: 0.1,
         affinity_imports: Arc::from([]),
         conftest_dir: String::new(),
@@ -373,15 +378,11 @@ fn build_plan_should_not_split_heavily_skewed_outlier_file() {
 
 #[test]
 fn worth_splitting_slowest_node_should_allow_balanced_outlier_and_reject_tiny_savings() {
-    let balanced = [
-        ("tests/a.py::t1", 0.20),
-        ("tests/a.py::t2", 0.20),
-        ("tests/a.py::t3", 0.20),
-    ];
+    let balanced = [0.20, 0.20, 0.20];
     assert_eq!(worth_splitting_slowest_node(0.60, &balanced), Some(0.20));
 
     // Absolute saving 0.05s < MIN_SPLIT_SAVING_SECS (0.10s) even though ratio is 0.25.
-    let small_abs = [("tests/b.py::t1", 0.15), ("tests/b.py::t2", 0.05)];
+    let small_abs = [0.15, 0.05];
     assert_eq!(worth_splitting_slowest_node(0.20, &small_abs), None);
 }
 
@@ -498,4 +499,79 @@ fn build_plan_should_share_affinity_imports_arc_across_split_nodes() {
         &plan.work_units[1].affinity_imports,
         &plan.work_units[2].affinity_imports
     ));
+}
+
+#[test]
+fn build_plan_should_split_fixture_grouped_file_and_keep_group_together() {
+    let mut test = make_splittable_test(
+        "tests/test_mixed.py",
+        &["numpy"],
+        &["test_fix_1", "test_fix_2", "test_solo"],
+        true,
+    );
+    test.fixture_groups = vec![vec![
+        "tests/test_mixed.py::test_fix_1".to_string(),
+        "tests/test_mixed.py::test_fix_2".to_string(),
+    ]];
+    let mut cache = TimingCache::new();
+    cache.insert("tests/test_mixed.py".to_string(), 10.0);
+    cache.insert("tests/test_mixed.py::test_fix_1".to_string(), 2.5);
+    cache.insert("tests/test_mixed.py::test_fix_2".to_string(), 2.5);
+    cache.insert("tests/test_mixed.py::test_solo".to_string(), 5.0);
+
+    let plan = build_plan(&[test], &cache, 4);
+    assert_eq!(plan.split_files, 1);
+    assert_eq!(plan.split_test_count, 3);
+    assert_eq!(plan.work_units.len(), 2);
+    assert_eq!(plan.parallel_buckets.len(), 2);
+
+    let group_unit = plan
+        .work_units
+        .iter()
+        .find(|u| u.target == "tests/test_mixed.py::test_fix_1")
+        .expect("grouped unit");
+    assert_eq!(
+        group_unit.grouped_targets,
+        vec!["tests/test_mixed.py::test_fix_2".to_string()]
+    );
+    assert!((group_unit.estimated_secs - 5.0).abs() < 1e-9);
+
+    let bucket_of = |target: &str| {
+        plan.parallel_buckets
+            .iter()
+            .position(|b| b.files.iter().any(|f| f == target))
+    };
+    assert_eq!(
+        bucket_of("tests/test_mixed.py::test_fix_1"),
+        bucket_of("tests/test_mixed.py::test_fix_2")
+    );
+    assert_ne!(
+        bucket_of("tests/test_mixed.py::test_fix_1"),
+        bucket_of("tests/test_mixed.py::test_solo")
+    );
+}
+
+#[test]
+fn build_plan_should_not_split_when_fixture_group_dominates_file_time() {
+    let mut test = make_splittable_test(
+        "tests/test_meta.py",
+        &["sklearn"],
+        &["test_m1", "test_m2", "test_fast"],
+        true,
+    );
+    test.fixture_groups = vec![vec![
+        "tests/test_meta.py::test_m1".to_string(),
+        "tests/test_meta.py::test_m2".to_string(),
+    ]];
+    let mut cache = TimingCache::new();
+    cache.insert("tests/test_meta.py".to_string(), 40.3);
+    cache.insert("tests/test_meta.py::test_m1".to_string(), 29.0);
+    cache.insert("tests/test_meta.py::test_m2".to_string(), 11.0);
+    cache.insert("tests/test_meta.py::test_fast".to_string(), 0.3);
+
+    // Individual nodes look splittable (29 vs 11+0.3), but grouped duration is 40.0 vs 0.3 (< 20% gain).
+    let plan = build_plan(&[test], &cache, 4);
+    assert_eq!(plan.split_files, 0);
+    assert_eq!(plan.work_units.len(), 1);
+    assert_eq!(plan.work_units[0].target, "tests/test_meta.py");
 }

@@ -24,6 +24,7 @@ pub(super) fn changed_graph_cache_path(cache_file: &Path) -> PathBuf {
 pub(super) struct CachedTestMeta {
     pub(super) is_serial: bool,
     pub(super) test_nodes: BTreeSet<String>,
+    pub(super) fixture_groups: Vec<Vec<String>>,
     pub(super) split_safe: bool,
     pub(super) uses_qt_fixture: bool,
 }
@@ -100,7 +101,14 @@ fn serialize_changed_graph_cache(files: &BTreeMap<String, ChangedGraphFileEntry>
                 });
                 out.push_str(", \"test_nodes\": ");
                 write_string_array(&mut out, meta.test_nodes.iter().map(String::as_str));
-                out.push('}');
+                out.push_str(", \"fixture_groups\": [");
+                for (g_idx, group) in meta.fixture_groups.iter().enumerate() {
+                    if g_idx > 0 {
+                        out.push(',');
+                    }
+                    write_string_array(&mut out, group.iter().map(String::as_str));
+                }
+                out.push_str("]}");
             }
         }
         out.push_str(", \"conftest\": ");
@@ -199,6 +207,29 @@ fn parse_nullable_object(parser: &mut FlatJsonParser<'_>) -> Option<bool> {
     }
 }
 
+fn parse_string_groups(parser: &mut FlatJsonParser<'_>) -> Option<Vec<Vec<String>>> {
+    parser.skip_ws();
+    if parser.bump_byte()? != b'[' {
+        return None;
+    }
+    let mut groups = Vec::new();
+    parser.skip_ws();
+    if parser.peek() == Some(b']') {
+        parser.bump_byte();
+        return Some(groups);
+    }
+    loop {
+        parser.skip_ws();
+        groups.push(parse_string_collection(parser)?);
+        parser.skip_ws();
+        match parser.bump_byte()? {
+            b',' => continue,
+            b']' => return Some(groups),
+            _ => return None,
+        }
+    }
+}
+
 fn parse_cached_test_meta(parser: &mut FlatJsonParser<'_>) -> Option<CachedTestMeta> {
     parser.skip_ws();
     if parser.bump_byte()? != b'{' {
@@ -208,6 +239,7 @@ fn parse_cached_test_meta(parser: &mut FlatJsonParser<'_>) -> Option<CachedTestM
     let mut split_safe = None;
     let mut uses_qt_fixture = None;
     let mut test_nodes = None;
+    let mut fixture_groups = None;
     loop {
         parser.skip_ws();
         match parser.peek()? {
@@ -226,6 +258,7 @@ fn parse_cached_test_meta(parser: &mut FlatJsonParser<'_>) -> Option<CachedTestM
             "split_safe" => split_safe = Some(parse_bool(parser)?),
             "uses_qt_fixture" => uses_qt_fixture = Some(parse_bool(parser)?),
             "test_nodes" => test_nodes = Some(parse_string_collection(parser)?),
+            "fixture_groups" => fixture_groups = Some(parse_string_groups(parser)?),
             _ => return None,
         }
         parser.skip_ws();
@@ -238,6 +271,7 @@ fn parse_cached_test_meta(parser: &mut FlatJsonParser<'_>) -> Option<CachedTestM
     Some(CachedTestMeta {
         is_serial: is_serial?,
         test_nodes: test_nodes?,
+        fixture_groups: fixture_groups?,
         split_safe: split_safe?,
         uses_qt_fixture: uses_qt_fixture?,
     })
@@ -441,6 +475,10 @@ mod tests {
                 test_meta: Some(CachedTestMeta {
                     is_serial: true,
                     test_nodes: BTreeSet::from(["tests/test_x.py::test_a".to_string()]),
+                    fixture_groups: vec![vec![
+                        "tests/test_x.py::test_a".to_string(),
+                        "tests/test_x.py::test_b".to_string(),
+                    ]],
                     split_safe: false,
                     uses_qt_fixture: true,
                 }),
@@ -467,6 +505,13 @@ mod tests {
         assert_eq!(
             test.test_nodes,
             BTreeSet::from(["tests/test_x.py::test_a".to_string()])
+        );
+        assert_eq!(
+            test.fixture_groups,
+            vec![vec![
+                "tests/test_x.py::test_a".to_string(),
+                "tests/test_x.py::test_b".to_string(),
+            ]]
         );
         let conftest = entry.conftest_meta.as_ref().expect("conftest meta");
         assert!(conftest.blocks_splitting);

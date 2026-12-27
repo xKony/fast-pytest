@@ -486,18 +486,21 @@ fn make_sample_plan() -> ExecutionPlan {
         work_units: vec![
             WorkUnit {
                 target: "tests/test_a.py".to_string(),
+                grouped_targets: Vec::new(),
                 estimated_secs: 2.0,
                 affinity_imports: Arc::from(["pandas".to_string()]),
                 conftest_dir: String::new(),
             },
             WorkUnit {
                 target: "tests/test_b.py".to_string(),
+                grouped_targets: Vec::new(),
                 estimated_secs: 1.0,
                 affinity_imports: Arc::from([]),
                 conftest_dir: "tests".to_string(),
             },
             WorkUnit {
                 target: "tests/test_c.py".to_string(),
+                grouped_targets: Vec::new(),
                 estimated_secs: 0.5,
                 affinity_imports: Arc::from([]),
                 conftest_dir: String::new(),
@@ -622,4 +625,55 @@ fn format_plan_summary_should_show_plain_gui_lane_when_nothing_folded() {
     let details = format_plan_details(&plan, false);
     assert!(details.contains("gui lane (1 file(s)):"), "{details}");
     assert!(!details.contains("folded non-gui"), "{details}");
+}
+
+#[test]
+fn parse_args_should_accept_threads_per_worker_and_reject_invalid_values() {
+    let dir = crate::process::TempDir::create().expect("create temp dir");
+    let default_opts = parse_args_from(Vec::<String>::new(), dir.path())
+        .expect("default parse")
+        .expect("CliOptions");
+    assert_eq!(
+        default_opts.threads_per_worker,
+        crate::worker::ThreadsPerWorker::Auto
+    );
+
+    let fixed_opts = parse_args_from(
+        ["--threads-per-worker".to_string(), "3".to_string()],
+        dir.path(),
+    )
+    .expect("fixed parse")
+    .expect("CliOptions");
+    assert_eq!(
+        fixed_opts.threads_per_worker,
+        crate::worker::ThreadsPerWorker::Fixed(3)
+    );
+
+    let off_opts = parse_args_from(["--threads-per-worker=off".to_string()], dir.path())
+        .expect("off parse")
+        .expect("CliOptions");
+    assert_eq!(
+        off_opts.threads_per_worker,
+        crate::worker::ThreadsPerWorker::Unbounded
+    );
+
+    assert!(parse_args_from(
+        ["--threads-per-worker".to_string(), "0".to_string()],
+        dir.path(),
+    )
+    .is_err());
+}
+
+#[test]
+fn format_plan_details_should_annotate_grouped_work_units() {
+    let mut plan = make_sample_plan();
+    plan.work_units[0].grouped_targets = vec![
+        "tests/test_a.py::test_2".to_string(),
+        "tests/test_a.py::test_3".to_string(),
+    ];
+    let details = format_plan_details(&plan, true);
+    assert!(
+        details.contains("tests/test_a.py (+2 grouped) (est 2.00s, affinity: pandas)"),
+        "{details}"
+    );
 }

@@ -1,6 +1,7 @@
 mod analysis;
 mod collect_ignore;
 mod conftest;
+mod fixture_groups;
 mod paths;
 mod resolver;
 #[cfg(test)]
@@ -96,6 +97,9 @@ pub struct TestFile {
     pub is_serial: bool,
     /// Statically discovered base pytest node IDs in this file (e.g. `file.py::test_a`).
     pub test_nodes: BTreeSet<String>,
+    /// Groups of >= 2 test node IDs sharing a `scope="module"` or `scope="class"` fixture
+    /// that must remain in the same pytest invocation when splitting this file.
+    pub fixture_groups: Vec<Vec<String>>,
     /// True if this file is safe to split into individual test node IDs.
     pub split_safe: bool,
 }
@@ -251,6 +255,7 @@ pub fn discover_test_files_with_config(
                     conftest_dir,
                     is_serial: analysis.is_serial,
                     test_nodes: analysis.test_nodes,
+                    fixture_groups: analysis.fixture_groups,
                     split_safe,
                 },
                 analysis.import_targets,

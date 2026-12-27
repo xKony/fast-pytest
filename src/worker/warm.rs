@@ -9,6 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::cache::{target_file_key, CollectionSample};
+use crate::discovery::available_cores;
 use crate::process::{append_output, ManagedChild};
 use crate::progress::LiveCounts;
 use crate::reports::{parse_pytest_summary_counts, TestCounts};
@@ -17,7 +18,7 @@ use crate::runner::{
     ShardResult,
 };
 
-use super::command::{apply_explicit_files_env, PythonWorkerCmd};
+use super::command::{apply_explicit_files_env, apply_thread_pool_caps, PythonWorkerCmd};
 use super::protocol::{
     encode_run_request, format_batch_label, format_stderr_suffix, parse_done_line,
     read_worker_output, recv_done_line, recv_protocol_line, ProtocolRead,
@@ -352,6 +353,12 @@ pub(super) fn spawn_warm_worker(
     cmd.env("PYTEST_SHARD_ID", worker_id.to_string());
     cmd.env("PYTEST_SHARD_COUNT", worker_count.to_string());
     cmd.env("PYTHONUTF8", "1");
+    apply_thread_pool_caps(
+        &mut cmd,
+        worker_count,
+        available_cores(),
+        config.threads_per_worker,
+    );
     if let Some(addopts) = &config.pytest_addopts_env {
         cmd.env("PYTEST_ADDOPTS", addopts);
     }

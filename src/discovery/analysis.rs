@@ -14,6 +14,9 @@ pub(crate) struct AnalyzedPythonFile {
     pub(crate) import_targets: BTreeSet<String>,
     pub(crate) is_serial: bool,
     pub(crate) test_nodes: BTreeSet<String>,
+    /// Groups of >= 2 test node IDs that share a `scope="module"` or `scope="class"` fixture
+    /// and must stay in the same pytest invocation when the file is split.
+    pub(crate) fixture_groups: Vec<Vec<String>>,
     pub(crate) split_safe: bool,
     pub(crate) uses_qt_fixture: bool,
 }
@@ -52,19 +55,36 @@ fn analyze_python_source_inner(
     let check_test_scope = !serial_pattern_matched && source.contains("scope");
     let check_qt_fixture =
         source.contains("qtbot") || source.contains("qapp") || source.contains("qtmodeltester");
+    let maybe_positional_scoped_fixture = !serial_pattern_matched
+        && source.contains("fixture(")
+        && (source.contains("\"module\"")
+            || source.contains("'module'")
+            || source.contains("\"class\"")
+            || source.contains("'class'")
+            || source.contains("\"session\"")
+            || source.contains("'session'")
+            || source.contains("\"package\"")
+            || source.contains("'package'"));
     let mut split_analyzer = (!serial_pattern_matched).then(|| SplitAnalyzer::new(file_key));
 
     let mut found_serial = serial_pattern_matched;
     let mut uses_qt_fixture = false;
-    let found_non_function_scope = Cell::new(false);
+    let found_hard_blocking_scope = Cell::new(false);
+    let found_groupable_scope = Cell::new(false);
     let mut serial_aliases = SerialAliases::default();
 
     let record_scope = |code_before: &str, content: &str| {
-        if check_test_scope
-            && !found_non_function_scope.get()
-            && is_fixture_scope_assignment(code_before, content, FixtureScopeCheck::AnyNonFunction)
-        {
-            found_non_function_scope.set(true);
+        if !check_test_scope || found_hard_blocking_scope.get() {
+            return;
+        }
+        if is_fixture_scope_assignment(code_before, content, FixtureScopeCheck::SessionOrPackage) {
+            found_hard_blocking_scope.set(true);
+        } else if is_fixture_scope_assignment(
+            code_before,
+            content,
+            FixtureScopeCheck::ModuleOrClass,
+        ) {
+            found_groupable_scope.set(true);
         }
     };
     for_each_logical_code_line_with_all_strings(
@@ -90,14 +110,20 @@ fn analyze_python_source_inner(
         |code_before, content| record_scope(code_before, content),
     );
 
-    let found_non_function_scope = found_non_function_scope.get();
-    let (test_nodes, split_safe) = if found_serial {
-        (BTreeSet::new(), false)
+    let (test_nodes, fixture_groups, split_safe) = if found_serial {
+        (BTreeSet::new(), Vec::new(), false)
     } else if let Some(analyzer) = split_analyzer {
         let (nodes, safe) = analyzer.finish();
-        (nodes, safe && !found_non_function_scope)
+        resolve_split_safety_and_groups(
+            source,
+            file_key,
+            nodes,
+            safe,
+            found_hard_blocking_scope.get(),
+            found_groupable_scope.get() || maybe_positional_scoped_fixture,
+        )
     } else {
-        (BTreeSet::new(), false)
+        (BTreeSet::new(), Vec::new(), false)
     };
 
     AnalyzedPythonFile {
@@ -106,6 +132,7 @@ fn analyze_python_source_inner(
             .unwrap_or_default(),
         is_serial: found_serial,
         test_nodes,
+        fixture_groups,
         split_safe,
         uses_qt_fixture,
     }
@@ -190,6 +217,29 @@ pub(crate) fn source_uses_pytest_qt_fixture(source: &str) -> bool {
         |_, _| {},
     );
     found
+}
+
+fn resolve_split_safety_and_groups(
+    source: &str,
+    file_key: &str,
+    nodes: BTreeSet<String>,
+    base_safe: bool,
+    hard_blocking_scope: bool,
+    needs_fixture_analysis: bool,
+) -> (BTreeSet<String>, Vec<Vec<String>>, bool) {
+    if !base_safe || hard_blocking_scope {
+        return (nodes, Vec::new(), false);
+    }
+    if !needs_fixture_analysis {
+        return (nodes, Vec::new(), true);
+    }
+    if nodes.len() < 2 {
+        return (nodes, Vec::new(), false);
+    }
+    match super::fixture_groups::analyze_scoped_fixture_groups(source, file_key, &nodes) {
+        Some(groups) => (nodes, groups, true),
+        None => (nodes, Vec::new(), false),
+    }
 }
 
 #[derive(Debug, Default)]
@@ -425,15 +475,31 @@ fn analyze_test_file_for_splitting(
     }
 
     let check_scope = source.contains("scope");
-    let found_non_function_scope = Cell::new(false);
+    let maybe_positional_scoped_fixture = source.contains("fixture(")
+        && (source.contains("\"module\"")
+            || source.contains("'module'")
+            || source.contains("\"class\"")
+            || source.contains("'class'")
+            || source.contains("\"session\"")
+            || source.contains("'session'")
+            || source.contains("\"package\"")
+            || source.contains("'package'"));
+    let found_hard_blocking_scope = Cell::new(false);
+    let found_groupable_scope = Cell::new(false);
     let mut analyzer = SplitAnalyzer::new(file_key);
 
     let record_scope = |code_before: &str, content: &str| {
-        if check_scope
-            && !found_non_function_scope.get()
-            && is_fixture_scope_assignment(code_before, content, FixtureScopeCheck::AnyNonFunction)
-        {
-            found_non_function_scope.set(true);
+        if !check_scope || found_hard_blocking_scope.get() {
+            return;
+        }
+        if is_fixture_scope_assignment(code_before, content, FixtureScopeCheck::SessionOrPackage) {
+            found_hard_blocking_scope.set(true);
+        } else if is_fixture_scope_assignment(
+            code_before,
+            content,
+            FixtureScopeCheck::ModuleOrClass,
+        ) {
+            found_groupable_scope.set(true);
         }
     };
     for_each_logical_code_line_with_all_strings(
@@ -444,10 +510,18 @@ fn analyze_test_file_for_splitting(
     );
 
     let (test_nodes, split_safe) = analyzer.finish();
-    (test_nodes, split_safe && !found_non_function_scope.get())
+    let (nodes, _, safe) = resolve_split_safety_and_groups(
+        source,
+        file_key,
+        test_nodes,
+        split_safe,
+        found_hard_blocking_scope.get(),
+        found_groupable_scope.get() || maybe_positional_scoped_fixture,
+    );
+    (nodes, safe)
 }
 
-fn leading_indent_width(line: &str) -> usize {
+pub(super) fn leading_indent_width(line: &str) -> usize {
     let mut width = 0;
     for b in line.bytes() {
         match b {
@@ -459,7 +533,7 @@ fn leading_indent_width(line: &str) -> usize {
     width
 }
 
-fn parse_python_ident(s: &str) -> Option<&str> {
+pub(super) fn parse_python_ident(s: &str) -> Option<&str> {
     let s = s.trim_start();
     let end = s
         .char_indices()
@@ -472,7 +546,7 @@ fn parse_python_ident(s: &str) -> Option<&str> {
     }
 }
 
-fn parse_class_header(rest: &str) -> Option<(&str, &str)> {
+pub(super) fn parse_class_header(rest: &str) -> Option<(&str, &str)> {
     let name = parse_python_ident(rest)?;
     let after_name = rest.trim_start()[name.len()..].trim_start();
     if let Some(in_parens) = after_name.strip_prefix('(') {
@@ -516,7 +590,7 @@ fn is_scoped_lifecycle_hook(fn_name: &str) -> bool {
     )
 }
 
-fn contains_call_token(line: &str, needle: &str) -> bool {
+pub(super) fn contains_call_token(line: &str, needle: &str) -> bool {
     let bytes = line.as_bytes();
     let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let mut offset = 0;
@@ -538,9 +612,13 @@ fn contains_dynamic_test_hook(line: &str) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FixtureScopeCheck {
-    /// Match `module`, `class`, `session`, and `package` (used for test files).
+pub(super) enum FixtureScopeCheck {
+    /// Match `module`, `class`, `session`, and `package`.
     AnyNonFunction,
+    /// Match `session` and `package` (always block full-file splitting).
+    SessionOrPackage,
+    /// Match `module` and `class` (eligible for fixture-aware group splitting).
+    ModuleOrClass,
     /// Match `module`, `class`, and `package` (used for ancestor `conftest.py` files;
     /// `session` fixtures already execute once per worker shard).
     ConftestNonSession,
@@ -579,7 +657,7 @@ fn has_fixture_scope(source: &str, check: FixtureScopeCheck) -> bool {
     found.get()
 }
 
-fn is_fixture_scope_assignment(
+pub(super) fn is_fixture_scope_assignment(
     code_before: &str,
     string_content: &str,
     check: FixtureScopeCheck,
@@ -588,6 +666,8 @@ fn is_fixture_scope_assignment(
         FixtureScopeCheck::AnyNonFunction => {
             matches!(string_content, "module" | "class" | "session" | "package")
         }
+        FixtureScopeCheck::SessionOrPackage => matches!(string_content, "session" | "package"),
+        FixtureScopeCheck::ModuleOrClass => matches!(string_content, "module" | "class"),
         FixtureScopeCheck::ConftestNonSession => {
             matches!(string_content, "module" | "class" | "package")
         }
@@ -712,7 +792,10 @@ def test_two(shared_db): pass
         assert!(!analyze_test_file_for_splitting(module_fixture, "tests/t.py", false).1);
 
         let class_fixture = "@pytest.fixture(scope='class')\ndef cls_fix(): pass\ndef test_a(): pass\ndef test_b(): pass\n";
-        assert!(!analyze_test_file_for_splitting(class_fixture, "tests/t.py", false).1);
+        assert!(analyze_test_file_for_splitting(class_fixture, "tests/t.py", false).1);
+
+        let autouse_module = "@pytest.fixture(scope='module', autouse=True)\ndef mod_fix(): pass\ndef test_a(): pass\ndef test_b(): pass\n";
+        assert!(!analyze_test_file_for_splitting(autouse_module, "tests/t.py", false).1);
 
         let session_fixture = "@pytest.fixture(scope = \"session\")\ndef sess_fix(): pass\ndef test_a(): pass\ndef test_b(): pass\n";
         assert!(!analyze_test_file_for_splitting(session_fixture, "tests/t.py", false).1);
@@ -857,7 +940,8 @@ class TestGroup:
             analyze_test_file_for_splitting(src, "tests/test_single.py", analyzed.is_serial);
         assert_eq!(analyzed.test_nodes, nodes);
         assert_eq!(analyzed.split_safe, safe);
-        assert!(!analyzed.split_safe);
+        assert!(analyzed.split_safe);
+        assert!(analyzed.fixture_groups.is_empty());
         assert_eq!(analyzed.test_nodes.len(), 2);
 
         let serial_src = "import pandas\n@pytest.mark.serial\ndef test_s(): pass\n";
@@ -889,9 +973,12 @@ def test_two():
 
     #[test]
     fn fixture_scope_should_detect_triple_quoted_scope_strings() {
-        let single_line = "@pytest.fixture(scope=\"\"\"module\"\"\" )\ndef db(): pass\ndef test_a(): pass\ndef test_b(): pass\n";
-        assert!(!analyze_test_file_for_splitting(single_line, "tests/t.py", false).1);
-        assert!(has_conftest_split_blocking_scope(single_line));
+        let single_line_shared = "@pytest.fixture(scope=\"\"\"module\"\"\" )\ndef db(): pass\ndef test_a(db): pass\ndef test_b(db): pass\n";
+        assert!(!analyze_test_file_for_splitting(single_line_shared, "tests/t.py", false).1);
+        assert!(has_conftest_split_blocking_scope(single_line_shared));
+
+        let single_line_unused = "@pytest.fixture(scope=\"\"\"module\"\"\" )\ndef db(): pass\ndef test_a(): pass\ndef test_b(): pass\n";
+        assert!(analyze_test_file_for_splitting(single_line_unused, "tests/t.py", false).1);
 
         let multiline = "@pytest.fixture(\n    scope=\"\"\"class\"\"\"\n)\ndef db(): pass\n";
         assert!(has_conftest_split_blocking_scope(multiline));

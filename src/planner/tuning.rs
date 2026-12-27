@@ -48,10 +48,19 @@ fn default_worker_startup(is_windows: bool) -> f64 {
     }
 }
 
-/// Legacy cold-cache heuristic when no timing cache is available yet.
+/// Cold-cache fallback worker count when not enough cached timings are available.
+///
+/// Unix caps at `8`. Windows keeps `4` workers through 9 logical cores and scales as
+/// `available_cores / 2` (capped at `8`) on 10+ core hosts so high-core machines gain
+/// parallelism while keeping at least 2 threads per worker under `ThreadsPerWorker::Auto`
+/// (avoiding ML/OpenMP starvation observed at 1 thread/worker on 12-core Windows).
 pub(super) fn cold_default_jobs(available_cores: usize, is_windows: bool) -> usize {
-    let cap = if is_windows { 4 } else { 8 };
-    available_cores.max(1).min(cap)
+    let cores = available_cores.max(1);
+    if is_windows {
+        (cores / 2).clamp(4, 8).min(cores)
+    } else {
+        cores.min(8)
+    }
 }
 
 /// Choose the target parallel worker count `P`.
@@ -307,7 +316,7 @@ fn collect_file_profiles<'a>(
             } else {
                 None
             };
-            max_work_units += split.as_ref().map_or(1, |s| s.nodes.len());
+            max_work_units += split.as_ref().map_or(1, |s| s.units.len());
             FileProfile { est, split }
         })
         .collect();
@@ -393,10 +402,11 @@ impl<'a> ImportCostEvaluator<'a> {
                 let base = self.base_units[idx];
                 if let Some(ref split) = profile.split {
                     if profile.est > cutoff {
-                        for &(node_id, node_secs) in &split.nodes {
+                        for unit in &split.units {
                             units_p.push(InternedUnit {
-                                target: node_id,
-                                estimated_secs: node_secs.max(0.01),
+                                target: unit.target,
+                                extra_targets: &[],
+                                estimated_secs: unit.estimated_secs,
                                 ..base
                             });
                         }
@@ -614,7 +624,7 @@ fn tune_with_constant_overhead(
             if let Some(ref split) = profile.split {
                 if profile.est > cutoff {
                     t_max_p = t_max_p.max(split.slowest_node);
-                    work_units_p += split.nodes.len();
+                    work_units_p += split.units.len();
                     continue;
                 }
             }

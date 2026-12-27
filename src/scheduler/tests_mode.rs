@@ -9,6 +9,7 @@ use super::{resolve_scheduler_mode, select_serial_bucket, SchedulerMode};
 pub(super) fn unit(target: &str, est: f64, imports: &[&str], conftest: &str) -> WorkUnit {
     WorkUnit {
         target: target.to_string(),
+        grouped_targets: Vec::new(),
         estimated_secs: est,
         affinity_imports: imports.iter().map(|s| (*s).to_string()).collect(),
         conftest_dir: conftest.to_string(),
@@ -35,6 +36,7 @@ fn test_file(key: &str) -> TestFile {
         conftest_dir: String::new(),
         is_serial: false,
         test_nodes: BTreeSet::new(),
+        fixture_groups: Vec::new(),
         split_safe: true,
     }
 }
@@ -234,6 +236,7 @@ fn resolve_scheduler_mode_should_pick_dynamic_when_heavy_import_mix_is_skewed_wi
             is_gui_serial: false,
             split_safe: false,
             test_nodes: BTreeSet::new(),
+            fixture_groups: Vec::new(),
         });
         cache.insert(key, 1.0);
     }

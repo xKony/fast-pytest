@@ -130,6 +130,7 @@ fn analyze_candidate(
                 test_meta_parsed = Some(CachedTestMeta {
                     is_serial: analysis.is_serial,
                     test_nodes: analysis.test_nodes,
+                    fixture_groups: analysis.fixture_groups,
                     split_safe: analysis.split_safe,
                     uses_qt_fixture: analysis.uses_qt_fixture,
                 });
@@ -181,6 +182,7 @@ fn analyze_candidate(
         Some(CachedTestMeta {
             is_serial: true,
             test_nodes: BTreeSet::new(),
+            fixture_groups: Vec::new(),
             split_safe: false,
             uses_qt_fixture: raw_test_meta.as_ref().is_some_and(|m| m.uses_qt_fixture),
         })
@@ -532,6 +534,7 @@ pub fn discover_changed_tests(opts: &ChangedDiscoveryOptions<'_>) -> Result<Vec<
             conftest_dir: item.conftest_dir.clone(),
             is_serial: item.meta.is_serial,
             test_nodes: item.meta.test_nodes.clone(),
+            fixture_groups: item.meta.fixture_groups.clone(),
             split_safe: item.split_safe,
         }
     });

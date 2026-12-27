@@ -64,8 +64,8 @@ fn build_plan_should_use_all_requested_buckets_on_shared_import_suite() {
 fn build_plan_should_penalize_duplicating_claimed_heavy_import_into_other_bucket() {
     let build_ctx = |costs: &BTreeMap<String, f64>| {
         let mut builder = PackingBuilder::new(2);
-        let m0 = builder.push_unit("tests/polars_next.py", 0.5, ["bizapp", "polars"], "");
-        let m1 = builder.push_unit("tests/pandas_seed.py", 1.0, ["bizapp", "pandas"], "");
+        let m0 = builder.push_unit("tests/polars_next.py", &[], 0.5, ["bizapp", "polars"], "");
+        let m1 = builder.push_unit("tests/pandas_seed.py", &[], 1.0, ["bizapp", "pandas"], "");
         let (mut ctx, units) = builder.finish(vec![m0, m1], costs);
         // Fix explicit weights to mirror ubiquitous `bizapp` (0.0) and heavy libs.
         let id_of = |name: &str| {
@@ -205,6 +205,7 @@ fn compute_import_weights_should_count_distinct_files_not_split_nodes() {
     for i in 0..50 {
         units.push(WorkUnit {
             target: format!("tests/test_pandas_big.py::test_{i:02}"),
+            grouped_targets: Vec::new(),
             estimated_secs: 0.2,
             affinity_imports: Arc::from(["pandas".to_string()]),
             conftest_dir: String::new(),
@@ -212,6 +213,7 @@ fn compute_import_weights_should_count_distinct_files_not_split_nodes() {
     }
     units.push(WorkUnit {
         target: "tests/test_pandas_small.py".to_string(),
+        grouped_targets: Vec::new(),
         estimated_secs: 0.5,
         affinity_imports: Arc::from(["pandas".to_string()]),
         conftest_dir: String::new(),
@@ -219,6 +221,7 @@ fn compute_import_weights_should_count_distinct_files_not_split_nodes() {
     for i in 0..3 {
         units.push(WorkUnit {
             target: format!("tests/test_helper_{i}.py"),
+            grouped_targets: Vec::new(),
             estimated_secs: 0.5,
             affinity_imports: Arc::from(["helper".to_string()]),
             conftest_dir: String::new(),
@@ -227,6 +230,7 @@ fn compute_import_weights_should_count_distinct_files_not_split_nodes() {
     for i in 0..16 {
         units.push(WorkUnit {
             target: format!("tests/test_unit_{i}.py"),
+            grouped_targets: Vec::new(),
             estimated_secs: 0.1,
             affinity_imports: Arc::from([]),
             conftest_dir: String::new(),

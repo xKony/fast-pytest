@@ -9,9 +9,10 @@ mod pool;
 mod protocol;
 mod warm;
 
-pub(crate) use command::apply_explicit_files_env;
+pub(crate) use command::{apply_explicit_files_env, apply_thread_pool_caps};
 pub use command::{
     pytest_cmd_extra_args, resolve_python_worker_cmd, with_pytest_cmd_extra_args, PythonWorkerCmd,
+    ThreadsPerWorker,
 };
 pub(crate) use pool::{run_dynamic_pool, DynamicPoolOptions};
 pub(crate) use protocol::parse_timing_payload_json;

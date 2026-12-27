@@ -8,6 +8,7 @@ use super::parsers::{
     strip_toml_comment,
 };
 use crate::scheduler::SchedulerMode;
+use crate::worker::ThreadsPerWorker;
 
 /// Project-level `fast-pytest` settings read from `[tool.fast-pytest]` in `pyproject.toml`.
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -21,6 +22,7 @@ pub struct FastPytestConfig {
     pub split_outliers: Option<bool>,
     pub split_threshold: Option<f64>,
     pub scheduler: Option<SchedulerMode>,
+    pub threads_per_worker: Option<ThreadsPerWorker>,
 }
 
 /// Load `[tool.fast-pytest]` settings from `<root>/pyproject.toml`, if present,
@@ -191,6 +193,15 @@ fn parse_fast_pytest_config_with_warnings(
                 })?;
                 cfg.scheduler = Some(mode);
             }
+            "threads_per_worker" | "threads-per-worker" => {
+                let raw = parse_toml_string_value(val).unwrap_or_else(|| val.to_string());
+                let parsed = ThreadsPerWorker::parse(&raw).ok_or_else(|| {
+                    format!(
+                        "invalid [tool.fast-pytest] {key} value in pyproject.toml: {val} (expected \"auto\", \"off\", or an integer >= 1)"
+                    )
+                })?;
+                cfg.threads_per_worker = Some(parsed);
+            }
             _ => {
                 warnings.push(format!("unknown [tool.fast-pytest] key '{key}'"));
             }
@@ -281,6 +292,29 @@ junit-xml = "out.xml"
 
         let bad_sched = "[tool.fast-pytest]\nscheduler = \"round-robin\"\n";
         assert!(parse_fast_pytest_config(bad_sched).is_err());
+
+        let thr_auto =
+            parse_fast_pytest_config("[tool.fast-pytest]\nthreads_per_worker = \"auto\"\n")
+                .expect("parse threads_per_worker = auto");
+        assert_eq!(thr_auto.threads_per_worker, Some(ThreadsPerWorker::Auto));
+
+        let thr_num = parse_fast_pytest_config("[tool.fast-pytest]\nthreads-per-worker = 3\n")
+            .expect("parse threads-per-worker = 3");
+        assert_eq!(thr_num.threads_per_worker, Some(ThreadsPerWorker::Fixed(3)));
+
+        let thr_off =
+            parse_fast_pytest_config("[tool.fast-pytest]\nthreads_per_worker = \"off\"\n")
+                .expect("parse threads_per_worker = off");
+        assert_eq!(
+            thr_off.threads_per_worker,
+            Some(ThreadsPerWorker::Unbounded)
+        );
+
+        assert!(parse_fast_pytest_config("[tool.fast-pytest]\nthreads_per_worker = 0\n").is_err());
+        assert!(
+            parse_fast_pytest_config("[tool.fast-pytest]\nthreads_per_worker = \"maybe\"\n")
+                .is_err()
+        );
     }
 
     #[test]

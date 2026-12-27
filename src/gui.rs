@@ -252,6 +252,7 @@ mod tests {
             conftest_dir: String::new(),
             is_serial,
             test_nodes: BTreeSet::new(),
+            fixture_groups: Vec::new(),
             split_safe: !is_serial,
         }
     }

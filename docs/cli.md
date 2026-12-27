@@ -18,7 +18,7 @@ Options accept both `--flag value` and `--flag=value` forms. `-j` also accepts `
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `-j, --jobs <N>` | Auto-tuned from cache (cold fallback: `min(cores, 4)` on Windows, `min(cores, 8)` on Unix) | Number of parallel `pytest` workers (must be `>= 1`). |
+| `-j, --jobs <N>` | Auto-tuned from cache (cold fallback: `min(cores, clamp(cores // 2, 4, 8))` on Windows, `min(cores, 8)` on Unix) | Number of parallel `pytest` workers (must be `>= 1`). |
 | `--root <DIR>` | Current directory | Project root directory used for discovery, config loading, and Git commands. |
 | `--changed` | `false` | Only run test files affected by uncommitted Git changes (Python imports + non-Python fixtures). |
 | `--base <REF>` | None | Implies `--changed`; also include changes since `<REF>...HEAD`. Leading `-` and control characters are rejected. |
@@ -31,6 +31,7 @@ Options accept both `--flag value` and `--flag=value` forms. `-j` also accepts `
 | `--scheduler <MODE>` | `auto` | Parallel scheduling mode: `auto`, `dynamic`, or `static`. |
 | `--static` | — | Alias for `--scheduler static` (pre-assigned LPT shards). |
 | `--dynamic` | — | Alias for `--scheduler dynamic` (persistent warm workers with guided micro-batching). |
+| `--threads-per-worker <VAL>` | `auto` | Cap unset native thread-pool env vars (`OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `NUMEXPR_NUM_THREADS`, `POLARS_MAX_THREADS`, `LOKY_MAX_CPU_COUNT`) per worker: `auto` (`max(1, cores // workers)` when running `> 1` concurrent workers), a fixed integer `>= 1`, or `off` to disable. |
 | `--junitxml <PATH>`, `--junit-xml <PATH>` | None | Write a merged JUnit XML report across all shards. Also detected when passed after `--`. |
 | `--dry-run` | `false` | Print planned shards/work queue and exit without running `pytest`. |
 | `-v, --verbose` | `false` | Show full worker stdout/stderr even for passing shards, plus plan details. |
@@ -68,6 +69,7 @@ Project defaults can be set under `[tool.fast-pytest]` in `<root>/pyproject.toml
 | `split_outliers` | `split-outliers` | boolean | `true` | Enable/disable splitting slow outlier files. |
 | `split_threshold` | `split-threshold` | float (`>= 1.0`) | `1.25` | Outlier multiplier over target shard time. |
 | `scheduler` | — | string (`"auto"`, `"dynamic"`, `"static"`) | `"auto"` | Default parallel scheduling mode. |
+| `threads_per_worker` | `threads-per-worker` | string or integer (`>= 1`) | `"auto"` | Cap unset native thread-pool env vars per worker (`"auto"`, integer `>= 1`, or `"off"`). |
 
 Unknown keys emit a non-fatal warning to stderr so configs stay forward-compatible across versions.
 
@@ -102,6 +104,7 @@ split_threshold = 1.5
 | `PYTEST_SHARD_ID` | Zero-based shard/worker index (or `serial` / `gui` lane identifier as assigned by the runner). |
 | `PYTEST_SHARD_COUNT` | Total number of parallel workers configured for the run. |
 | `COVERAGE_FILE` | Unique per-worker coverage data path inside the temp directory (set only when `--cov` is passed). |
+| `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `NUMEXPR_NUM_THREADS`, `POLARS_MAX_THREADS`, `LOKY_MAX_CPU_COUNT` | Set only when unset/empty in the inherited environment, according to `--threads-per-worker` (default `auto`: `max(1, cores // workers)` when running `> 1` concurrent workers). |
 
 ### Read by `fast-pytest`
 

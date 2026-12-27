@@ -8,7 +8,9 @@ use crate::planner::ExecutionPlan;
 use crate::progress::ProgressReporter;
 use crate::reports::{CoverageConfig, TestCounts};
 use crate::scheduler::SchedulerMode;
-use crate::worker::{pytest_cmd_extra_args, resolve_python_worker_cmd, PythonWorkerCmd};
+use crate::worker::{
+    pytest_cmd_extra_args, resolve_python_worker_cmd, PythonWorkerCmd, ThreadsPerWorker,
+};
 
 mod orchestrate;
 mod pytest_args;
@@ -183,6 +185,8 @@ pub struct RunConfig {
     /// Sanitized `PYTEST_ADDOPTS` value for workers when the inherited environment
     /// contained coverage/JUnit flags that were stripped for shard isolation (#153).
     pub pytest_addopts_env: Option<String>,
+    /// Policy for capping native thread-pool env vars on concurrent worker processes (#76).
+    pub threads_per_worker: ThreadsPerWorker,
 }
 
 /// Returns true if pytest arguments passed by `config` (forwarded args or embedded

@@ -119,6 +119,7 @@ pub(super) fn find_test_python() -> PathBuf {
 pub(super) fn work_unit(target: &str, estimated_secs: f64) -> WorkUnit {
     WorkUnit {
         target: target.to_string(),
+        grouped_targets: Vec::new(),
         estimated_secs,
         affinity_imports: Arc::from([]),
         conftest_dir: String::new(),

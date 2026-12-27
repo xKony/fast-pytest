@@ -285,7 +285,12 @@ fn run_persistent_worker(
         batch_new_imports.sort_unstable();
         batch_new_imports.dedup();
         let batch_estimated_sum: f64 = batch.iter().map(|u| u.estimated_secs).sum();
-        let batch_targets: Vec<String> = batch.into_iter().map(|u| u.target).collect();
+        let batch_unit_count = batch.len();
+        let mut batch_targets = Vec::with_capacity(batch_unit_count);
+        for unit in batch {
+            batch_targets.push(unit.target);
+            batch_targets.extend(unit.grouped_targets);
+        }
         let current_seq = batch_seq;
         batch_seq += 1;
         let unit_junit_path =
@@ -376,7 +381,7 @@ fn run_persistent_worker(
             ));
         };
 
-        completed_units += batch_targets.len();
+        completed_units += batch_unit_count;
         let unit_outcome = RunOutcome::from_pytest_exit(done.exit_code);
         unit_outcomes.push(unit_outcome);
 
@@ -400,7 +405,7 @@ fn run_persistent_worker(
         if let Some(p) = ctx.progress {
             p.worker_finish_task(
                 &worker_label,
-                batch_targets.len(),
+                batch_unit_count,
                 LiveCounts::from_test_counts(&batch_counts),
             );
         }

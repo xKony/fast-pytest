@@ -121,6 +121,7 @@ def main(args):
         scheduler: SchedulerMode::Dynamic,
         explicit_files: Vec::new(),
         pytest_addopts_env: None,
+        threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
     };
     let cancel = AtomicBool::new(false);
     let mut reported = Vec::new();
@@ -258,6 +259,7 @@ def main(args):
         scheduler: SchedulerMode::Dynamic,
         explicit_files: Vec::new(),
         pytest_addopts_env: None,
+        threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
     };
     let cancel = AtomicBool::new(false);
     let mut reported_count = 0usize;
@@ -351,6 +353,7 @@ def main(args):
         scheduler: SchedulerMode::Dynamic,
         explicit_files: Vec::new(),
         pytest_addopts_env: None,
+        threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
     };
     let cancel = AtomicBool::new(false);
     let start = Instant::now();
@@ -445,18 +448,21 @@ def main(args, plugins=None):
         work_units: vec![
             WorkUnit {
                 target: "tests/test_numpy.py".to_string(),
+                grouped_targets: Vec::new(),
                 estimated_secs: 3.0,
                 affinity_imports: Arc::from(["numpy".to_string()]),
                 conftest_dir: String::new(),
             },
             WorkUnit {
                 target: "tests/test_polars_1.py".to_string(),
+                grouped_targets: Vec::new(),
                 estimated_secs: 2.0,
                 affinity_imports: Arc::from(["polars".to_string(), "openpyxl".to_string()]),
                 conftest_dir: String::new(),
             },
             WorkUnit {
                 target: "tests/test_polars_2.py".to_string(),
+                grouped_targets: Vec::new(),
                 estimated_secs: 1.0,
                 affinity_imports: Arc::from(["polars".to_string(), "openpyxl".to_string()]),
                 conftest_dir: String::new(),
@@ -485,6 +491,7 @@ def main(args, plugins=None):
         scheduler,
         explicit_files: Vec::new(),
         pytest_addopts_env: None,
+        threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
     };
     let cancel = AtomicBool::new(false);
 
@@ -618,6 +625,7 @@ def main(args, plugins=None):
         }],
         work_units: vec![WorkUnit {
             target: "tests/test_slow.py".to_string(),
+            grouped_targets: Vec::new(),
             estimated_secs: 5.0,
             affinity_imports: Arc::from([]),
             conftest_dir: String::new(),
@@ -641,6 +649,7 @@ def main(args, plugins=None):
         scheduler: SchedulerMode::Dynamic,
         explicit_files: Vec::new(),
         pytest_addopts_env: None,
+        threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
     };
     let cancel = AtomicBool::new(false);
     let start = Instant::now();

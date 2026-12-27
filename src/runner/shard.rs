@@ -6,11 +6,13 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use crate::cache::{parse_junit_durations, target_file_key, CollectionSample};
+use crate::discovery::available_cores;
 use crate::process::{append_output, run_child_cancellable};
 use crate::progress::LiveCounts;
 use crate::reports::{parse_pytest_summary_counts, TestCounts};
 use crate::worker::{
-    apply_explicit_files_env, parse_timing_payload_json, record_filtered_durations,
+    apply_explicit_files_env, apply_thread_pool_caps, parse_timing_payload_json,
+    record_filtered_durations,
 };
 
 use super::{
@@ -181,6 +183,12 @@ pub(super) fn run_shard_process(
         cmd.env("PYTEST_SHARD_ID", shard_id);
         cmd.env("PYTEST_SHARD_COUNT", shard_count.to_string());
         cmd.env("PYTHONUTF8", "1");
+        apply_thread_pool_caps(
+            &mut cmd,
+            shard_count,
+            available_cores(),
+            config.threads_per_worker,
+        );
         if let Some(addopts) = &config.pytest_addopts_env {
             cmd.env("PYTEST_ADDOPTS", addopts);
         }

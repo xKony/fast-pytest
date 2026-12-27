@@ -73,10 +73,12 @@ fn choose_worker_count_should_fall_back_to_cold_default_without_cache() {
         .collect();
     let empty = TimingCache::new();
 
-    let win = choose_worker_count(&tests, &empty, None, 16, true);
-    assert_eq!(win.jobs, 4);
-    assert_eq!(win.source, JobsSource::ColdDefault);
-    assert!(win.describe().contains("cold-cache default"));
+    for (cores, expected_win) in [(2, 2), (4, 4), (8, 4), (10, 5), (12, 6), (16, 8), (32, 8)] {
+        let win = choose_worker_count(&tests, &empty, None, cores, true);
+        assert_eq!(win.jobs, expected_win, "windows cores={cores}");
+        assert_eq!(win.source, JobsSource::ColdDefault);
+        assert!(win.describe().contains("cold-cache default"));
+    }
 
     let unix = choose_worker_count(&tests, &empty, None, 16, false);
     assert_eq!(unix.jobs, 8);

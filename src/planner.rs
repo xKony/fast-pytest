@@ -110,11 +110,14 @@ impl WorkerSelection {
     }
 }
 
-/// A single schedulable test unit (file path or split pytest node ID) with its
-/// estimated duration and static import/conftest affinity metadata.
+/// A single schedulable test unit (file path, split pytest node ID, or fixture-coupled
+/// group of node IDs) with its estimated duration and static import/conftest affinity metadata.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkUnit {
     pub target: String,
+    /// Additional pytest node IDs that must execute in the same pytest invocation as
+    /// `target` (for example, tests sharing a `scope="module"` or `scope="class"` fixture).
+    pub grouped_targets: Vec<String>,
     pub estimated_secs: f64,
     pub affinity_imports: Arc<[String]>,
     pub conftest_dir: String,
@@ -208,9 +211,16 @@ impl ExecutionPlan {
 }
 
 #[derive(Clone)]
+struct SplitUnit<'a> {
+    target: &'a str,
+    grouped_targets: Vec<&'a str>,
+    estimated_secs: f64,
+}
+
+#[derive(Clone)]
 struct SplitCandidate<'a> {
     slowest_node: f64,
-    nodes: Vec<(&'a str, f64)>,
+    units: Vec<SplitUnit<'a>>,
 }
 
 struct FileProfile<'a> {
@@ -364,11 +374,16 @@ fn build_plan_internal<'a>(
             };
             if let Some(split) = split_opt {
                 split_files += 1;
-                split_test_count += split.nodes.len();
-                for (node_id, node_secs) in split.nodes {
+                for unit in split.units {
+                    split_test_count += 1 + unit.grouped_targets.len();
                     work_units.push(WorkUnit {
-                        target: node_id.to_string(),
-                        estimated_secs: node_secs.max(0.01),
+                        target: unit.target.to_string(),
+                        grouped_targets: unit
+                            .grouped_targets
+                            .into_iter()
+                            .map(str::to_owned)
+                            .collect(),
+                        estimated_secs: unit.estimated_secs,
                         affinity_imports: Arc::clone(&shared_imports),
                         conftest_dir: test.conftest_dir.clone(),
                     });
@@ -378,6 +393,7 @@ fn build_plan_internal<'a>(
         }
         work_units.push(WorkUnit {
             target: test.key.clone(),
+            grouped_targets: Vec::new(),
             estimated_secs: est,
             affinity_imports: shared_imports,
             conftest_dir: test.conftest_dir.clone(),
@@ -416,18 +432,22 @@ fn split_cutoff_secs(total_est: f64, requested_workers: usize, threshold: f64) -
 }
 
 /// Gate splitting on estimated critical-path reduction so heavily skewed files
-/// (e.g. `[10.0s, 0.02s, 0.02s, 0.02s]`) are not split across workers for negligible gain.
-fn worth_splitting_slowest_node(est: f64, nodes: &[(&str, f64)]) -> Option<f64> {
+/// (e.g. `[10.0s, 0.02s, 0.02s, 0.02s]`) or files dominated by a single fixture group
+/// are not split across workers for negligible gain.
+fn worth_splitting_slowest_node(est: f64, unit_durations: &[f64]) -> Option<f64> {
+    if unit_durations.len() < 2 {
+        return None;
+    }
     let mut raw_total = 0.0_f64;
     let mut raw_slowest = 0.0_f64;
     let mut scheduled_slowest = 0.0_f64;
-    for &(_, dur) in nodes {
+    for &dur in unit_durations {
         let d = dur.max(0.0);
         raw_total += d;
         raw_slowest = raw_slowest.max(d);
         scheduled_slowest = scheduled_slowest.max(d.max(0.01));
     }
-    // Bound saving by both the file estimate and node sum so stale cache entries do not
+    // Bound saving by both the file estimate and unit sum so stale cache entries do not
     // fabricate parallelizable headroom.
     let max_saving = (est - raw_slowest)
         .max(0.0)
@@ -452,11 +472,82 @@ fn verified_split_candidate<'a>(
         return None;
     }
     let nodes = verified_split_nodes(test, cache)?;
-    let slowest_node = worth_splitting_slowest_node(est, &nodes)?;
+    let (units, raw_durations) = build_split_units(test, &nodes)?;
+    let slowest_node = worth_splitting_slowest_node(est, &raw_durations)?;
     Some(SplitCandidate {
         slowest_node,
-        nodes,
+        units,
     })
+}
+
+fn build_split_units<'a>(
+    test: &'a TestFile,
+    nodes: &[(&'a str, f64)],
+) -> Option<(Vec<SplitUnit<'a>>, Vec<f64>)> {
+    if test.fixture_groups.is_empty() {
+        let mut units = Vec::with_capacity(nodes.len());
+        let mut raw_durations = Vec::with_capacity(nodes.len());
+        for &(node_id, node_secs) in nodes {
+            let raw = node_secs.max(0.0);
+            raw_durations.push(raw);
+            units.push(SplitUnit {
+                target: node_id,
+                grouped_targets: Vec::new(),
+                estimated_secs: raw.max(0.01),
+            });
+        }
+        return Some((units, raw_durations));
+    }
+
+    let durations_by_node: HashMap<&'a str, f64> = nodes
+        .iter()
+        .map(|&(id, secs)| (id, secs.max(0.0)))
+        .collect();
+    let mut grouped_members: HashMap<&str, bool> = HashMap::new();
+    let mut units = Vec::new();
+    let mut raw_durations = Vec::new();
+
+    for group in &test.fixture_groups {
+        let (first, rest) = group.split_first()?;
+        let (&first_key, &first_dur) = durations_by_node.get_key_value(first.as_str())?;
+        if grouped_members.insert(first_key, true).is_some() {
+            return None;
+        }
+        let mut raw_sum = first_dur;
+        let mut grouped_targets = Vec::with_capacity(rest.len());
+        for member in rest {
+            let (&member_key, &member_dur) = durations_by_node.get_key_value(member.as_str())?;
+            if grouped_members.insert(member_key, true).is_some() {
+                return None;
+            }
+            raw_sum += member_dur;
+            grouped_targets.push(member_key);
+        }
+        raw_durations.push(raw_sum);
+        units.push(SplitUnit {
+            target: first_key,
+            grouped_targets,
+            estimated_secs: raw_sum.max(0.01),
+        });
+    }
+
+    for &(node_id, node_secs) in nodes {
+        if grouped_members.contains_key(node_id) {
+            continue;
+        }
+        let raw = node_secs.max(0.0);
+        raw_durations.push(raw);
+        units.push(SplitUnit {
+            target: node_id,
+            grouped_targets: Vec::new(),
+            estimated_secs: raw.max(0.01),
+        });
+    }
+
+    if units.len() < 2 {
+        return None;
+    }
+    Some((units, raw_durations))
 }
 
 /// Return verified `(node_id, duration_secs)` pairs for `test` if it is split-safe,

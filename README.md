@@ -36,7 +36,7 @@ On Windows, `pytest-xdist` often feels slower than expected because it spawns N 
 - Aggregates total `passed / failed / skipped / xfailed / errors` counts across all shards in the final summary.
 - Merges per-shard JUnit XML reports when `--junitxml <PATH>` is passed (either directly or after `--`), and automatically isolates `COVERAGE_FILE` per shard and combines coverage reports when `--cov` (`pytest-cov`) is passed.
 - Cancels sibling parallel shards (and skips the serial lane) on the first failure when `-x`, `--exitfirst`, or `--maxfail=1` is passed.
-- Supports project defaults under `[tool.fast-pytest]` in `pyproject.toml` (`jobs`, `serial_patterns`, `cache_file`, `no_cache`, `junitxml`, `pytest`, `split_outliers`, `split_threshold`, `scheduler`).
+- Supports project defaults under `[tool.fast-pytest]` in `pyproject.toml` (`jobs`, `serial_patterns`, `cache_file`, `no_cache`, `junitxml`, `pytest`, `split_outliers`, `split_threshold`, `scheduler`, `threads_per_worker`).
 
 ## Install
 
@@ -73,7 +73,7 @@ cargo build --release
 ## Usage
 
 ```powershell
-# Run all tests in parallel (default: auto-tuned from timing cache; cold fallback: min(cores, 4) on Windows, min(cores, 8) on Linux/macOS)
+# Run all tests in parallel (default: auto-tuned from timing cache; cold fallback: min(cores, clamp(cores // 2, 4, 8)) on Windows, min(cores, 8) on Linux/macOS)
 fast-pytest
 
 # Pick the worker count

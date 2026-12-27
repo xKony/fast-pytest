@@ -2481,6 +2481,8 @@ collect_ignore_glob = ["test_glob_*.py"]
         run_root_config_pin_regression(binary, pytest_override, tmp_dir)
         run_static_shard_order_regression(binary, pytest_override, tmp_dir)
         run_collinear_import_cost_regression(binary, pytest_override, tmp_dir)
+        run_fixture_aware_splitting_regression(binary, pytest_override, tmp_dir)
+        run_thread_pool_caps_regression(binary, pytest_override, tmp_dir)
 
         print("All E2E tests passed!")
     finally:
@@ -3484,6 +3486,235 @@ def run_collinear_import_cost_regression(
         (spike_repo / ".fast-pytest-cache.json").read_text(encoding="utf-8")
     )
     assert spike_cache["__meta__/import_cost/dotenv"] < 0.50, spike_cache
+
+
+def run_fixture_aware_splitting_regression(
+    binary: Path, pytest_override: str, tmp_dir: Path
+) -> None:
+    """Issue #169: split independent tests out of a file with a scope="module" fixture
+    while keeping all fixture consumers grouped in a single invocation so setup runs once.
+    """
+    repo = tmp_dir / "fixture-aware-split-repo"
+    counter_path = repo / "fixture_runs.txt"
+    write_file(
+        repo / "tests" / "test_mixed.py",
+        "from pathlib import Path\n"
+        "import time\n"
+        "import pytest\n\n"
+        "@pytest.fixture(scope='module')\n"
+        "def shared_state():\n"
+        "    p = Path(__file__).resolve().parent.parent / 'fixture_runs.txt'\n"
+        "    with p.open('a', encoding='utf-8') as fh:\n"
+        "        fh.write('run\\n')\n"
+        "    return {'ok': True}\n\n"
+        "def test_fix_1(shared_state):\n"
+        "    assert shared_state['ok']\n"
+        "    time.sleep(0.15)\n\n"
+        "def test_fix_2(shared_state):\n"
+        "    assert shared_state['ok']\n"
+        "    time.sleep(0.15)\n\n"
+        "def test_solo():\n"
+        "    time.sleep(0.20)\n"
+        "    assert True\n\n"
+        "def test_solo_2():\n"
+        "    time.sleep(0.20)\n"
+        "    assert True\n",
+    )
+    write_file(
+        repo / "tests" / "test_autouse_transitive.py",
+        "import pytest\n\n"
+        "@pytest.fixture(scope='module')\n"
+        "def db():\n"
+        "    return 1\n\n"
+        "@pytest.fixture(autouse=True)\n"
+        "def reset(db):\n"
+        "    assert db == 1\n\n"
+        "def test_a():\n"
+        "    assert True\n\n"
+        "def test_b():\n"
+        "    assert True\n",
+    )
+    cache_path = repo / ".fast-pytest-cache.json"
+    seeded_cache = json.dumps(
+        {
+            "tests/test_mixed.py": 1.20,
+            "tests/test_mixed.py::test_fix_1": 0.25,
+            "tests/test_mixed.py::test_fix_2": 0.25,
+            "tests/test_mixed.py::test_solo": 0.35,
+            "tests/test_mixed.py::test_solo_2": 0.35,
+            "tests/test_autouse_transitive.py": 1.20,
+            "tests/test_autouse_transitive.py::test_a": 0.60,
+            "tests/test_autouse_transitive.py::test_b": 0.60,
+        }
+    )
+    write_file(cache_path, seeded_cache)
+
+    dry_dyn = run_cmd(
+        [
+            str(binary),
+            "--dynamic",
+            "-j",
+            "3",
+            "--dry-run",
+            "--pytest",
+            pytest_override,
+        ],
+        repo,
+    )
+    assert "1 split into 4 tests" in dry_dyn.stdout, dry_dyn.stdout
+    assert "(+1 grouped)" in dry_dyn.stdout, dry_dyn.stdout
+    assert "tests/test_autouse_transitive.py::" not in dry_dyn.stdout, dry_dyn.stdout
+
+    dry_static = run_cmd(
+        [
+            str(binary),
+            "--static",
+            "-j",
+            "3",
+            "--dry-run",
+            "--pytest",
+            pytest_override,
+        ],
+        repo,
+    )
+    assert "1 split into 4 tests" in dry_static.stdout, dry_static.stdout
+    assert "tests/test_autouse_transitive.py::" not in dry_static.stdout, dry_static.stdout
+
+    for mode in ("--static", "--dynamic"):
+        write_file(cache_path, seeded_cache)
+        if counter_path.exists():
+            counter_path.unlink()
+        res = run_cmd(
+            [
+                str(binary),
+                mode,
+                "-j",
+                "3",
+                "--cache-file",
+                str(cache_path),
+                "--pytest",
+                pytest_override,
+            ],
+            repo,
+        )
+        assert "PASSED (6 passed)" in res.stdout, (mode, res.stdout, res.stderr)
+        runs = counter_path.read_text(encoding="utf-8").splitlines()
+        assert len(runs) == 1, (mode, f"expected module fixture setup once, got {runs}")
+
+
+def run_thread_pool_caps_regression(
+    binary: Path, pytest_override: str, tmp_dir: Path
+) -> None:
+    """Issue #76: cap unset native thread-pool env vars to max(1, cores / workers) when
+    spawning multiple concurrent workers, preserve user-set vars, and honor
+    --threads-per-worker overrides.
+    """
+    vars_list = (
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+        "POLARS_MAX_THREADS",
+        "LOKY_MAX_CPU_COUNT",
+    )
+    repo = tmp_dir / "thread-pool-caps-repo"
+    for name in ("test_one.py", "test_two.py"):
+        write_file(
+            repo / "tests" / name,
+            "import json, os\n"
+            "from pathlib import Path\n\n"
+            "def test_env():\n"
+            f"    keys = {list(vars_list)!r}\n"
+            "    data = {k: os.environ.get(k) for k in keys}\n"
+            "    shard = os.environ.get('PYTEST_SHARD_ID', 'x')\n"
+            "    out = Path(__file__).resolve().parent.parent / f'env-{Path(__file__).stem}.json'\n"
+            "    out.write_text(json.dumps(data), encoding='utf-8')\n"
+            "    assert shard != ''\n",
+        )
+
+    base_env = os.environ.copy()
+    for k in vars_list:
+        base_env.pop(k, None)
+    expected_auto = str(max(1, (os.cpu_count() or 1) // 2))
+
+    def read_dumps() -> list[dict]:
+        return [
+            json.loads((repo / f"env-{stem}.json").read_text(encoding="utf-8"))
+            for stem in ("test_one", "test_two")
+        ]
+
+    # Auto mode caps all 6 vars when workers > 1 and preserves user-set vars.
+    for mode in ("--static", "--dynamic"):
+        res = run_cmd(
+            [str(binary), mode, "-j", "2", "--no-cache", "--pytest", pytest_override],
+            repo,
+            env=base_env,
+        )
+        assert "PASSED (2 passed)" in res.stdout, (mode, res.stdout, res.stderr)
+        for snap in read_dumps():
+            assert all(snap[k] == expected_auto for k in vars_list), (mode, snap)
+
+    user_env = base_env.copy()
+    user_env["OMP_NUM_THREADS"] = "5"
+    res_user = run_cmd(
+        [str(binary), "--static", "-j", "2", "--no-cache", "--pytest", pytest_override],
+        repo,
+        env=user_env,
+    )
+    assert "PASSED (2 passed)" in res_user.stdout, (res_user.stdout, res_user.stderr)
+    for snap in read_dumps():
+        assert snap["OMP_NUM_THREADS"] == "5", snap
+        for k in vars_list[1:]:
+            assert snap[k] == expected_auto, (k, snap)
+
+    # Explicit fixed override applies even to single-worker runs.
+    res_fixed = run_cmd(
+        [
+            str(binary),
+            "-j",
+            "1",
+            "--no-cache",
+            "--threads-per-worker",
+            "2",
+            "--pytest",
+            pytest_override,
+        ],
+        repo,
+        env=base_env,
+    )
+    assert "PASSED (2 passed)" in res_fixed.stdout, (res_fixed.stdout, res_fixed.stderr)
+    for snap in read_dumps():
+        assert all(snap[k] == "2" for k in vars_list), snap
+
+    # Opt-out leaves all 6 vars unset.
+    res_off = run_cmd(
+        [
+            str(binary),
+            "--static",
+            "-j",
+            "2",
+            "--no-cache",
+            "--threads-per-worker",
+            "off",
+            "--pytest",
+            pytest_override,
+        ],
+        repo,
+        env=base_env,
+    )
+    assert "PASSED (2 passed)" in res_off.stdout, (res_off.stdout, res_off.stderr)
+    for snap in read_dumps():
+        assert all(snap[k] is None for k in vars_list), snap
+
+    # Default auto leaves single-worker runs uncapped.
+    res_single = run_cmd(
+        [str(binary), "-j", "1", "--no-cache", "--pytest", pytest_override],
+        repo,
+        env=base_env,
+    )
+    assert "PASSED (2 passed)" in res_single.stdout, (res_single.stdout, res_single.stderr)
+    for snap in read_dumps():
+        assert all(snap[k] is None for k in vars_list), snap
 
 
 if __name__ == "__main__":

@@ -69,6 +69,7 @@ impl PackingContext<'_> {
 #[derive(Clone, Copy)]
 pub(super) struct InternedUnit<'a> {
     pub(super) target: &'a str,
+    pub(super) extra_targets: &'a [String],
     pub(super) estimated_secs: f64,
     pub(super) import_start: usize,
     pub(super) import_len: usize,
@@ -82,6 +83,7 @@ pub(super) struct InternedUnit<'a> {
 
 pub(super) struct PendingUnitMeta<'a> {
     target: &'a str,
+    extra_targets: &'a [String],
     estimated_secs: f64,
     import_start: usize,
     import_len: usize,
@@ -136,6 +138,7 @@ impl<'a> PackingBuilder<'a> {
     pub(super) fn push_unit(
         &mut self,
         target: &'a str,
+        extra_targets: &'a [String],
         estimated_secs: f64,
         imports: impl IntoIterator<Item = &'a str>,
         conftest_dir: &'a str,
@@ -163,6 +166,7 @@ impl<'a> PackingBuilder<'a> {
         let conftest_id = self.intern_conftest(conftest_dir);
         PendingUnitMeta {
             target,
+            extra_targets,
             estimated_secs,
             import_start,
             import_len: unique_len,
@@ -224,6 +228,7 @@ impl<'a> PackingBuilder<'a> {
                 ) = compute_unit_import_meta(&ctx, imp_ids);
                 InternedUnit {
                     target: m.target,
+                    extra_targets: m.extra_targets,
                     estimated_secs: m.estimated_secs,
                     import_start: m.import_start,
                     import_len: m.import_len,
@@ -307,6 +312,7 @@ pub(super) fn build_packing_context_for_tests<'a>(
     for (&test, profile) in parallel_tests.iter().zip(profiles) {
         pending.push(builder.push_unit(
             test.key.as_str(),
+            &[],
             profile.est,
             test.affinity_imports.iter().map(String::as_str),
             test.conftest_dir.as_str(),
@@ -324,6 +330,7 @@ pub(super) fn build_packing_context_for_units<'a>(
     for unit in work_units {
         pending.push(builder.push_unit(
             unit.target.as_str(),
+            unit.grouped_targets.as_slice(),
             unit.estimated_secs,
             unit.affinity_imports.iter().map(String::as_str),
             unit.conftest_dir.as_str(),

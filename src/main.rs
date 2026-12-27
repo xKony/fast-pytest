@@ -181,12 +181,16 @@ fn run() -> Result<ExitCode, String> {
         println!("{notice}");
     }
 
+    let total_workers = plan.parallel_buckets.len() + usize::from(plan.has_gui_lane());
     if opts.dry_run || opts.verbose {
         println!("  workers: {}", worker_selection.describe());
         println!(
             "  scheduler: {}",
             format_scheduler_description(&scheduler_selection, dynamic_fallback)
         );
+        if let Some(note) = opts.threads_per_worker.describe(total_workers, cores) {
+            println!("  threads/worker: {note}");
+        }
         print!("{}", format_plan_details(&plan, dynamic_enabled));
         if opts.dry_run {
             return Ok(ExitCode::SUCCESS);
@@ -320,10 +324,10 @@ fn run() -> Result<ExitCode, String> {
         },
         explicit_files,
         pytest_addopts_env,
+        threads_per_worker: opts.threads_per_worker,
     };
 
     let verbose = opts.verbose;
-    let total_workers = plan.parallel_buckets.len() + usize::from(plan.has_gui_lane());
     let (total_units, unit_kind) = if dynamic_enabled {
         (
             plan.work_units.len() + usize::from(plan.has_gui_lane()),

@@ -275,6 +275,7 @@ mod tests {
             scheduler: SchedulerMode::Static,
             explicit_files: Vec::new(),
             pytest_addopts_env: None,
+            threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
         };
         assert!(!config_has_user_junitxml(&config));
         assert!(config_has_user_junitxml_with_extra(
@@ -304,6 +305,7 @@ mod tests {
             scheduler: SchedulerMode::Static,
             explicit_files: Vec::new(),
             pytest_addopts_env: None,
+            threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
         };
         assert!(config_has_user_junitxml(&config));
     }
