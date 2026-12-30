@@ -1442,6 +1442,42 @@ collect_ignore_glob = ["test_glob_*.py"]
             partial_cache_before
         ), "--pytest -k partial run mutated timing cache"
 
+        # Explicit `-o addopts="-k test_one"` override must not mutate the timing cache.
+        res_partial_override = run_cmd(
+            [
+                str(binary),
+                "-j",
+                "1",
+                "--pytest",
+                pytest_override,
+                "--",
+                "-o",
+                "addopts=-k test_one",
+            ],
+            partial_cache_repo,
+        )
+        assert "1 passed" in res_partial_override.stdout, res_partial_override.stdout
+        assert json.loads(partial_cache_path.read_text(encoding="utf-8")) == (
+            partial_cache_before
+        ), "-o addopts partial run mutated timing cache"
+
+        # Project config `addopts = ["-x"]` (fail-fast) must never mutate the timing cache.
+        write_file(
+            partial_cache_repo / "pyproject.toml",
+            '[tool.pytest.ini_options]\naddopts = ["-x"]\n',
+        )
+        res_cfg_failfast = run_cmd(
+            [str(binary), "-j", "1", "--pytest", pytest_override],
+            partial_cache_repo,
+        )
+        assert "2 passed" in res_cfg_failfast.stdout, res_cfg_failfast.stdout
+        assert json.loads(partial_cache_path.read_text(encoding="utf-8")) == (
+            partial_cache_before
+        ), "configured addopts -x run mutated timing cache"
+
+        # Project config default selection `addopts = ["-k", "test_one"]` defines the
+        # repo's default suite (like click's `-m 'not stress'`), so it records a
+        # fingerprinted timing cache and invalidates stale entries from the previous profile (#181).
         write_file(
             partial_cache_repo / "pyproject.toml",
             '[tool.pytest.ini_options]\naddopts = ["-k", "test_one"]\n',
@@ -1451,10 +1487,12 @@ collect_ignore_glob = ["test_glob_*.py"]
             partial_cache_repo,
         )
         assert "1 passed" in res_partial_cfg.stdout, res_partial_cfg.stdout
-        assert json.loads(partial_cache_path.read_text(encoding="utf-8")) == (
-            partial_cache_before
-        ), "configured addopts partial run mutated timing cache"
+        cfg_cache = json.loads(partial_cache_path.read_text(encoding="utf-8"))
+        assert "__meta__/config_addopts_fp" in cfg_cache, cfg_cache
+        assert "tests/test_partial.py::test_one" in cfg_cache, cfg_cache
+        assert "tests/test_partial.py::test_two" not in cfg_cache, cfg_cache
         (partial_cache_repo / "pyproject.toml").unlink()
+        partial_cache_before = cfg_cache
 
         for flag in ("--help", "--fixtures", "--markers", "--cache-show"):
             res_inspect = run_cmd(

@@ -40,6 +40,11 @@ pub const IMPORT_COST_PREFIX: &str = "__meta__/import_cost/";
 /// with no newly imported affinity libraries.
 pub const BASE_COLLECTION_KEY: &str = "__meta__/base_collection_secs";
 
+/// Reserved cache key storing a deterministic fingerprint of project-config `addopts`
+/// selection flags (e.g. `addopts = "-m 'not stress'"` in `pyproject.toml`) so editing
+/// default suite filters invalidates stale cached durations (#181).
+pub const CONFIG_ADDOPTS_FP_KEY: &str = "__meta__/config_addopts_fp";
+
 const MIN_STARTUP_OVERHEAD_SECS: f64 = 0.05;
 const MAX_STARTUP_OVERHEAD_SECS: f64 = 60.0;
 const STARTUP_EMA_ALPHA: f64 = 0.3;
@@ -184,10 +189,10 @@ fn update_overhead_metric(cache: &mut TimingCache, key: &str, observed_samples: 
     cache.insert(key.to_string(), updated);
 }
 
-/// Returns true if pytest `extra_args` contain selection, early-exit, or inspection
-/// flags that would execute only a subset of tests (or none at all) and therefore
-/// poison full-file timing caches.
-pub fn has_partial_run_flags(extra_args: &[String]) -> bool {
+/// Returns true if pytest args contain early-exit, inspection, dry-run, or
+/// failure-stateful flags that must never update timing caches — even when configured
+/// in project-level `addopts`.
+pub fn has_non_cacheable_config_flags(extra_args: &[String]) -> bool {
     let mut iter = extra_args.iter();
     while let Some(arg) = iter.next() {
         let s = arg.as_str();
@@ -201,29 +206,36 @@ pub fn has_partial_run_flags(extra_args: &[String]) -> bool {
             | "--funcargs"
             | "--fixtures-per-test"
             | "--markers"
-            | "--cache-show" => return true,
-            "-k" | "-m" | "-x" | "--exitfirst" | "--lf" | "--last-failed" | "--ff"
-            | "--failed-first" | "--collect-only" | "--co" | "--deselect" | "--ignore"
-            | "--ignore-glob" | "--setup-only" | "--setup-plan" | "--sw" | "--stepwise"
-            | "--sw-skip" | "--stepwise-skip" | "--sw-reset" | "--stepwise-reset" => {
-                return true;
-            }
+            | "--cache-show"
+            | "-x"
+            | "--exitfirst"
+            | "--lf"
+            | "--last-failed"
+            | "--ff"
+            | "--failed-first"
+            | "--collect-only"
+            | "--co"
+            | "--setup-only"
+            | "--setup-plan"
+            | "--sw"
+            | "--stepwise"
+            | "--sw-skip"
+            | "--stepwise-skip"
+            | "--sw-reset"
+            | "--stepwise-reset" => return true,
             "--maxfail" => {
                 if iter.next().map(String::as_str) != Some("0") {
                     return true;
                 }
             }
             _ => {
-                if s.starts_with("--deselect=")
-                    || s.starts_with("--ignore=")
-                    || s.starts_with("--ignore-glob=")
-                    || s.starts_with("--cache-show=")
+                if s.starts_with("--cache-show=")
                     || s.strip_prefix("--maxfail=").is_some_and(|val| val != "0")
                 {
                     return true;
                 }
                 let scan = scan_pytest_short_flags(s);
-                if scan.has_fail_fast || scan.has_selection || scan.has_inspection {
+                if scan.has_fail_fast || scan.has_inspection {
                     return true;
                 }
                 if scan.consumes_next {
@@ -233,6 +245,90 @@ pub fn has_partial_run_flags(extra_args: &[String]) -> bool {
         }
     }
     false
+}
+
+/// Returns true if pytest args contain test-selection filters (`-k`, `-m`, `--deselect`,
+/// `--ignore`, `--ignore-glob`).
+pub fn has_selection_flags(extra_args: &[String]) -> bool {
+    let mut iter = extra_args.iter();
+    while let Some(arg) = iter.next() {
+        let s = arg.as_str();
+        match s {
+            "--" => break,
+            "-k" | "-m" | "--deselect" | "--ignore" | "--ignore-glob" => return true,
+            _ => {
+                if s.starts_with("--deselect=")
+                    || s.starts_with("--ignore=")
+                    || s.starts_with("--ignore-glob=")
+                {
+                    return true;
+                }
+                let scan = scan_pytest_short_flags(s);
+                if scan.has_selection {
+                    return true;
+                }
+                if scan.consumes_next {
+                    iter.next();
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns true if pytest `extra_args` contain selection, early-exit, or inspection
+/// flags that would execute only a subset of tests (or none at all) and therefore
+/// poison full-file timing caches.
+pub fn has_partial_run_flags(extra_args: &[String]) -> bool {
+    has_non_cacheable_config_flags(extra_args) || has_selection_flags(extra_args)
+}
+
+/// Compute a deterministic fingerprint for project-config `addopts` when they contain
+/// selection flags (e.g. `addopts = "-m 'not stress'"`), or `None` when no selection
+/// flags are present.
+pub fn config_addopts_fingerprint(addopts: &[String]) -> Option<f64> {
+    if !has_selection_flags(addopts) {
+        return None;
+    }
+    // 32-bit FNV-1a fits losslessly in IEEE-754 f64 and `{:.4}` JSON serialization.
+    let mut hash: u32 = 2_166_136_261;
+    for token in addopts {
+        for byte in token.as_bytes() {
+            hash ^= u32::from(*byte);
+            hash = hash.wrapping_mul(16_777_619);
+        }
+        hash ^= 0u32;
+        hash = hash.wrapping_mul(16_777_619);
+    }
+    Some(f64::from(hash.max(1)))
+}
+
+/// Clear `cache` if its recorded config `addopts` fingerprint does not match `expected_fp`.
+pub fn sync_cache_config_addopts(cache: &mut TimingCache, expected_fp: Option<f64>) {
+    let cached_fp = cache
+        .get(CONFIG_ADDOPTS_FP_KEY)
+        .copied()
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let matches = match (cached_fp, expected_fp) {
+        (None, None) => true,
+        (Some(a), Some(b)) => (a - b).abs() < 0.5,
+        _ => false,
+    };
+    if !matches {
+        cache.clear();
+    }
+}
+
+/// Persist or clear the config `addopts` fingerprint metadata entry in `cache`.
+pub fn set_cache_config_addopts_fp(cache: &mut TimingCache, fp: Option<f64>) {
+    match fp {
+        Some(val) => {
+            cache.insert(CONFIG_ADDOPTS_FP_KEY.to_string(), val);
+        }
+        None => {
+            cache.remove(CONFIG_ADDOPTS_FP_KEY);
+        }
+    }
 }
 
 /// Write `content` to `path` atomically via a unique sibling temp file and rename.
@@ -496,5 +592,39 @@ mod tests {
         update_startup_overhead(&mut cache, &[5.0]);
         assert!((cached_worker_startup(&cache).unwrap() - 0.40).abs() < 1e-6);
         assert!((cached_startup_overhead(&cache).unwrap() - 3.88).abs() < 1e-6);
+    }
+
+    #[test]
+    fn config_addopts_fingerprint_and_sync_should_invalidate_when_selection_changes() {
+        let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let plain = to_vec(&["-q", "--strict-markers"]);
+        let filter_a = to_vec(&["-m", "not stress"]);
+        let filter_b = to_vec(&["-m", "not slow"]);
+
+        assert_eq!(config_addopts_fingerprint(&plain), None);
+        let fp_a = config_addopts_fingerprint(&filter_a).expect("expected fingerprint");
+        let fp_b = config_addopts_fingerprint(&filter_b).expect("expected fingerprint");
+        assert_ne!(fp_a, fp_b);
+        assert!(has_selection_flags(&filter_a));
+        assert!(!has_non_cacheable_config_flags(&filter_a));
+        assert!(has_non_cacheable_config_flags(&to_vec(&["-x"])));
+
+        let mut cache = TimingCache::new();
+        cache.insert("tests/test_a.py".to_string(), 1.2);
+        set_cache_config_addopts_fp(&mut cache, Some(fp_a));
+
+        // Same config addopts retains cache.
+        sync_cache_config_addopts(&mut cache, Some(fp_a));
+        assert!(cache.contains_key("tests/test_a.py"));
+
+        // Different config addopts clears stale timings.
+        sync_cache_config_addopts(&mut cache, Some(fp_b));
+        assert!(cache.is_empty());
+
+        // Removing selection flags from config addopts clears previous filtered cache.
+        cache.insert("tests/test_a.py".to_string(), 1.2);
+        set_cache_config_addopts_fp(&mut cache, Some(fp_a));
+        sync_cache_config_addopts(&mut cache, None);
+        assert!(cache.is_empty());
     }
 }

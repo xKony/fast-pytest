@@ -20,8 +20,9 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use cache::{
-    has_partial_run_flags, load_cache, merge_run_timings, save_cache, update_import_costs,
-    update_startup_overhead, update_worker_startup,
+    config_addopts_fingerprint, has_non_cacheable_config_flags, has_partial_run_flags, load_cache,
+    merge_run_timings, save_cache, set_cache_config_addopts_fp, sync_cache_config_addopts,
+    update_import_costs, update_startup_overhead, update_worker_startup,
 };
 use changed::{discover_changed_tests, ChangedDiscoveryOptions};
 use cli::{
@@ -113,8 +114,26 @@ fn run() -> Result<ExitCode, String> {
 
     let gui_guard = apply_live_display_gui_guard(&mut tests, &DisplayEnv::from_process_env());
 
+    let baseline_config_fp = if opts.use_cache
+        && pytest_overrides.addopts.is_none()
+        && pytest_overrides.config_file.is_none()
+    {
+        let baseline_cfg = load_pytest_config_with_overrides(
+            &opts.root,
+            opts.cached_pyproject.as_deref(),
+            &pytest_overrides,
+        );
+        config_addopts_fingerprint(&baseline_cfg.addopts)
+    } else {
+        None
+    };
+
     let mut timing_cache = if opts.use_cache {
-        load_cache(&opts.cache_file)
+        let mut cache = load_cache(&opts.cache_file);
+        if pytest_overrides.addopts.is_none() && pytest_overrides.config_file.is_none() {
+            sync_cache_config_addopts(&mut cache, baseline_config_fp);
+        }
+        cache
     } else {
         Default::default()
     };
@@ -257,12 +276,24 @@ fn run() -> Result<ExitCode, String> {
         env_addopts_raw.as_deref(),
     );
     let fail_fast = flag_sources_match(&extra_flag_sources, &shard_extra_args, has_fail_fast_flag);
+    let config_addopts_is_default =
+        combined_overrides.addopts.is_none() && combined_overrides.config_file.is_none();
     let record_timings = opts.use_cache
-        && !flag_sources_match(
-            &extra_flag_sources,
-            &shard_extra_args,
-            has_partial_run_flags,
+        && should_record_timings_for_sources(
+            &effective_addopts,
+            config_addopts_is_default,
+            &[
+                opts.extra_pytest_args.as_slice(),
+                cmd_pytest_args.as_slice(),
+                env_addopts_args.as_slice(),
+                shard_extra_args.as_slice(),
+            ],
         );
+    let save_config_addopts_fp = if config_addopts_is_default {
+        config_addopts_fingerprint(&effective_addopts)
+    } else {
+        None
+    };
 
     let explicit_files: Vec<String> = opts
         .search_paths
@@ -326,6 +357,7 @@ fn run() -> Result<ExitCode, String> {
         update_worker_startup(&mut timing_cache, &summary.worker_startups);
         update_startup_overhead(&mut timing_cache, &summary.startup_overheads);
         update_import_costs(&mut timing_cache, &summary.collection_samples);
+        set_cache_config_addopts_fp(&mut timing_cache, save_config_addopts_fp);
         if let Err(e) = save_cache(&opts.cache_file, &timing_cache) {
             eprintln!("fast-pytest: warning: {e}");
         }
@@ -465,6 +497,30 @@ fn flag_sources_match(
     predicate: fn(&[String]) -> bool,
 ) -> bool {
     sources.iter().any(|args| predicate(args)) || predicate(shard_extra_args)
+}
+
+/// Decide whether timing cache writes should be enabled for this invocation (#181).
+///
+/// Project-config `addopts` selection filters (such as `addopts = "-m 'not stress'"` in
+/// `pyproject.toml`) define the repository's default test suite and remain cacheable
+/// (fingerprinted via `CONFIG_ADDOPTS_FP_KEY`), whereas CLI/env selection overrides and
+/// any fail-fast/inspection/dry-run flags disable timing recording.
+fn should_record_timings_for_sources(
+    effective_addopts: &[String],
+    config_addopts_is_default: bool,
+    invocation_sources: &[&[String]],
+) -> bool {
+    if invocation_sources
+        .iter()
+        .any(|args| has_partial_run_flags(args))
+    {
+        return false;
+    }
+    if config_addopts_is_default {
+        !has_non_cacheable_config_flags(effective_addopts)
+    } else {
+        !has_partial_run_flags(effective_addopts)
+    }
 }
 
 fn find_venv_pytest(venv_dir: &Path) -> Option<PathBuf> {
@@ -714,5 +770,39 @@ mod tests {
         let sources = collect_extra_pytest_flag_sources(root, None, &[], &empty_cmd, None);
         assert!(flag_sources_match(&sources, &[], has_partial_run_flags));
         assert!(!flag_sources_match(&sources, &[], has_fail_fast_flag));
+    }
+
+    #[test]
+    fn should_record_timings_should_allow_default_config_selection_but_block_cli_overrides() {
+        let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let config_marker = to_vec(&["-m", "not stress"]);
+        let config_fail_fast = to_vec(&["-x"]);
+        let cli_marker = to_vec(&["-m", "smoke"]);
+        let empty: Vec<String> = Vec::new();
+
+        // Project config `addopts = "-m 'not stress'"` is the default suite -> cacheable.
+        assert!(should_record_timings_for_sources(
+            &config_marker,
+            true,
+            &[empty.as_slice()]
+        ));
+        // Project config `addopts = "-x"` is fail-fast -> never cacheable.
+        assert!(!should_record_timings_for_sources(
+            &config_fail_fast,
+            true,
+            &[empty.as_slice()]
+        ));
+        // Explicit `-o addopts="-m not stress"` or `-c custom.ini` -> non-default -> not cacheable.
+        assert!(!should_record_timings_for_sources(
+            &config_marker,
+            false,
+            &[empty.as_slice()]
+        ));
+        // CLI `-- -m smoke` override -> not cacheable.
+        assert!(!should_record_timings_for_sources(
+            &config_marker,
+            true,
+            &[cli_marker.as_slice()]
+        ));
     }
 }
