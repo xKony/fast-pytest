@@ -14,8 +14,8 @@ use crate::worker::{
 };
 
 use super::{
-    config_has_user_junitxml, config_has_user_junitxml_with_extra, RunContext, RunOutcome,
-    ShardResult,
+    config_has_user_junitxml, config_has_user_junitxml_with_extra, exit_code_has_complete_timings,
+    RunContext, RunOutcome, ShardResult,
 };
 
 /// Conservative command-line length budget so invocations stay safely below Windows'
@@ -128,6 +128,7 @@ pub(super) fn run_shard_process(
     let mut junit_xmls = Vec::new();
     let mut coverage_files = Vec::new();
     let mut aborted = false;
+    let mut has_incomplete_chunk = false;
 
     for (chunk_idx, chunk_files) in chunks.into_iter().enumerate() {
         if ctx.cancel.load(Ordering::SeqCst) {
@@ -217,7 +218,12 @@ pub(super) fn run_shard_process(
         };
         let chunk_elapsed = chunk_start.elapsed().as_secs_f64();
 
-        let chunk_outcome = RunOutcome::from_pytest_exit(status.code().unwrap_or(1));
+        let exit_code = status.code().unwrap_or(1);
+        let chunk_outcome = RunOutcome::from_pytest_exit(exit_code);
+        let chunk_complete = exit_code_has_complete_timings(exit_code, config.fail_fast);
+        if !chunk_complete {
+            has_incomplete_chunk = true;
+        }
         outcomes.push(chunk_outcome);
 
         let chunk_stdout = String::from_utf8_lossy(&stdout_bytes);
@@ -242,7 +248,7 @@ pub(super) fn run_shard_process(
                 total_counts.merge(&parse_pytest_summary_counts(&chunk_stdout));
             }
             used_plugin_timings = true;
-            if config.record_timings && chunk_outcome == RunOutcome::Passed {
+            if config.record_timings && chunk_complete && chunk_outcome != RunOutcome::NoTests {
                 let mut chunk_files_dur = BTreeMap::new();
                 let mut chunk_tests_dur = BTreeMap::new();
                 record_filtered_durations(
@@ -304,7 +310,8 @@ pub(super) fn run_shard_process(
             if let Ok(xml) = fs::read_to_string(&chunk_junit_path) {
                 if !used_plugin_timings
                     && config.record_timings
-                    && chunk_outcome == RunOutcome::Passed
+                    && chunk_complete
+                    && chunk_outcome != RunOutcome::NoTests
                 {
                     let parsed = parse_junit_durations(&xml, chunk_files);
                     if !parsed.file_durations.is_empty() {
@@ -340,7 +347,8 @@ pub(super) fn run_shard_process(
             LiveCounts::from_test_counts(&total_counts),
         );
     }
-    if outcome != RunOutcome::Passed || aborted {
+    let incomplete_timings = aborted || has_incomplete_chunk;
+    if incomplete_timings {
         file_durations.clear();
         test_durations.clear();
         startup_overheads.clear();
@@ -355,6 +363,7 @@ pub(super) fn run_shard_process(
         stderr: combined_stderr,
         counts: total_counts,
         aborted,
+        incomplete_timings,
         file_durations,
         test_durations,
         worker_startups: Vec::new(),

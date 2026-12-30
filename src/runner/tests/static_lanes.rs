@@ -68,14 +68,14 @@ fn run_plan_should_stream_shards_and_capture_timings_only_for_passing_shards() {
     assert!(summary.updated_timings.contains_key("tests/test_a.py"));
     assert!(summary.updated_timings.contains_key("tests/test_serial.py"));
     assert!(
-        !summary.updated_timings.contains_key("tests/test_fail.py"),
-        "failed shard timings must not be recorded: {:?}",
+        summary.updated_timings.contains_key("tests/test_fail.py"),
+        "completed non-fail-fast exit-1 shard must retain timings (#179): {:?}",
         summary.updated_timings
     );
 }
 
 #[test]
-fn run_shard_process_should_split_chunks_and_clear_timings_when_a_chunk_fails() {
+fn run_shard_process_should_split_chunks_and_retain_completed_exit1_timings_without_fail_fast() {
     let tmp = TempDir::create().expect("create test temp dir");
     let pytest_cmd = create_stub_pytest(tmp.path());
     let config = RunConfig {
@@ -114,12 +114,28 @@ fn run_shard_process_should_split_chunks_and_clear_timings_when_a_chunk_fails() 
         .expect("run_shard_process");
 
     assert_eq!(sr.outcome, RunOutcome::Failed);
+    assert!(!sr.incomplete_timings);
     assert!(sr.stdout.contains("ARG=tests/test_pass.py"));
     assert!(sr.stdout.contains("ARG=tests/test_fail.py"));
     assert!(
-        sr.file_durations.is_empty(),
-        "shard with a failing chunk must clear collected timings"
+        sr.file_durations.contains_key("tests/test_pass.py")
+            && sr.file_durations.contains_key("tests/test_fail.py"),
+        "completed non-fail-fast exit-1 chunks must preserve timings (#179): {:?}",
+        sr.file_durations
     );
+}
+
+#[test]
+fn exit_code_has_complete_timings_should_drop_collection_errors_and_fail_fast_exit1() {
+    use crate::runner::exit_code_has_complete_timings;
+    assert!(exit_code_has_complete_timings(0, false));
+    assert!(exit_code_has_complete_timings(0, true));
+    assert!(exit_code_has_complete_timings(1, false));
+    assert!(!exit_code_has_complete_timings(1, true));
+    assert!(!exit_code_has_complete_timings(2, false));
+    assert!(!exit_code_has_complete_timings(3, false));
+    assert!(!exit_code_has_complete_timings(4, false));
+    assert!(exit_code_has_complete_timings(5, false));
 }
 
 #[test]

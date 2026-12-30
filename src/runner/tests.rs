@@ -181,6 +181,7 @@ fn run_accumulator_should_skip_timings_for_aborted_shards_but_keep_counts_and_re
             ..TestCounts::default()
         },
         aborted: false,
+        incomplete_timings: false,
         file_durations: BTreeMap::from([("tests/test_a.py".to_string(), 0.5)]),
         test_durations: BTreeMap::from([("tests/test_a.py::test_1".to_string(), 0.5)]),
         worker_startups: vec![0.15],
@@ -200,6 +201,7 @@ fn run_accumulator_should_skip_timings_for_aborted_shards_but_keep_counts_and_re
             ..TestCounts::default()
         },
         aborted: true,
+        incomplete_timings: true,
         file_durations: BTreeMap::from([("tests/test_b.py".to_string(), 0.4)]),
         test_durations: BTreeMap::from([("tests/test_b.py::test_2".to_string(), 0.4)]),
         worker_startups: vec![0.25],
@@ -308,6 +310,7 @@ fn should_abort_on_lane_result_should_handle_errors_and_fail_fast() {
         stderr: String::new(),
         counts: TestCounts::default(),
         aborted,
+        incomplete_timings: aborted,
         file_durations: BTreeMap::new(),
         test_durations: BTreeMap::new(),
         worker_startups: Vec::new(),

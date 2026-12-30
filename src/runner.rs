@@ -155,6 +155,18 @@ impl RunOutcome {
     }
 }
 
+/// Returns true when a pytest worker exit code represents a completed run whose
+/// recorded per-file/per-test timings are safe to persist:
+/// - `0` (`OK`): all tests passed.
+/// - `1` (`TESTS_FAILED`): all tests ran to completion, unless `fail_fast` stopped early.
+/// - `5` (`NO_TESTS_COLLECTED`): no tests matched; not an error or crash.
+///
+/// Exit codes `2` (`INTERRUPTED` / collection error), `3` (`INTERNAL_ERROR`), and `4`
+/// (`USAGE_ERROR`) indicate incomplete execution whose partial timings must be discarded.
+pub(crate) fn exit_code_has_complete_timings(exit_code: i32, fail_fast: bool) -> bool {
+    matches!(exit_code, 0 | 5) || (exit_code == 1 && !fail_fast)
+}
+
 /// Runtime configuration for invoking pytest worker processes.
 #[derive(Debug, Clone)]
 pub struct RunConfig {
@@ -204,6 +216,9 @@ pub struct ShardResult {
     pub stderr: String,
     pub counts: TestCounts,
     pub aborted: bool,
+    /// True when any chunk/unit exited abnormally (`exit >= 2`, or `exit == 1` under
+    /// fail-fast) or was aborted, so its targets' timings must be discarded.
+    pub incomplete_timings: bool,
     pub file_durations: BTreeMap<String, f64>,
     pub test_durations: BTreeMap<String, f64>,
     /// Dynamic worker spawn + `import pytest` startup times (seconds, up to `READY`).

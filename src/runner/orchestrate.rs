@@ -58,7 +58,7 @@ impl RunAccumulator {
     pub(super) fn record(&mut self, sr: ShardResult) {
         self.outcomes.push(sr.outcome);
         self.counts.merge(&sr.counts);
-        if !sr.aborted {
+        if !sr.aborted && !sr.incomplete_timings {
             for (k, v) in sr.file_durations {
                 *self.updated_timings.entry(k).or_insert(0.0) += v;
             }
@@ -607,7 +607,7 @@ fn record_lane_result(
 ) {
     match res {
         Ok(sr) => {
-            if sr.aborted || sr.outcome != RunOutcome::Passed {
+            if sr.aborted || sr.incomplete_timings {
                 acc.mark_failed_targets(targets);
             }
             if !sr.aborted && ctx.config.fail_fast && sr.outcome == RunOutcome::Failed {

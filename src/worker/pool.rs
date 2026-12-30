@@ -12,7 +12,10 @@ use crate::planner::WorkUnit;
 use crate::process::append_output;
 use crate::progress::LiveCounts;
 use crate::reports::{parse_pytest_summary_counts, TestCounts};
-use crate::runner::{config_has_user_junitxml_with_extra, RunContext, RunOutcome, ShardResult};
+use crate::runner::{
+    config_has_user_junitxml_with_extra, exit_code_has_complete_timings, RunContext, RunOutcome,
+    ShardResult,
+};
 use crate::scheduler::WorkQueue;
 
 use super::command::PythonWorkerCmd;
@@ -402,9 +405,10 @@ fn run_persistent_worker(
             );
         }
 
-        if unit_outcome != RunOutcome::Passed {
+        let batch_complete = exit_code_has_complete_timings(done.exit_code, config.fail_fast);
+        if !batch_complete {
             mark_failed_batch(&mut failed_files, &batch_targets);
-        } else if config.record_timings {
+        } else if config.record_timings && unit_outcome != RunOutcome::NoTests {
             let need_overhead = current_seq > 0 && batch_new_imports.is_empty();
             if had_plugin_payload && (need_overhead || enable_cold_calibration) {
                 let (testcase_sum, matched) =
@@ -487,7 +491,7 @@ fn run_persistent_worker(
         test_durations.clear();
         collection_samples.clear();
     }
-    let worker_startups = if outcome == RunOutcome::Passed && !aborted {
+    let worker_startups = if !aborted && failed_files.is_empty() && outcome != RunOutcome::NoTests {
         vec![startup_secs]
     } else {
         Vec::new()
@@ -512,6 +516,7 @@ fn run_persistent_worker(
             stderr: combined_stderr,
             counts: total_counts,
             aborted,
+            incomplete_timings: aborted,
             file_durations,
             test_durations,
             worker_startups,

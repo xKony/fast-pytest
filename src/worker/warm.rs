@@ -12,7 +12,10 @@ use crate::cache::{target_file_key, CollectionSample};
 use crate::process::{append_output, ManagedChild};
 use crate::progress::LiveCounts;
 use crate::reports::{parse_pytest_summary_counts, TestCounts};
-use crate::runner::{config_has_user_junitxml_with_extra, RunContext, RunOutcome, ShardResult};
+use crate::runner::{
+    config_has_user_junitxml_with_extra, exit_code_has_complete_timings, RunContext, RunOutcome,
+    ShardResult,
+};
 
 use super::command::{apply_explicit_files_env, PythonWorkerCmd};
 use super::protocol::{
@@ -92,7 +95,11 @@ impl WarmWorker {
         };
 
         let mut collection_samples = Vec::new();
-        if exec.outcome == RunOutcome::Passed && config.record_timings && exec.had_plugin_payload {
+        if !exec.incomplete_timings
+            && exec.outcome != RunOutcome::NoTests
+            && config.record_timings
+            && exec.had_plugin_payload
+        {
             let mut new_imports: Vec<String> = serial_affinity_imports
                 .iter()
                 .filter(|imp| !self.warmed_imports.contains(imp.as_str()))
@@ -120,6 +127,7 @@ impl WarmWorker {
             stderr: exec.stderr,
             counts: exec.counts,
             aborted: false,
+            incomplete_timings: exec.incomplete_timings,
             file_durations: exec.file_durations,
             test_durations: exec.test_durations,
             worker_startups: Vec::new(),
@@ -239,9 +247,10 @@ impl WarmWorker {
             total_counts.merge(&parse_pytest_summary_counts(out_str));
         }
 
+        let batch_complete = exit_code_has_complete_timings(done.exit_code, config.fail_fast);
         let mut file_durations = BTreeMap::new();
         let mut test_durations = BTreeMap::new();
-        if outcome == RunOutcome::Passed && config.record_timings {
+        if batch_complete && outcome != RunOutcome::NoTests && config.record_timings {
             record_filtered_durations(
                 targets,
                 done.file_durations,
@@ -261,6 +270,7 @@ impl WarmWorker {
 
         Ok(Some(BatchExecResult {
             outcome,
+            incomplete_timings: !batch_complete,
             stdout: combined_stdout,
             stderr: combined_stderr,
             counts: total_counts,
@@ -288,6 +298,7 @@ impl WarmWorker {
 
 struct BatchExecResult {
     outcome: RunOutcome,
+    incomplete_timings: bool,
     stdout: String,
     stderr: String,
     counts: TestCounts,
@@ -307,6 +318,7 @@ fn empty_aborted_shard_result(label: String) -> ShardResult {
         stderr: String::new(),
         counts: TestCounts::default(),
         aborted: true,
+        incomplete_timings: true,
         file_durations: BTreeMap::new(),
         test_durations: BTreeMap::new(),
         worker_startups: Vec::new(),
@@ -527,7 +539,8 @@ pub(crate) fn run_static_bucket_warm(
 
     let (bucket_imports, all_known) = collect_batch_affinity_imports(files, ctx.affinity_by_file);
     let mut collection_samples = Vec::new();
-    if exec.outcome == RunOutcome::Passed
+    if !exec.incomplete_timings
+        && exec.outcome != RunOutcome::NoTests
         && ctx.config.record_timings
         && exec.had_plugin_payload
         && all_known
@@ -542,7 +555,7 @@ pub(crate) fn run_static_bucket_warm(
         worker.warmed_imports.insert(imp);
     }
 
-    let worker_startups = if exec.outcome == RunOutcome::Passed {
+    let worker_startups = if !exec.incomplete_timings && exec.outcome != RunOutcome::NoTests {
         vec![startup_secs]
     } else {
         Vec::new()
@@ -573,6 +586,7 @@ pub(crate) fn run_static_bucket_warm(
             stderr: exec.stderr,
             counts: exec.counts,
             aborted: false,
+            incomplete_timings: exec.incomplete_timings,
             file_durations: exec.file_durations,
             test_durations: exec.test_durations,
             worker_startups,
