@@ -10,7 +10,7 @@ use crate::cache::write_file_atomic;
 use crate::discovery::ConftestMetadata;
 use crate::json::{push_json_string, FlatJsonParser};
 
-const CHANGED_GRAPH_CACHE_VERSION: u32 = 2;
+const CHANGED_GRAPH_CACHE_VERSION: u32 = 3;
 
 /// Sidecar cache path derived from the timing cache file so `--changed` can reuse
 /// parsed per-file import/test metadata across invocations without external crates.
@@ -25,6 +25,7 @@ pub(super) struct CachedTestMeta {
     pub(super) is_serial: bool,
     pub(super) test_nodes: BTreeSet<String>,
     pub(super) split_safe: bool,
+    pub(super) uses_qt_fixture: bool,
 }
 
 #[derive(Clone)]
@@ -91,6 +92,12 @@ fn serialize_changed_graph_cache(files: &BTreeMap<String, ChangedGraphFileEntry>
                 out.push_str(if meta.is_serial { "true" } else { "false" });
                 out.push_str(", \"split_safe\": ");
                 out.push_str(if meta.split_safe { "true" } else { "false" });
+                out.push_str(", \"uses_qt_fixture\": ");
+                out.push_str(if meta.uses_qt_fixture {
+                    "true"
+                } else {
+                    "false"
+                });
                 out.push_str(", \"test_nodes\": ");
                 write_string_array(&mut out, meta.test_nodes.iter().map(String::as_str));
                 out.push('}');
@@ -199,6 +206,7 @@ fn parse_cached_test_meta(parser: &mut FlatJsonParser<'_>) -> Option<CachedTestM
     }
     let mut is_serial = None;
     let mut split_safe = None;
+    let mut uses_qt_fixture = None;
     let mut test_nodes = None;
     loop {
         parser.skip_ws();
@@ -216,6 +224,7 @@ fn parse_cached_test_meta(parser: &mut FlatJsonParser<'_>) -> Option<CachedTestM
         match field.as_str() {
             "is_serial" => is_serial = Some(parse_bool(parser)?),
             "split_safe" => split_safe = Some(parse_bool(parser)?),
+            "uses_qt_fixture" => uses_qt_fixture = Some(parse_bool(parser)?),
             "test_nodes" => test_nodes = Some(parse_string_collection(parser)?),
             _ => return None,
         }
@@ -230,6 +239,7 @@ fn parse_cached_test_meta(parser: &mut FlatJsonParser<'_>) -> Option<CachedTestM
         is_serial: is_serial?,
         test_nodes: test_nodes?,
         split_safe: split_safe?,
+        uses_qt_fixture: uses_qt_fixture?,
     })
 }
 
@@ -432,6 +442,7 @@ mod tests {
                     is_serial: true,
                     test_nodes: BTreeSet::from(["tests/test_x.py::test_a".to_string()]),
                     split_safe: false,
+                    uses_qt_fixture: true,
                 }),
                 conftest_meta: Some(ConftestMetadata {
                     blocks_splitting: true,

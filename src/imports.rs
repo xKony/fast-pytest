@@ -4,7 +4,7 @@ mod stdlib;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use crate::gui::classify_gui_module;
+use crate::gui::classify_gui_import_target;
 
 #[cfg(test)]
 pub(crate) use lexer::for_each_logical_code_line;
@@ -105,10 +105,8 @@ where
     let mut affinity = affinity_imports_from_targets(direct_targets);
     let mut gui_imports = BTreeSet::new();
     for target in direct_targets {
-        if let Some(top) = target.split('.').next() {
-            if classify_gui_module(top).is_some() {
-                gui_imports.insert(top.to_string());
-            }
+        if let Some((gui_name, _)) = classify_gui_import_target(target) {
+            gui_imports.insert(gui_name.to_string());
         }
     }
     let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -180,9 +178,9 @@ fn enqueue_local_targets<F>(
                 if !is_stdlib(child_top) {
                     affinity.insert(child_top.to_string());
                 }
-                if classify_gui_module(child_top).is_some() {
-                    gui_imports.insert(child_top.to_string());
-                }
+            }
+            if let Some((gui_name, _)) = classify_gui_import_target(child) {
+                gui_imports.insert(gui_name.to_string());
             }
         }
         if depth + 1 < MAX_TRANSITIVE_IMPORT_DEPTH {

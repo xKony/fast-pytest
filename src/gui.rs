@@ -18,12 +18,17 @@ pub enum GuiToolkit {
 /// Top-level Python modules that create native GUI windows or manipulate OS window focus.
 /// Kept strictly sorted in ASCII order for binary search.
 const GUI_MODULES: &[(&str, GuiToolkit)] = &[
+    ("FreeSimpleGUI", GuiToolkit::Other),
     ("PyQt5", GuiToolkit::Qt),
     ("PyQt6", GuiToolkit::Qt),
     ("PySide2", GuiToolkit::Qt),
     ("PySide6", GuiToolkit::Qt),
+    ("PySimpleGUI", GuiToolkit::Other),
+    ("_tkinter", GuiToolkit::Other),
     ("customtkinter", GuiToolkit::Other),
     ("dearpygui", GuiToolkit::Other),
+    ("easygui", GuiToolkit::Other),
+    ("flet", GuiToolkit::Other),
     ("gi", GuiToolkit::Other),
     ("kivy", GuiToolkit::Other),
     ("pyautogui", GuiToolkit::Other),
@@ -31,20 +36,43 @@ const GUI_MODULES: &[(&str, GuiToolkit)] = &[
     ("pyglet", GuiToolkit::Other),
     ("pynput", GuiToolkit::Other),
     ("pytestqt", GuiToolkit::Qt),
+    ("pywebview", GuiToolkit::Other),
     ("pywinauto", GuiToolkit::Other),
     ("qtpy", GuiToolkit::Qt),
+    ("sv_ttk", GuiToolkit::Other),
+    ("tkcalendar", GuiToolkit::Other),
+    ("tkhtmlview", GuiToolkit::Other),
     ("tkinter", GuiToolkit::Other),
+    ("tksheet", GuiToolkit::Other),
+    ("tktooltip", GuiToolkit::Other),
     ("ttkbootstrap", GuiToolkit::Other),
     ("turtle", GuiToolkit::Other),
     ("wx", GuiToolkit::Other),
 ];
 
-/// Classify a top-level Python module name as a GUI / desktop-focus toolkit, if known.
-pub fn classify_gui_module(top_level: &str) -> Option<GuiToolkit> {
+/// Classify a normalized GUI module name (top-level module or dotted GUI submodule such
+/// as `PIL.ImageTk`) as a GUI / desktop-focus toolkit, if known.
+pub fn classify_gui_module(module: &str) -> Option<GuiToolkit> {
+    if module == "PIL.ImageTk" {
+        return Some(GuiToolkit::Other);
+    }
     GUI_MODULES
-        .binary_search_by_key(&top_level, |&(name, _)| name)
+        .binary_search_by_key(&module, |&(name, _)| name)
         .ok()
         .map(|idx| GUI_MODULES[idx].1)
+}
+
+/// Classify a dotted Python import target (e.g. `tkinter.ttk`, `_tkinter`, `PIL.ImageTk`)
+/// and return its canonical GUI label and toolkit category.
+pub fn classify_gui_import_target(target: &str) -> Option<(&'static str, GuiToolkit)> {
+    if target == "PIL.ImageTk" || target.starts_with("PIL.ImageTk.") {
+        return Some(("PIL.ImageTk", GuiToolkit::Other));
+    }
+    let top = target.split('.').next()?;
+    GUI_MODULES
+        .binary_search_by_key(&top, |&(name, _)| name)
+        .ok()
+        .map(|idx| GUI_MODULES[idx])
 }
 
 /// Snapshot of display-related environment properties used to decide whether GUI tests
@@ -243,7 +271,21 @@ mod tests {
         assert_eq!(classify_gui_module("pytestqt"), Some(GuiToolkit::Qt));
         assert_eq!(classify_gui_module("pygame"), Some(GuiToolkit::Sdl));
         assert_eq!(classify_gui_module("tkinter"), Some(GuiToolkit::Other));
+        assert_eq!(classify_gui_module("_tkinter"), Some(GuiToolkit::Other));
+        assert_eq!(classify_gui_module("PIL.ImageTk"), Some(GuiToolkit::Other));
+        assert_eq!(classify_gui_module("tkcalendar"), Some(GuiToolkit::Other));
+        assert_eq!(classify_gui_module("pywebview"), Some(GuiToolkit::Other));
+        assert_eq!(classify_gui_module("PIL"), None);
         assert_eq!(classify_gui_module("pandas"), None);
+        assert_eq!(
+            classify_gui_import_target("PIL.ImageTk.PhotoImage"),
+            Some(("PIL.ImageTk", GuiToolkit::Other))
+        );
+        assert_eq!(classify_gui_import_target("PIL.Image"), None);
+        assert_eq!(
+            classify_gui_import_target("_tkinter"),
+            Some(("_tkinter", GuiToolkit::Other))
+        );
     }
 
     #[test]

@@ -609,3 +609,70 @@ fn discover_should_propagate_ancestor_conftest_gui_imports() {
         );
     }
 }
+
+#[test]
+fn discover_should_detect_transitive_conftest_tkinter_pil_imagetk_and_qt_fixtures() {
+    let tmp = crate::process::TempDir::create().expect("create temp dir");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("gui_pkg")).unwrap();
+    fs::create_dir_all(root.join("tests/tk_suite")).unwrap();
+    fs::write(root.join("gui_pkg/__init__.py"), "").unwrap();
+    fs::write(root.join("gui_pkg/tk_wrapper.py"), "import _tkinter\n").unwrap();
+    fs::write(
+        root.join("tests/tk_suite/conftest.py"),
+        "from gui_pkg.tk_wrapper import *\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/tk_suite/test_indirect.py"),
+        "def test_indirect(): pass\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_imagetk.py"),
+        "from PIL import ImageTk\ndef test_img(): pass\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_pil_headless.py"),
+        "from PIL import Image\ndef test_headless(): pass\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_qt_fixture.py"),
+        "def test_widget(qtbot, tmp_path):\n    assert qtbot is not None\n",
+    )
+    .unwrap();
+
+    let tests = discover_test_files_with_config(root, &[], &[], &PytestConfig::default())
+        .expect("discover tests");
+    let by_key: std::collections::HashMap<&str, &TestFile> =
+        tests.iter().map(|t| (t.key.as_str(), t)).collect();
+
+    assert!(
+        by_key["tests/tk_suite/test_indirect.py"]
+            .gui_imports
+            .contains("_tkinter"),
+        "transitive conftest.py GUI import must propagate: {:?}",
+        by_key["tests/tk_suite/test_indirect.py"].gui_imports
+    );
+    assert!(
+        by_key["tests/test_imagetk.py"]
+            .gui_imports
+            .contains("PIL.ImageTk"),
+        "PIL.ImageTk must be classified as GUI: {:?}",
+        by_key["tests/test_imagetk.py"].gui_imports
+    );
+    assert!(
+        by_key["tests/test_pil_headless.py"].gui_imports.is_empty(),
+        "headless PIL.Image must stay non-GUI: {:?}",
+        by_key["tests/test_pil_headless.py"].gui_imports
+    );
+    assert!(
+        by_key["tests/test_qt_fixture.py"]
+            .gui_imports
+            .contains("pytestqt"),
+        "qtbot fixture parameter must mark file as GUI: {:?}",
+        by_key["tests/test_qt_fixture.py"].gui_imports
+    );
+}

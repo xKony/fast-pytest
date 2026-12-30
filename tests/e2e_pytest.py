@@ -256,7 +256,7 @@ def run_discovery_regression_checks(
         conftest_gui_repo,
         env=live_env,
     )
-    assert "grouped 2 GUI test file(s) (PySide6)" in res_conftest_gui.stdout, (
+    assert "grouped 2 GUI test file(s) (PySide6, pytestqt)" in res_conftest_gui.stdout, (
         res_conftest_gui.stdout
     )
 
@@ -1123,6 +1123,91 @@ def test_popup_two():
         )
         assert "grouped" not in res_gui_offscreen.stdout, res_gui_offscreen.stdout
         assert "gui lane (" not in res_gui_offscreen.stdout, res_gui_offscreen.stdout
+
+        # Real Tkinter E2E regression (#178): transitive conftest.py helper importing tkinter
+        # (and pytest-qt fixture parameter detection without direct Qt imports).
+        tk_repo = tmp_dir / "tk-gui-repo"
+        write_file(
+            tk_repo / "app_gui" / "__init__.py",
+            "",
+        )
+        write_file(
+            tk_repo / "app_gui" / "tk_helper.py",
+            """import tkinter as tk
+
+def create_label_text(text: str) -> str:
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        lbl = tk.Label(root, text=text)
+        root.update_idletasks()
+        return str(lbl.cget("text"))
+    finally:
+        root.destroy()
+""",
+        )
+        write_file(
+            tk_repo / "tests" / "gui" / "conftest.py",
+            """import pytest
+from app_gui.tk_helper import create_label_text
+
+@pytest.fixture
+def tk_label():
+    return create_label_text
+""",
+        )
+        for idx in range(2):
+            write_file(
+                tk_repo / "tests" / "gui" / f"test_tk_{idx}.py",
+                f"""def test_widget_{idx}(tk_label):
+    assert tk_label("hello-{idx}") == "hello-{idx}"
+""",
+            )
+        write_file(
+            tk_repo / "tests" / "test_qt_fixture_only.py",
+            """import pytest
+
+@pytest.fixture
+def qtbot():
+    return "stub-qtbot"
+
+def test_uses_qtbot_without_qt_import(qtbot):
+    assert qtbot == "stub-qtbot"
+""",
+        )
+        write_file(
+            tk_repo / "tests" / "test_unit_plain.py",
+            "def test_plain():\n    assert 1 + 1 == 2\n",
+        )
+        res_tk_dry = run_cmd(
+            [str(binary), "-j", "4", "--dry-run", "--pytest", pytest_override],
+            tk_repo,
+            env=live_env,
+        )
+        assert "grouped 3 GUI test file(s)" in res_tk_dry.stdout, res_tk_dry.stdout
+        assert "tkinter" in res_tk_dry.stdout, res_tk_dry.stdout
+        assert "pytestqt" in res_tk_dry.stdout, res_tk_dry.stdout
+        assert "gui lane (3 file(s)):" in res_tk_dry.stdout, res_tk_dry.stdout
+
+        # Actually execute real tkinter widgets when Tcl/Tk + display are available.
+        tk_available = False
+        try:
+            import tkinter as _tk_probe
+
+            _probe_root = _tk_probe.Tk()
+            _probe_root.withdraw()
+            _probe_root.destroy()
+            tk_available = True
+        except Exception:
+            tk_available = False
+        if tk_available:
+            res_tk_run = run_cmd(
+                [str(binary), "-j", "4", "--no-cache", "--pytest", pytest_override],
+                tk_repo,
+                env=live_env,
+            )
+            assert "PASSED (4 passed)" in res_tk_run.stdout, res_tk_run.stdout
+            assert "[PASS] gui" in res_tk_run.stdout, res_tk_run.stdout
 
         print("[11/11] [tool.pytest], conftest collect_ignore, pytest 9 subtests, and worker newlines...")
         compat_repo = tmp_dir / "compat-repo"

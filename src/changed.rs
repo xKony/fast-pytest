@@ -131,13 +131,14 @@ fn analyze_candidate(
                     is_serial: analysis.is_serial,
                     test_nodes: analysis.test_nodes,
                     split_safe: analysis.split_safe,
+                    uses_qt_fixture: analysis.uses_qt_fixture,
                 });
             } else if needs_imports {
                 import_targets = Some(extract_import_targets(&src, &cand.key));
             }
         }
         if needs_conftest_meta {
-            conftest_meta = Some(analyze_conftest(&src));
+            conftest_meta = Some(analyze_conftest(&src, &cand.key));
         }
         if !data_matcher.is_empty() {
             data_matcher.match_source(&src, &mut direct_hits, &mut dir_hits);
@@ -181,6 +182,7 @@ fn analyze_candidate(
             is_serial: true,
             test_nodes: BTreeSet::new(),
             split_safe: false,
+            uses_qt_fixture: raw_test_meta.as_ref().is_some_and(|m| m.uses_qt_fixture),
         })
     } else {
         raw_test_meta.clone()
@@ -266,6 +268,7 @@ pub fn discover_changed_tests(opts: &ChangedDiscoveryOptions<'_>) -> Result<Vec<
     let mut target_to_importers: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut conftest_dirs: BTreeSet<String> = BTreeSet::new();
     let mut conftest_meta_by_dir: HashMap<String, ConftestMetadata> = HashMap::new();
+    let mut conftest_imports_by_dir: HashMap<String, Arc<BTreeSet<String>>> = HashMap::new();
     let mut candidates: Vec<PyCandidate> = Vec::new();
     let mut candidate_keys: HashSet<String> = HashSet::new();
     let graph_cache_path = changed_graph_cache_path(opts.cache_file);
@@ -349,8 +352,13 @@ pub fn discover_changed_tests(opts: &ChangedDiscoveryOptions<'_>) -> Result<Vec<
         let canonical_mod = ModulePath::from_file_key(&cand.key).map(|m| m.canonical());
         let file_id = interner.intern(cand.key);
 
-        if let (Some(norm_dir), Some(meta)) = (cand.conftest_dir, entry.conftest_meta) {
-            conftest_meta_by_dir.entry(norm_dir).or_insert(meta);
+        if let Some(norm_dir) = cand.conftest_dir {
+            conftest_imports_by_dir
+                .entry(norm_dir.clone())
+                .or_insert_with(|| Arc::clone(&imports_rc));
+            if let Some(meta) = entry.conftest_meta {
+                conftest_meta_by_dir.entry(norm_dir).or_insert(meta);
+            }
         }
 
         for target in imports_rc.iter() {
@@ -440,9 +448,23 @@ pub fn discover_changed_tests(opts: &ChangedDiscoveryOptions<'_>) -> Result<Vec<
                     blocked_conftest_dirs.insert(norm_dir.clone());
                 }
                 if !meta.gui_imports.is_empty() {
-                    conftest_gui_imports.insert(norm_dir.clone(), meta.gui_imports.clone());
+                    conftest_gui_imports
+                        .entry(norm_dir.clone())
+                        .or_default()
+                        .extend(meta.gui_imports.iter().cloned());
                 }
                 ignore_rules.push(&norm_dir, &meta.collect_ignore, &meta.collect_ignore_glob);
+            }
+            if let Some(conftest_targets) = conftest_imports_by_dir.get(&norm_dir) {
+                let (_, expanded_gui) = expand_affinity_and_gui_imports(conftest_targets, |t| {
+                    module_imports.get(t).map(|(_, rc)| Arc::clone(rc))
+                });
+                if !expanded_gui.is_empty() {
+                    conftest_gui_imports
+                        .entry(norm_dir.clone())
+                        .or_default()
+                        .extend(expanded_gui);
+                }
             }
             cursor = dir.parent();
         }
@@ -491,6 +513,9 @@ pub fn discover_changed_tests(opts: &ChangedDiscoveryOptions<'_>) -> Result<Vec<
             expand_affinity_and_gui_imports(&item.import_targets, |target| {
                 module_imports.get(target).map(|(_, rc)| Arc::clone(rc))
             });
+        if item.meta.uses_qt_fixture {
+            gui_imports.insert("pytestqt".to_string());
+        }
         let mut cursor = Path::new(&item.original_key).parent();
         while let Some(dir) = cursor {
             let norm_dir = normalize_rel_path(dir);

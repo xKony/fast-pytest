@@ -15,6 +15,7 @@ pub(crate) struct AnalyzedPythonFile {
     pub(crate) is_serial: bool,
     pub(crate) test_nodes: BTreeSet<String>,
     pub(crate) split_safe: bool,
+    pub(crate) uses_qt_fixture: bool,
 }
 
 /// Analyze imports, serial marker, fixture scopes, and split-safe test nodes in a single lexer pass.
@@ -49,9 +50,12 @@ fn analyze_python_source_inner(
             || source.contains("from pytest import")
             || source.contains("import pytest"));
     let check_test_scope = !serial_pattern_matched && source.contains("scope");
+    let check_qt_fixture =
+        source.contains("qtbot") || source.contains("qapp") || source.contains("qtmodeltester");
     let mut split_analyzer = (!serial_pattern_matched).then(|| SplitAnalyzer::new(file_key));
 
     let mut found_serial = serial_pattern_matched;
+    let mut uses_qt_fixture = false;
     let found_non_function_scope = Cell::new(false);
     let mut serial_aliases = SerialAliases::default();
 
@@ -72,6 +76,9 @@ fn analyze_python_source_inner(
             serial_aliases.observe_line(line);
             if check_test_serial && !found_serial && line_has_serial_marker(line, &serial_aliases) {
                 found_serial = true;
+            }
+            if check_qt_fixture && !uses_qt_fixture && line_uses_pytest_qt_fixture(line) {
+                uses_qt_fixture = true;
             }
             if !found_serial {
                 if let Some(analyzer) = split_analyzer.as_mut() {
@@ -100,7 +107,89 @@ fn analyze_python_source_inner(
         is_serial: found_serial,
         test_nodes,
         split_safe,
+        uses_qt_fixture,
     }
+}
+
+/// Returns true if `line` defines a Python function taking a `pytest-qt` fixture parameter
+/// (`qtbot`, `qapp`, or `qtmodeltester`), catching GUI tests that never directly import Qt.
+pub(crate) fn line_uses_pytest_qt_fixture(line: &str) -> bool {
+    let trimmed = line.trim();
+    let Some(rest) = trimmed
+        .strip_prefix("async def ")
+        .or_else(|| trimmed.strip_prefix("def "))
+    else {
+        return false;
+    };
+    let Some(open_paren) = rest.find('(') else {
+        return false;
+    };
+    let after_open = &rest[open_paren + 1..];
+    let mut depth = 1usize;
+    let mut close_idx = None;
+    for (idx, b) in after_open.bytes().enumerate() {
+        match b {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                depth -= 1;
+                if depth == 0 && b == b')' {
+                    close_idx = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let params = match close_idx {
+        Some(idx) => &after_open[..idx],
+        None => after_open,
+    };
+
+    let mut nested = 0usize;
+    let mut start = 0usize;
+    for (idx, b) in params.bytes().enumerate() {
+        match b {
+            b'(' | b'[' | b'{' => nested += 1,
+            b')' | b']' | b'}' => nested = nested.saturating_sub(1),
+            b',' if nested == 0 => {
+                if param_is_pytest_qt_fixture(&params[start..idx]) {
+                    return true;
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    param_is_pytest_qt_fixture(&params[start..])
+}
+
+fn param_is_pytest_qt_fixture(raw_param: &str) -> bool {
+    let name = raw_param
+        .split([':', '='])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches('*');
+    matches!(name, "qtbot" | "qapp" | "qtmodeltester")
+}
+
+/// Returns true if any function definition in `source` takes a `pytest-qt` fixture parameter.
+pub(crate) fn source_uses_pytest_qt_fixture(source: &str) -> bool {
+    if !source.contains("qtbot") && !source.contains("qapp") && !source.contains("qtmodeltester") {
+        return false;
+    }
+    let mut found = false;
+    for_each_logical_code_line_with_all_strings(
+        source,
+        |line| {
+            if !found && line_uses_pytest_qt_fixture(line) {
+                found = true;
+            }
+        },
+        |_, _| {},
+        |_, _| {},
+    );
+    found
 }
 
 #[derive(Debug, Default)]
