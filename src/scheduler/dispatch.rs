@@ -11,13 +11,17 @@ use super::scoring::{
 };
 
 /// Divisor over average remaining per-worker work when sizing dynamic batches (factoring
-/// self-scheduling). Starts with moderately large affinity-matched batches to amortize
-/// `pytest.main()` overhead and tapers toward 1 unit near the tail for balance.
+/// self-scheduling). Starts with moderately large affinity-matched batches to minimize
+/// collection round-trips and tapers toward 1 unit near the tail for tight balance.
 pub(super) const BATCH_FACTOR: f64 = 2.0;
 
-/// Floor on target batch duration (seconds) so fast files (such as pure unit tests) are
-/// grouped into fewer `pytest.main()` sessions instead of paying per-file startup overhead.
+/// Floor on target batch duration (seconds) so fast files are grouped into fewer
+/// streaming collection round-trips while still allowing tight work-stealing near the tail.
 pub(super) const MIN_BATCH_SECS: f64 = 0.75;
+
+/// Upper bound on units per batch before per-file timings are cached, preventing
+/// underestimated outlier files from stranding a large tail on one worker.
+pub(super) const COLD_MAX_BATCH_UNITS: usize = 8;
 
 #[derive(Clone, Copy)]
 struct SeedBest {
@@ -273,6 +277,11 @@ impl WorkQueue {
         let budget = factoring_budget.max(floor);
 
         let seed = self.pop_next_entry(worker_id)?;
+        let max_batch_units = if self.cold_calibration_enabled {
+            COLD_MAX_BATCH_UNITS
+        } else {
+            usize::MAX
+        };
         let mut batch_est =
             entry_effective_est(&seed, self.pure_cold_scale, self.import_cold_scale);
         let mut batch = vec![seed.unit];
@@ -288,7 +297,10 @@ impl WorkQueue {
             if let Some(gid) = self.pure_group_by_conftest[bucket_idx] {
                 let scale = self.pure_cold_scale;
                 let mut min_slot = 0usize;
-                while batch_est < budget && !self.groups[gid].slots.is_empty() {
+                while batch.len() < max_batch_units
+                    && batch_est < budget
+                    && !self.groups[gid].slots.is_empty()
+                {
                     let room = budget - batch_est;
                     min_slot = self.advance_min_slot(min_slot, room, scale);
                     let Some(slot) = self.groups[gid].first_slot_from(min_slot) else {
@@ -335,7 +347,7 @@ impl WorkQueue {
         let mut heap_valid = false;
         let mut heap_max_est = 0.0_f64;
 
-        while batch_est < budget && !self.pending.is_empty() {
+        while batch.len() < max_batch_units && batch_est < budget && !self.pending.is_empty() {
             let room = budget - batch_est;
             let max_est = self.current_max_est();
             min_slot = self.advance_min_slot(min_slot, room, scale);

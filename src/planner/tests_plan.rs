@@ -586,3 +586,85 @@ fn build_plan_should_not_split_when_fixture_group_dominates_file_time() {
     assert_eq!(plan.work_units.len(), 1);
     assert_eq!(plan.work_units[0].target, "tests/test_meta.py");
 }
+
+#[test]
+fn build_plan_should_cold_split_single_file_across_workers_and_preserve_fixture_groups() {
+    let mut test = make_splittable_test(
+        "tests/test_slow.py",
+        &[],
+        &["test_a", "test_b", "test_c", "test_d"],
+        true,
+    );
+    test.fixture_groups = vec![vec![
+        "tests/test_slow.py::test_a".to_string(),
+        "tests/test_slow.py::test_b".to_string(),
+    ]];
+
+    let plan = build_plan(&[test], &TimingCache::new(), 4);
+    assert_eq!(plan.split_files, 1);
+    assert_eq!(plan.split_test_count, 4);
+    assert_eq!(plan.work_units.len(), 3);
+    assert!(plan.work_units.iter().any(|u| {
+        u.target == "tests/test_slow.py::test_a"
+            && u.grouped_targets == vec!["tests/test_slow.py::test_b".to_string()]
+    }));
+}
+
+#[test]
+fn build_plan_should_expand_slow_parametrized_node_when_fingerprint_matches() {
+    use crate::cache::{content_fingerprint_f64, PARAM_DURATION_PREFIX, PARAM_FILE_FP_PREFIX};
+    use crate::planner::{choose_workers_and_build_plan, JobsSource};
+
+    let tmp = crate::process::TempDir::create().expect("create temp dir");
+    let path = tmp.path().join("tests").join("test_p.py");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let src = b"import pytest\n@pytest.mark.parametrize('x', [1,2,3,4])\ndef test_slow(x): pass\n";
+    std::fs::write(&path, src).unwrap();
+
+    let test = make_splittable_test("tests/test_p.py", &[], &["test_slow", "test_fast"], true);
+    let mut cache = TimingCache::new();
+    cache.insert("tests/test_p.py".to_string(), 4.1);
+    cache.insert("tests/test_p.py::test_slow".to_string(), 4.0);
+    cache.insert("tests/test_p.py::test_fast".to_string(), 0.1);
+    for i in 1..=4 {
+        cache.insert(
+            format!("{PARAM_DURATION_PREFIX}tests/test_p.py::test_slow[{i}]"),
+            1.0,
+        );
+    }
+    cache.insert(
+        format!("{PARAM_FILE_FP_PREFIX}tests/test_p.py"),
+        content_fingerprint_f64(src),
+    );
+
+    let (_, plan) = choose_workers_and_build_plan(
+        std::slice::from_ref(&test),
+        &cache,
+        Some((4, JobsSource::Cli)),
+        4,
+        cfg!(windows),
+        SplitOptions::default(),
+        Some(tmp.path()),
+    );
+    assert_eq!(plan.split_files, 1);
+    assert_eq!(plan.work_units.len(), 5);
+    assert!(plan
+        .work_units
+        .iter()
+        .any(|u| u.target == "tests/test_p.py::test_slow[1]"));
+
+    // Changing the source invalidates the fingerprint; unexpanded (4.0s vs 0.1s) is below
+    // the 20% split-saving floor so the planner falls back cleanly to the whole file.
+    std::fs::write(&path, b"# edited\n").unwrap();
+    let (_, fallback) = choose_workers_and_build_plan(
+        &[test],
+        &cache,
+        Some((4, JobsSource::Cli)),
+        4,
+        cfg!(windows),
+        SplitOptions::default(),
+        Some(tmp.path()),
+    );
+    assert_eq!(fallback.split_files, 0);
+    assert_eq!(fallback.work_units.len(), 1);
+}

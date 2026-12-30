@@ -122,6 +122,7 @@ def main(args):
         explicit_files: Vec::new(),
         pytest_addopts_env: None,
         threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
+        use_pool: false,
     };
     let cancel = AtomicBool::new(false);
     let mut reported = Vec::new();
@@ -260,6 +261,7 @@ def main(args):
         explicit_files: Vec::new(),
         pytest_addopts_env: None,
         threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
+        use_pool: false,
     };
     let cancel = AtomicBool::new(false);
     let mut reported_count = 0usize;
@@ -354,6 +356,7 @@ def main(args):
         explicit_files: Vec::new(),
         pytest_addopts_env: None,
         threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
+        use_pool: false,
     };
     let cancel = AtomicBool::new(false);
     let start = Instant::now();
@@ -492,6 +495,7 @@ def main(args, plugins=None):
         explicit_files: Vec::new(),
         pytest_addopts_env: None,
         threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
+        use_pool: false,
     };
     let cancel = AtomicBool::new(false);
 
@@ -650,6 +654,7 @@ def main(args, plugins=None):
         explicit_files: Vec::new(),
         pytest_addopts_env: None,
         threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
+        use_pool: false,
     };
     let cancel = AtomicBool::new(false);
     let start = Instant::now();

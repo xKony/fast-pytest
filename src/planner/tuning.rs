@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 
 use crate::cache::{
     cached_base_collection, cached_import_costs, cached_startup_overhead, cached_worker_startup,
@@ -106,6 +107,7 @@ pub(super) fn choose_worker_count_with_split(
         available_cores,
         is_windows,
         split_opts,
+        None,
     )
     .0
 }
@@ -117,6 +119,7 @@ pub(super) fn choose_worker_count_internal<'a>(
     available_cores: usize,
     is_windows: bool,
     split_opts: SplitOptions,
+    root: Option<&Path>,
 ) -> (
     WorkerSelection,
     Option<HashMap<&'a str, Option<SplitCandidate<'a>>>>,
@@ -129,9 +132,11 @@ pub(super) fn choose_worker_count_internal<'a>(
         is_windows,
         split_opts,
         SearchMode::CoarseToFine,
+        root,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn choose_worker_count_internal_with_mode<'a>(
     tests: &'a [TestFile],
     cache: &'a TimingCache,
@@ -140,6 +145,7 @@ pub(super) fn choose_worker_count_internal_with_mode<'a>(
     is_windows: bool,
     split_opts: SplitOptions,
     search_mode: SearchMode,
+    root: Option<&Path>,
 ) -> (
     WorkerSelection,
     Option<HashMap<&'a str, Option<SplitCandidate<'a>>>>,
@@ -198,7 +204,7 @@ pub(super) fn choose_worker_count_internal_with_mode<'a>(
 
     let core_cap = available_cores.max(1);
     let (total_est, unsplit_t_max, max_work_units, profiles, precomputed_splits) =
-        collect_file_profiles(&parallel_tests, cache, core_cap, split_opts);
+        collect_file_profiles(&parallel_tests, cache, core_cap, split_opts, root);
 
     let (worker_startup, collection_overhead) = resolve_overhead_model(cache, is_windows);
     let contention = if is_windows {
@@ -289,6 +295,7 @@ fn collect_file_profiles<'a>(
     cache: &'a TimingCache,
     core_cap: usize,
     split_opts: SplitOptions,
+    root: Option<&Path>,
 ) -> CollectedProfiles<'a> {
     let mut total_est = 0.0_f64;
     let mut unsplit_t_max = 0.0_f64;
@@ -310,7 +317,7 @@ fn collect_file_profiles<'a>(
         .zip(file_ests)
         .map(|(&test, est)| {
             let split = if split_opts.enabled && est > min_cutoff {
-                let candidate = verified_split_candidate(test, est, cache);
+                let candidate = verified_split_candidate(test, est, cache, root);
                 precomputed_splits.insert(test.key.as_str(), candidate.clone());
                 candidate
             } else {

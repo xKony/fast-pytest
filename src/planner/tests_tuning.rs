@@ -395,7 +395,7 @@ fn planner_auto_tuning_should_match_full_scan_on_small_and_large_core_counts() {
     for cores in [8usize, 16, 32, 64] {
         for is_windows in [false, true] {
             let optimized =
-                choose_worker_count_internal(&tests, &cache, None, cores, is_windows, opts);
+                choose_worker_count_internal(&tests, &cache, None, cores, is_windows, opts, None);
             let full = choose_worker_count_internal_with_mode(
                 &tests,
                 &cache,
@@ -404,6 +404,7 @@ fn planner_auto_tuning_should_match_full_scan_on_small_and_large_core_counts() {
                 is_windows,
                 opts,
                 SearchMode::FullScan,
+                None,
             );
             assert_eq!(
                 optimized.0.jobs, full.0.jobs,
@@ -419,8 +420,15 @@ fn planner_auto_tuning_should_match_full_scan_on_small_and_large_core_counts() {
 
     let (large_tests, large_cache) = synthetic_suite(900, "pandas");
     for cores in [128usize, 256] {
-        let optimized =
-            choose_worker_count_internal(&large_tests, &large_cache, None, cores, false, opts);
+        let optimized = choose_worker_count_internal(
+            &large_tests,
+            &large_cache,
+            None,
+            cores,
+            false,
+            opts,
+            None,
+        );
         let full = choose_worker_count_internal_with_mode(
             &large_tests,
             &large_cache,
@@ -429,6 +437,7 @@ fn planner_auto_tuning_should_match_full_scan_on_small_and_large_core_counts() {
             false,
             opts,
             SearchMode::FullScan,
+            None,
         );
         assert_eq!(
             optimized.0.jobs, full.0.jobs,
@@ -468,11 +477,25 @@ fn planner_auto_tuning_import_sum_should_be_deterministic_across_repeated_runs()
             0.07 + i as f64 * 0.017,
         );
     }
-    let first =
-        choose_worker_count_internal(&tests, &cache, None, 64, false, SplitOptions::default());
+    let first = choose_worker_count_internal(
+        &tests,
+        &cache,
+        None,
+        64,
+        false,
+        SplitOptions::default(),
+        None,
+    );
     for _ in 0..8 {
-        let again =
-            choose_worker_count_internal(&tests, &cache, None, 64, false, SplitOptions::default());
+        let again = choose_worker_count_internal(
+            &tests,
+            &cache,
+            None,
+            64,
+            false,
+            SplitOptions::default(),
+            None,
+        );
         assert_eq!(first.0.jobs, again.0.jobs);
         assert_eq!(first.0.predicted_secs, again.0.predicted_secs);
         assert_eq!(
@@ -491,11 +514,27 @@ fn planner_auto_tuning_should_not_panic_when_max_workers_is_one() {
     cache.insert(BASE_COLLECTION_KEY.to_string(), 0.05);
     cache.insert(format!("{IMPORT_COST_PREFIX}pandas"), 0.9);
 
-    let single_core =
-        choose_worker_count_internal(&tests, &cache, None, 1, false, SplitOptions::default()).0;
+    let single_core = choose_worker_count_internal(
+        &tests,
+        &cache,
+        None,
+        1,
+        false,
+        SplitOptions::default(),
+        None,
+    )
+    .0;
     assert_eq!(single_core.jobs, 1);
 
-    let single_unit_multi_core =
-        choose_worker_count_internal(&tests, &cache, None, 8, false, SplitOptions::default()).0;
+    let single_unit_multi_core = choose_worker_count_internal(
+        &tests,
+        &cache,
+        None,
+        8,
+        false,
+        SplitOptions::default(),
+        None,
+    )
+    .0;
     assert_eq!(single_unit_multi_core.jobs, 1);
 }

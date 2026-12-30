@@ -31,6 +31,8 @@ pub(crate) struct CliOptions {
     pub(crate) split_options: SplitOptions,
     pub(crate) scheduler: SchedulerMode,
     pub(crate) threads_per_worker: ThreadsPerWorker,
+    pub(crate) use_pool: bool,
+    pub(crate) pool_stop: bool,
     pub(crate) dry_run: bool,
     pub(crate) verbose: bool,
     pub(crate) extra_pytest_args: Vec<String>,
@@ -270,6 +272,8 @@ where
     let mut cli_split_threshold: Option<f64> = None;
     let mut cli_scheduler: Option<SchedulerMode> = None;
     let mut cli_threads_per_worker: Option<ThreadsPerWorker> = None;
+    let mut use_pool = false;
+    let mut pool_stop = false;
     let mut junit_output_override: Option<PathBuf> = None;
     let mut dry_run = false;
     let mut verbose = false;
@@ -356,6 +360,12 @@ where
             "--threads-per-worker" => {
                 let val = take_flag_value("--threads-per-worker", inline_val, &mut args)?;
                 cli_threads_per_worker = Some(parse_threads_per_worker(&val)?);
+            }
+            "--pool" if inline_val.is_none() => {
+                use_pool = true;
+            }
+            "--pool-stop" if inline_val.is_none() => {
+                pool_stop = true;
             }
             "--junitxml" | "--junit-xml" => {
                 let val = take_flag_value(flag, inline_val, &mut args)?;
@@ -459,6 +469,8 @@ where
         split_options,
         scheduler,
         threads_per_worker,
+        use_pool,
+        pool_stop,
         dry_run,
         verbose,
         extra_pytest_args,
@@ -621,6 +633,8 @@ OPTIONS:
       --dynamic              Force dynamic work-stealing workers (alias for --scheduler dynamic)
       --threads-per-worker <VAL>
                              Cap unset native thread-pool env vars per worker: auto (default), N (>=1), or off
+      --pool                 Use clean pre-warmed standby Python workers for faster repeated runs
+      --pool-stop            Stop the background standby pool for this project and exit
       --junitxml <PATH>      Write a merged JUnit XML report across all shards
       --dry-run              Print planned shards and exit without running pytest
   -v, --verbose              Show full shard output even on passing shards

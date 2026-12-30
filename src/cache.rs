@@ -36,6 +36,14 @@ pub const WORKER_STARTUP_KEY: &str = "__meta__/worker_startup_secs";
 /// stored as `__meta__/import_cost/<library>`.
 pub const IMPORT_COST_PREFIX: &str = "__meta__/import_cost/";
 
+/// Reserved cache key prefix for slow parametrized test instance durations (seconds),
+/// stored as `__param__/<file>::<test>[<param>]` so base-node exact matching stays untouched.
+pub const PARAM_DURATION_PREFIX: &str = "__param__/";
+
+/// Reserved cache key prefix storing a deterministic 32-bit FNV-1a content fingerprint for
+/// files that have cached `__param__/` entries so stale parameter IDs are never dispatched.
+pub const PARAM_FILE_FP_PREFIX: &str = "__param_fp__/";
+
 /// Reserved cache key for the baseline pytest collection overhead (seconds) observed
 /// with no newly imported affinity libraries.
 pub const BASE_COLLECTION_KEY: &str = "__meta__/base_collection_secs";
@@ -53,6 +61,120 @@ const TIMING_EMA_ALPHA: f64 = 0.5;
 /// Extract the file path portion of a pytest target (stripping any `::node_id` suffix).
 pub fn target_file_key(target: &str) -> &str {
     target.split("::").next().unwrap_or(target)
+}
+
+/// Return cached parametrized `(exact_node_id, duration_secs)` pairs belonging to `base_node`
+/// (stripping the [`PARAM_DURATION_PREFIX`] prefix), in sorted order.
+pub fn cached_param_durations_for_base<'a>(
+    cache: &'a TimingCache,
+    base_node: &str,
+) -> Vec<(&'a str, f64)> {
+    let prefix = format!("{PARAM_DURATION_PREFIX}{base_node}[");
+    cache
+        .range::<str, _>((
+            std::ops::Bound::Included(prefix.as_str()),
+            std::ops::Bound::Unbounded,
+        ))
+        .take_while(|(k, _)| k.starts_with(prefix.as_str()))
+        .filter(|(_, v)| v.is_finite() && **v >= 0.0)
+        .filter_map(|(k, &v)| k.strip_prefix(PARAM_DURATION_PREFIX).map(|id| (id, v)))
+        .collect()
+}
+
+/// Return true if `cache` contains any `__param__/` entry for `file_key`.
+pub fn has_cached_param_durations_for_file(cache: &TimingCache, file_key: &str) -> bool {
+    let prefix = format!("{PARAM_DURATION_PREFIX}{file_key}::");
+    cache
+        .range::<str, _>((
+            std::ops::Bound::Included(prefix.as_str()),
+            std::ops::Bound::Unbounded,
+        ))
+        .next()
+        .is_some_and(|(k, _)| k.starts_with(prefix.as_str()))
+}
+
+/// Compute a deterministic 32-bit FNV-1a content fingerprint fitting losslessly in `f64`
+/// (matching `{:.4}` JSON cache serialization).
+pub fn content_fingerprint_f64(bytes: &[u8]) -> f64 {
+    let mut hash: u32 = 2_166_136_261;
+    for &byte in bytes {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(16_777_619);
+    }
+    f64::from(hash.max(1))
+}
+
+/// Return true if the cached content fingerprint for `file_key` matches `current_bytes`.
+pub fn param_file_fingerprint_matches(
+    cache: &TimingCache,
+    file_key: &str,
+    current_bytes: &[u8],
+) -> bool {
+    let fp_key = format!("{PARAM_FILE_FP_PREFIX}{file_key}");
+    let Some(&cached_fp) = cache.get(&fp_key) else {
+        return false;
+    };
+    if !cached_fp.is_finite() || cached_fp <= 0.0 {
+        return false;
+    }
+    (cached_fp - content_fingerprint_f64(current_bytes)).abs() < 0.5
+}
+
+/// Merge observed slow parametrized node durations into `cache` under [`PARAM_DURATION_PREFIX`],
+/// pruning stale parameter keys for updated files and recording each file's content fingerprint.
+pub fn merge_param_timings(
+    cache: &mut TimingCache,
+    root: &Path,
+    updated_file_keys: &HashSet<&str>,
+    param_durations: &BTreeMap<String, f64>,
+) {
+    if !updated_file_keys.is_empty() {
+        let mut stale_keys: Vec<String> = Vec::new();
+        for &file_key in updated_file_keys {
+            let prefix = format!("{PARAM_DURATION_PREFIX}{file_key}::");
+            stale_keys.extend(
+                cache
+                    .range::<str, _>((
+                        std::ops::Bound::Included(prefix.as_str()),
+                        std::ops::Bound::Unbounded,
+                    ))
+                    .take_while(|(k, _)| k.starts_with(prefix.as_str()))
+                    .filter(|(k, _)| {
+                        k.strip_prefix(PARAM_DURATION_PREFIX)
+                            .is_none_or(|id| !param_durations.contains_key(id))
+                    })
+                    .map(|(k, _)| k.clone()),
+            );
+        }
+        for stale in stale_keys {
+            cache.remove(&stale);
+        }
+    }
+
+    let mut files_with_params: HashSet<&str> = HashSet::new();
+    for (param_id, &secs) in param_durations {
+        if secs.is_finite() && secs >= 0.0 {
+            let key = format!("{PARAM_DURATION_PREFIX}{param_id}");
+            insert_ema(cache, &key, secs);
+            files_with_params.insert(target_file_key(param_id));
+        }
+    }
+
+    for file_key in &files_with_params {
+        if let Ok(bytes) = fs::read(root.join(file_key)) {
+            cache.insert(
+                format!("{PARAM_FILE_FP_PREFIX}{file_key}"),
+                content_fingerprint_f64(&bytes),
+            );
+        }
+    }
+
+    // Drop fingerprints for updated files that no longer have any cached param timings.
+    for &file_key in updated_file_keys {
+        if !files_with_params.contains(file_key) {
+            cache.remove(&format!("{PARAM_FILE_FP_PREFIX}{file_key}"));
+        }
+    }
 }
 
 /// Return cached `(node_id, duration_secs)` pairs belonging to `file_key` in sorted order.
@@ -626,5 +748,52 @@ mod tests {
         set_cache_config_addopts_fp(&mut cache, Some(fp_a));
         sync_cache_config_addopts(&mut cache, None);
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn merge_param_timings_should_persist_fingerprint_and_prune_stale_params() {
+        let tmp = crate::process::TempDir::create().expect("create temp dir");
+        let file_path = tmp.path().join("tests").join("test_param.py");
+        fs::create_dir_all(file_path.parent().unwrap()).unwrap();
+        let initial_src = b"def test_slow(x): pass\n";
+        fs::write(&file_path, initial_src).unwrap();
+
+        let mut cache = TimingCache::new();
+        let updated: HashSet<&str> = ["tests/test_param.py"].into_iter().collect();
+        let params = BTreeMap::from([
+            ("tests/test_param.py::test_slow[0]".to_string(), 0.5),
+            ("tests/test_param.py::test_slow[1]".to_string(), 0.7),
+        ]);
+        merge_param_timings(&mut cache, tmp.path(), &updated, &params);
+
+        assert!(has_cached_param_durations_for_file(
+            &cache,
+            "tests/test_param.py"
+        ));
+        assert!(param_file_fingerprint_matches(
+            &cache,
+            "tests/test_param.py",
+            initial_src
+        ));
+        assert!(!param_file_fingerprint_matches(
+            &cache,
+            "tests/test_param.py",
+            b"def test_slow(x): return 1\n"
+        ));
+        let loaded = cached_param_durations_for_base(&cache, "tests/test_param.py::test_slow");
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].0, "tests/test_param.py::test_slow[0]");
+
+        // Updating the file with no slow params prunes both params and fingerprint.
+        merge_param_timings(&mut cache, tmp.path(), &updated, &BTreeMap::new());
+        assert!(!has_cached_param_durations_for_file(
+            &cache,
+            "tests/test_param.py"
+        ));
+        assert!(!param_file_fingerprint_matches(
+            &cache,
+            "tests/test_param.py",
+            initial_src
+        ));
     }
 }

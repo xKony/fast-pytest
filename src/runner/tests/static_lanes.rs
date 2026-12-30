@@ -54,6 +54,7 @@ fn run_plan_should_stream_shards_and_capture_timings_only_for_passing_shards() {
         explicit_files: Vec::new(),
         pytest_addopts_env: None,
         threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
+        use_pool: false,
     };
     let cancel = AtomicBool::new(false);
     let mut streamed_labels = Vec::new();
@@ -91,6 +92,7 @@ fn run_shard_process_should_split_chunks_and_retain_completed_exit1_timings_with
         explicit_files: Vec::new(),
         pytest_addopts_env: None,
         threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
+        use_pool: false,
     };
     let files = vec![
         "tests/test_pass.py".to_string(),
@@ -157,6 +159,7 @@ fn run_shard_process_should_skip_junitxml_injection_when_user_supplies_it() {
         explicit_files: Vec::new(),
         pytest_addopts_env: None,
         threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
+        use_pool: false,
     };
     let files = vec!["tests/test_a.py".to_string()];
     let junit_path = tmp.path().join("junit-shard-0.xml");
@@ -219,6 +222,7 @@ fn run_plan_should_abort_when_cancelled() {
         explicit_files: Vec::new(),
         pytest_addopts_env: None,
         threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
+        use_pool: false,
     };
     let cancel = AtomicBool::new(true);
     let mut callbacks = 0;
@@ -275,6 +279,7 @@ fn run_plan_should_merge_junit_xml_and_skip_serial_lane_on_fail_fast() {
         explicit_files: Vec::new(),
         pytest_addopts_env: None,
         threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
+        use_pool: false,
     };
     let cancel = AtomicBool::new(false);
     let mut streamed_labels = Vec::new();
@@ -397,6 +402,7 @@ def main(args, plugins=None):
         explicit_files: Vec::new(),
         pytest_addopts_env: None,
         threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
+        use_pool: false,
     };
     let cancel = AtomicBool::new(false);
     let mut reported = Vec::new();
@@ -499,6 +505,7 @@ def main(args):
         explicit_files: Vec::new(),
         pytest_addopts_env: None,
         threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
+        use_pool: false,
     };
     let cancel = AtomicBool::new(false);
     let start = Instant::now();
@@ -575,6 +582,7 @@ def main(args, plugins=None):
         explicit_files: Vec::new(),
         pytest_addopts_env: None,
         threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
+        use_pool: false,
     };
     let cancel = AtomicBool::new(false);
 
@@ -638,6 +646,7 @@ def main(args, plugins=None):
         explicit_files: Vec::new(),
         pytest_addopts_env: None,
         threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
+        use_pool: false,
     };
     let cancel = AtomicBool::new(false);
 

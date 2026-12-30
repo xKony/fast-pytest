@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::cache::{target_file_key, CollectionSample};
 use crate::discovery::available_cores;
+use crate::pool_daemon;
 use crate::process::{append_output, ManagedChild};
 use crate::progress::LiveCounts;
 use crate::reports::{parse_pytest_summary_counts, TestCounts};
@@ -18,10 +19,14 @@ use crate::runner::{
     ShardResult,
 };
 
-use super::command::{apply_explicit_files_env, apply_thread_pool_caps, PythonWorkerCmd};
+use super::command::{
+    apply_explicit_files_env, apply_thread_pool_caps, compute_thread_pool_env_updates,
+    PythonWorkerCmd,
+};
 use super::protocol::{
-    encode_run_request, format_batch_label, format_stderr_suffix, parse_done_line,
-    read_worker_output, recv_done_line, recv_protocol_line, ProtocolRead,
+    encode_run_batch_request, encode_run_request, format_batch_label, format_stderr_suffix,
+    parse_done_line, parse_session_done_line, read_worker_output, recv_done_line,
+    recv_protocol_line, ProtocolRead, WorkerChild,
 };
 use super::record_filtered_durations;
 
@@ -29,28 +34,40 @@ use super::record_filtered_durations;
 /// lane can run without spawning a cold Python + pytest process.
 pub(crate) struct WarmWorker {
     pub(super) worker_id: usize,
-    pub(super) child: ManagedChild,
-    pub(super) stdin: ChildStdin,
+    pub(super) child: WorkerChild,
+    pub(super) stdin: Box<dyn Write + Send>,
     pub(super) line_rx: mpsc::Receiver<std::io::Result<String>>,
     pub(super) stderr_handle: Option<thread::JoinHandle<Vec<u8>>>,
     pub(super) out_path: PathBuf,
     pub(super) err_path: PathBuf,
     pub(super) extra_pytest_args: Vec<String>,
     pub(super) warmed_imports: HashSet<String>,
+    pub(super) in_stream_session: bool,
+    pub(super) stream_junit_path: Option<PathBuf>,
+    pub(super) stream_cov_file: Option<PathBuf>,
+    pub(super) initial_env: Vec<(String, String)>,
 }
 
 impl WarmWorker {
     /// Gracefully shut down the warm worker process and clean up its scratch files.
     pub(crate) fn shutdown(mut self) {
-        let _ = writeln!(self.stdin, r#"{{"cmd":"shutdown"}}"#);
+        let cmd = if self.in_stream_session {
+            r#"{"cmd":"finish"}"#
+        } else {
+            r#"{"cmd":"shutdown"}"#
+        };
+        let _ = writeln!(self.stdin, "{cmd}");
         let _ = self.stdin.flush();
         drop(self.stdin);
-        let _ = self.child.wait();
+        self.child.wait();
         if let Some(handle) = self.stderr_handle.take() {
             let _ = handle.join();
         }
         let _ = fs::remove_file(&self.out_path);
         let _ = fs::remove_file(&self.err_path);
+        if let Some(ref junit_path) = self.stream_junit_path {
+            let _ = fs::remove_file(junit_path);
+        }
     }
 
     /// Execute the serial lane on this already-warm worker process, updating shard env vars
@@ -75,12 +92,16 @@ impl WarmWorker {
         }
 
         let start = Instant::now();
-        let cov_file = config
-            .coverage
-            .as_ref()
-            .map(|_| ctx.temp_dir.join("coverage-serial-0"));
+        let cov_file = if self.in_stream_session {
+            self.stream_cov_file.clone()
+        } else {
+            config
+                .coverage
+                .as_ref()
+                .map(|_| ctx.temp_dir.join("coverage-serial-0"))
+        };
         let env_overrides = [("PYTEST_SHARD_ID", "serial"), ("PYTEST_SHARD_COUNT", "1")];
-        let exec = match self.run_single_request(
+        let mut exec = match self.run_single_request(
             &worker_label,
             files,
             junit_path,
@@ -94,6 +115,33 @@ impl WarmWorker {
                 return Ok(empty_aborted_shard_result("serial".to_string()));
             }
         };
+
+        if self.in_stream_session {
+            if let Ok(Some((fin_out, fin_err))) = finish_stream_session(
+                &mut self.stdin,
+                &self.line_rx,
+                &mut self.child,
+                &worker_label,
+                &self.out_path,
+                &self.err_path,
+                ctx.cancel,
+                ctx.abort,
+            ) {
+                if let Some(ref out_str) = fin_out {
+                    append_output(&mut exec.stdout, out_str);
+                }
+                if let Some(ref err_str) = fin_err {
+                    append_output(&mut exec.stderr, err_str);
+                }
+            }
+            if let Some(stream_junit) = self.stream_junit_path.take() {
+                if let Ok(xml) = fs::read_to_string(&stream_junit) {
+                    exec.junit_xmls.push(xml);
+                    let _ = fs::remove_file(&stream_junit);
+                }
+            }
+            self.in_stream_session = false;
+        }
 
         let mut collection_samples = Vec::new();
         if !exec.incomplete_timings
@@ -131,6 +179,7 @@ impl WarmWorker {
             incomplete_timings: exec.incomplete_timings,
             file_durations: exec.file_durations,
             test_durations: exec.test_durations,
+            param_durations: exec.param_durations,
             worker_startups: Vec::new(),
             startup_overheads: Vec::new(),
             collection_samples,
@@ -149,30 +198,42 @@ impl WarmWorker {
         ctx: &RunContext<'_>,
     ) -> Result<Option<BatchExecResult>, String> {
         let config = ctx.config;
-        let inject_junit = config.junit_output.is_some()
+        let inject_junit = !self.in_stream_session
+            && config.junit_output.is_some()
             && !config_has_user_junitxml_with_extra(config, &self.extra_pytest_args);
 
-        let mut pytest_args = Vec::with_capacity(
-            self.extra_pytest_args.len() + config.extra_args.len() + targets.len() + 1,
-        );
-        pytest_args.extend(self.extra_pytest_args.iter().cloned());
-        if inject_junit {
-            pytest_args.push(format!("--junitxml={}", junit_path.display()));
-        }
-        pytest_args.extend(config.extra_args.iter().cloned());
-        pytest_args.extend(targets.iter().cloned());
+        let req_line = if self.in_stream_session {
+            encode_run_batch_request(
+                targets,
+                &self.out_path,
+                &self.err_path,
+                config.record_timings,
+                env_overrides,
+            )
+        } else {
+            let mut pytest_args = Vec::with_capacity(
+                self.extra_pytest_args.len() + config.extra_args.len() + targets.len() + 1,
+            );
+            pytest_args.extend(self.extra_pytest_args.iter().cloned());
+            if inject_junit {
+                pytest_args.push(format!("--junitxml={}", junit_path.display()));
+            }
+            pytest_args.extend(config.extra_args.iter().cloned());
+            pytest_args.extend(targets.iter().cloned());
+
+            encode_run_request(
+                &pytest_args,
+                &self.out_path,
+                &self.err_path,
+                cov_file,
+                config.record_timings,
+                env_overrides,
+            )
+        };
 
         if let Some(p) = ctx.progress {
             p.worker_start_task(worker_label, &format_batch_label(targets));
         }
-        let req_line = encode_run_request(
-            &pytest_args,
-            &self.out_path,
-            &self.err_path,
-            cov_file,
-            config.record_timings,
-            env_overrides,
-        );
         if let Err(e) = writeln!(self.stdin, "{req_line}").and_then(|()| self.stdin.flush()) {
             self.child.kill_and_wait();
             let err_bytes = self
@@ -200,7 +261,7 @@ impl WarmWorker {
             Ok(ProtocolRead::Line(line)) => line,
             Ok(ProtocolRead::Aborted) => return Ok(None),
             Ok(ProtocolRead::Eof) => {
-                let _ = self.child.wait();
+                self.child.wait();
                 let err_bytes = self
                     .stderr_handle
                     .take()
@@ -251,13 +312,16 @@ impl WarmWorker {
         let batch_complete = exit_code_has_complete_timings(done.exit_code, config.fail_fast);
         let mut file_durations = BTreeMap::new();
         let mut test_durations = BTreeMap::new();
+        let mut param_durations = BTreeMap::new();
         if batch_complete && outcome != RunOutcome::NoTests && config.record_timings {
             record_filtered_durations(
                 targets,
                 done.file_durations,
                 done.test_durations,
+                done.param_durations,
                 &mut file_durations,
                 &mut test_durations,
+                &mut param_durations,
             );
         }
 
@@ -279,6 +343,7 @@ impl WarmWorker {
             collection_secs: done.collection_secs,
             file_durations,
             test_durations,
+            param_durations,
             junit_xmls,
         }))
     }
@@ -307,6 +372,7 @@ struct BatchExecResult {
     collection_secs: f64,
     file_durations: BTreeMap<String, f64>,
     test_durations: BTreeMap<String, f64>,
+    param_durations: BTreeMap<String, f64>,
     junit_xmls: Vec<String>,
 }
 
@@ -322,6 +388,7 @@ fn empty_aborted_shard_result(label: String) -> ShardResult {
         incomplete_timings: true,
         file_durations: BTreeMap::new(),
         test_durations: BTreeMap::new(),
+        param_durations: BTreeMap::new(),
         worker_startups: Vec::new(),
         startup_overheads: Vec::new(),
         collection_samples: Vec::new(),
@@ -344,6 +411,77 @@ pub(super) fn spawn_warm_worker(
     let abort = ctx.abort;
     let out_path = ctx.temp_dir.join(format!("out-{file_prefix}.txt"));
     let err_path = ctx.temp_dir.join(format!("err-{file_prefix}.txt"));
+
+    if config.use_pool && config.explicit_files.is_empty() {
+        let pool_start = Instant::now();
+        if let Some(stream) =
+            pool_daemon::acquire_standby_worker(&config.root, python_cmd, worker_count)
+        {
+            if let Ok(read_stream) = stream.try_clone() {
+                let (line_tx, line_rx) = mpsc::channel::<std::io::Result<String>>();
+                let _stdout_reader = thread::spawn(move || {
+                    let mut reader = BufReader::new(read_stream);
+                    loop {
+                        let mut line = String::new();
+                        match reader.read_line(&mut line) {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                if line_tx.send(Ok(line)).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = line_tx.send(Err(e));
+                                break;
+                            }
+                        }
+                    }
+                });
+                let mut initial_env = vec![
+                    ("PYTEST_SHARD_ID".to_string(), worker_id.to_string()),
+                    ("PYTEST_SHARD_COUNT".to_string(), worker_count.to_string()),
+                ];
+                for (k, v) in compute_thread_pool_env_updates(
+                    config.threads_per_worker,
+                    worker_count,
+                    available_cores(),
+                    |var| matches!(std::env::var_os(var), Some(val) if !val.is_empty()),
+                ) {
+                    initial_env.push((k.to_string(), v));
+                }
+                if let Some(addopts) = &config.pytest_addopts_env {
+                    initial_env.push(("PYTEST_ADDOPTS".to_string(), addopts.clone()));
+                }
+                let child = match stream.try_clone() {
+                    Ok(ctrl) => WorkerChild::Pooled(ctrl),
+                    Err(_) => {
+                        return Err(format!("failed to clone pooled socket for {worker_label}"));
+                    }
+                };
+                if let Some(p) = ctx.progress {
+                    p.worker_ready();
+                }
+                return Ok(Some((
+                    Box::new(WarmWorker {
+                        worker_id,
+                        child,
+                        stdin: Box::new(stream),
+                        line_rx,
+                        stderr_handle: None,
+                        out_path,
+                        err_path,
+                        extra_pytest_args: python_cmd.extra_pytest_args.clone(),
+                        warmed_imports: HashSet::new(),
+                        in_stream_session: false,
+                        stream_junit_path: None,
+                        stream_cov_file: None,
+                        initial_env,
+                    }),
+                    pool_start.elapsed().as_secs_f64(),
+                )));
+            }
+        }
+    }
 
     let spawn_start = Instant::now();
     let mut cmd = Command::new(&python_cmd.program);
@@ -405,6 +543,7 @@ pub(super) fn spawn_warm_worker(
         buf
     }));
 
+    let mut child = WorkerChild::Direct(child);
     // Wait for READY signal from the warm worker.
     match recv_protocol_line(&line_rx, &mut child, worker_label, cancel, abort)? {
         ProtocolRead::Line(line) if line.trim() == "READY" => {}
@@ -428,7 +567,7 @@ pub(super) fn spawn_warm_worker(
             ));
         }
         ProtocolRead::Eof => {
-            let _ = child.wait();
+            child.wait();
             let err_bytes = stderr_handle
                 .take()
                 .and_then(|h| h.join().ok())
@@ -449,16 +588,55 @@ pub(super) fn spawn_warm_worker(
         Box::new(WarmWorker {
             worker_id,
             child,
-            stdin,
+            stdin: Box::new(stdin),
             line_rx,
             stderr_handle,
             out_path,
             err_path,
             extra_pytest_args: python_cmd.extra_pytest_args.clone(),
             warmed_imports: HashSet::new(),
+            in_stream_session: false,
+            stream_junit_path: None,
+            stream_cov_file: None,
+            initial_env: Vec::new(),
         }),
         startup_secs,
     )))
+}
+
+pub(super) type StreamFinishOutput = (Option<String>, Option<String>);
+
+/// Ask a streaming worker to exit its `pytest_runtestloop`, run `pytest_sessionfinish`,
+/// and capture any trailing stdout/stderr (failure tracebacks, warnings, summary).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finish_stream_session(
+    stdin: &mut dyn Write,
+    line_rx: &mpsc::Receiver<std::io::Result<String>>,
+    child: &mut WorkerChild,
+    worker_label: &str,
+    out_path: &Path,
+    err_path: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    abort: &std::sync::atomic::AtomicBool,
+) -> Result<Option<StreamFinishOutput>, String> {
+    if writeln!(stdin, r#"{{"cmd":"finish"}}"#)
+        .and_then(|()| stdin.flush())
+        .is_err()
+    {
+        return Ok(None);
+    }
+    match recv_protocol_line(line_rx, child, worker_label, cancel, abort)? {
+        ProtocolRead::Line(line) => {
+            if let Some(fin) = parse_session_done_line(&line) {
+                let out_str = read_worker_output(out_path, fin.out_bytes);
+                let err_str = read_worker_output(err_path, fin.err_bytes);
+                Ok(Some((out_str, err_str)))
+            } else {
+                Ok(None)
+            }
+        }
+        ProtocolRead::Aborted | ProtocolRead::Eof => Ok(None),
+    }
 }
 
 fn collect_batch_affinity_imports(
@@ -529,12 +707,17 @@ pub(crate) fn run_static_bucket_warm(
         .coverage
         .as_ref()
         .map(|_| ctx.temp_dir.join(format!("coverage-{bucket_id}-0")));
+    let env_owned = std::mem::take(&mut worker.initial_env);
+    let env_refs: Vec<(&str, &str)> = env_owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
     let exec = match worker.run_single_request(
         &label,
         files,
         junit_path,
         cov_file.as_deref(),
-        &[],
+        &env_refs,
         ctx,
     )? {
         Some(exec) => exec,
@@ -596,6 +779,7 @@ pub(crate) fn run_static_bucket_warm(
             incomplete_timings: exec.incomplete_timings,
             file_durations: exec.file_durations,
             test_durations: exec.test_durations,
+            param_durations: exec.param_durations,
             worker_startups,
             startup_overheads: Vec::new(),
             collection_samples,

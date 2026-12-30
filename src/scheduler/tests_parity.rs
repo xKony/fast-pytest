@@ -24,6 +24,7 @@ fn work_queue_should_match_linear_scan_oracle_across_randomized_scenarios() {
         claimed_imports: Vec<bool>,
         pure_cold_scale: f64,
         import_cold_scale: f64,
+        cold_calibration_enabled: bool,
         batch_overhead_secs: f64,
     }
 
@@ -51,6 +52,7 @@ fn work_queue_should_match_linear_scan_oracle_across_randomized_scenarios() {
                 claimed_imports: vec![false; q.num_imports],
                 pure_cold_scale: 1.0,
                 import_cold_scale: 1.0,
+                cold_calibration_enabled: q.cold_calibration_enabled,
                 batch_overhead_secs: DEFAULT_BATCH_OVERHEAD_SECS,
             }
         }
@@ -158,8 +160,13 @@ fn work_queue_should_match_linear_scan_oracle_across_randomized_scenarios() {
             let seed_weight = seed.total_import_weight;
             let seed_conftest = seed.conftest_id;
             let is_pure = seed_weight <= 0.0;
+            let max_batch_units = if self.cold_calibration_enabled {
+                crate::scheduler::dispatch::COLD_MAX_BATCH_UNITS
+            } else {
+                usize::MAX
+            };
 
-            while batch_est < budget && !self.pending.is_empty() {
+            while batch.len() < max_batch_units && batch_est < budget && !self.pending.is_empty() {
                 let room = budget - batch_est;
                 let max_est = self.max_est();
                 let mut best: Option<(usize, f64, f64)> = None;

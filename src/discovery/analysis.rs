@@ -435,16 +435,18 @@ impl<'a> SplitAnalyzer<'a> {
             }
         }
 
-        if contains_dynamic_test_hook(trimmed) {
+        let in_other = self
+            .scope_stack
+            .iter()
+            .any(|(_, k)| matches!(k, ScopeKind::Other));
+        if contains_dynamic_test_hook(trimmed)
+            || (!in_other && contains_module_level_dynamic_test_hook(trimmed))
+        {
             self.split_safe = false;
         }
 
         if let Some(rest) = trimmed.strip_prefix("class ") {
             if let Some((class_name, bases)) = parse_class_header(rest) {
-                let in_other = self
-                    .scope_stack
-                    .iter()
-                    .any(|(_, k)| matches!(k, ScopeKind::Other));
                 if !in_other && class_name.starts_with("Test") {
                     if has_custom_base_class(bases) || class_header_has_unclosed_base_list(rest) {
                         self.split_safe = false;
@@ -467,10 +469,6 @@ impl<'a> SplitAnalyzer<'a> {
                     self.split_safe = false;
                 }
 
-                let in_other = self
-                    .scope_stack
-                    .iter()
-                    .any(|(_, k)| matches!(k, ScopeKind::Other));
                 if !in_other {
                     if fn_name == "__init__" && !self.scope_stack.is_empty() {
                         self.split_safe = false;
@@ -645,7 +643,13 @@ fn contains_dynamic_test_hook(line: &str) -> bool {
     line.contains("pytest_generate_tests")
         || line.contains("globals()[")
         || contains_call_token(line, "exec(")
-        || contains_call_token(line, "setattr(")
+}
+
+/// Match `setattr(...)` only at module/class scope (excluding `monkeypatch.setattr(...)`
+/// and local helper `setattr(obj, k, v)` inside function bodies, which do not synthesize
+/// pytest test items and previously blocked splitting files like `test_termui.py`).
+fn contains_module_level_dynamic_test_hook(line: &str) -> bool {
+    contains_call_token(line, "setattr(")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -733,11 +737,42 @@ mod tests {
     fn contains_dynamic_test_hook_should_match_non_ident_boundaries() {
         assert!(contains_dynamic_test_hook("exec('def test_a(): pass')"));
         assert!(contains_dynamic_test_hook("(exec('x'))"));
-        assert!(contains_dynamic_test_hook("x=setattr(cls, 'test_a', fn)"));
+        assert!(contains_module_level_dynamic_test_hook(
+            "x=setattr(cls, 'test_a', fn)"
+        ));
         assert!(contains_dynamic_test_hook("globals()['test_a'] = fn"));
         assert!(!contains_dynamic_test_hook("cursor.execute('SELECT 1')"));
         assert!(!contains_dynamic_test_hook("my_exec('foo')"));
-        assert!(!contains_dynamic_test_hook("custom_setattr(a, b, c)"));
+        assert!(!contains_module_level_dynamic_test_hook(
+            "custom_setattr(a, b, c)"
+        ));
+    }
+
+    #[test]
+    fn analyze_test_file_should_allow_splitting_with_setattr_inside_function_body() {
+        let src = r#"
+def _helper(obj, key, value):
+    setattr(obj, key, value)
+
+def test_one(monkeypatch):
+    monkeypatch.setattr("os.name", "posix")
+    assert True
+
+def test_two():
+    assert True
+"#;
+        let (nodes, safe) = analyze_test_file_for_splitting(src, "tests/test_attr.py", false);
+        assert!(safe);
+        assert_eq!(nodes.len(), 2);
+
+        let mod_src = r#"
+setattr(object, "test_dynamic", lambda: None)
+
+def test_one():
+    assert True
+"#;
+        let (_, mod_safe) = analyze_test_file_for_splitting(mod_src, "tests/test_mod.py", false);
+        assert!(!mod_safe);
     }
 
     #[test]

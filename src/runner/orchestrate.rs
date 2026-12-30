@@ -31,6 +31,7 @@ pub(super) struct RunAccumulator {
     pub(super) counts: TestCounts,
     pub(super) updated_timings: TimingCache,
     pub(super) updated_test_timings: TimingCache,
+    pub(super) updated_param_timings: TimingCache,
     pub(super) failed_files: HashSet<String>,
     pub(super) worker_startups: Vec<f64>,
     pub(super) startup_overheads: Vec<f64>,
@@ -46,6 +47,7 @@ impl RunAccumulator {
             counts: TestCounts::default(),
             updated_timings: BTreeMap::new(),
             updated_test_timings: BTreeMap::new(),
+            updated_param_timings: BTreeMap::new(),
             failed_files: HashSet::new(),
             worker_startups: Vec::new(),
             startup_overheads: Vec::new(),
@@ -65,6 +67,9 @@ impl RunAccumulator {
             for (k, v) in sr.test_durations {
                 *self.updated_test_timings.entry(k).or_insert(0.0) += v;
             }
+            for (k, v) in sr.param_durations {
+                *self.updated_param_timings.entry(k).or_insert(0.0) += v;
+            }
             self.worker_startups.extend(sr.worker_startups);
             self.startup_overheads.extend(sr.startup_overheads);
             self.collection_samples.extend(sr.collection_samples);
@@ -81,6 +86,9 @@ impl RunAccumulator {
         }
         for (k, v) in other.updated_test_timings {
             *self.updated_test_timings.entry(k).or_insert(0.0) += v;
+        }
+        for (k, v) in other.updated_param_timings {
+            *self.updated_param_timings.entry(k).or_insert(0.0) += v;
         }
         self.failed_files.extend(other.failed_files);
         self.worker_startups.append(&mut other.worker_startups);
@@ -104,6 +112,8 @@ impl RunAccumulator {
             self.updated_timings
                 .retain(|k, _| !self.failed_files.contains(k));
             self.updated_test_timings
+                .retain(|k, _| !self.failed_files.contains(target_file_key(k)));
+            self.updated_param_timings
                 .retain(|k, _| !self.failed_files.contains(target_file_key(k)));
         }
     }
@@ -353,6 +363,7 @@ where
         counts: acc.counts,
         updated_timings: acc.updated_timings,
         updated_test_timings: acc.updated_test_timings,
+        updated_param_timings: acc.updated_param_timings,
         worker_startups: acc.worker_startups,
         startup_overheads: acc.startup_overheads,
         collection_samples: acc.collection_samples,
@@ -510,7 +521,9 @@ fn run_static_lanes(
             let tx_clone = tx.clone();
             let keep_warm = serial_bucket_idx == Some(bucket_idx);
             s.spawn(move || {
-                let res = if let (true, Some(plugin)) = (keep_warm, &ctx.static_plugin) {
+                let res = if let (true, Some(plugin)) =
+                    (keep_warm || ctx.config.use_pool, &ctx.static_plugin)
+                {
                     let junit_path = ctx.temp_dir.join(format!("junit-shard-{}.xml", bucket.id));
                     run_static_bucket_warm(
                         bucket.id,
@@ -553,7 +566,9 @@ fn run_static_lanes(
             let shard_res = match res {
                 Ok((sr, maybe_worker)) => {
                     if let Some(worker) = maybe_worker {
-                        if first_err.is_some() || ctx.abort.load(Ordering::SeqCst) {
+                        let wants_serial = matches!(lane_id, LaneId::Bucket(idx) if serial_bucket_idx == Some(idx));
+                        if !wants_serial || first_err.is_some() || ctx.abort.load(Ordering::SeqCst)
+                        {
                             worker.shutdown();
                         } else if let Some(prev) = serial_worker.replace(worker) {
                             prev.shutdown();

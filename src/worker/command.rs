@@ -265,7 +265,7 @@ impl ThreadsPerWorker {
     }
 }
 
-fn compute_thread_pool_env_updates(
+pub(crate) fn compute_thread_pool_env_updates(
     policy: ThreadsPerWorker,
     concurrent_workers: usize,
     available_cores: usize,

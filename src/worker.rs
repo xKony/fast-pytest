@@ -34,13 +34,15 @@ pub(crate) fn write_worker_script(temp_dir: &Path) -> Result<PathBuf, String> {
     Ok(script_path)
 }
 
-/// Accumulate plugin-reported file and test durations restricted to files in `targets`.
+/// Accumulate plugin-reported file, base-test, and slow-parametrized durations restricted to files in `targets`.
 pub(crate) fn record_filtered_durations(
     targets: &[String],
     raw_file_durations: BTreeMap<String, f64>,
     raw_test_durations: BTreeMap<String, f64>,
+    raw_param_durations: BTreeMap<String, f64>,
     file_durations: &mut BTreeMap<String, f64>,
     test_durations: &mut BTreeMap<String, f64>,
+    param_durations: &mut BTreeMap<String, f64>,
 ) {
     let target_file_keys: HashSet<&str> = targets.iter().map(|t| target_file_key(t)).collect();
     for (k, v) in raw_file_durations {
@@ -51,6 +53,11 @@ pub(crate) fn record_filtered_durations(
     for (k, v) in raw_test_durations {
         if target_file_keys.contains(target_file_key(&k)) {
             *test_durations.entry(k).or_insert(0.0) += v;
+        }
+    }
+    for (k, v) in raw_param_durations {
+        if target_file_keys.contains(target_file_key(&k)) {
+            *param_durations.entry(k).or_insert(0.0) += v;
         }
     }
 }

@@ -1,7 +1,12 @@
 use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 
-use crate::cache::{cached_import_costs, cached_test_durations_for_file, TimingCache};
+use crate::cache::{
+    cached_import_costs, cached_param_durations_for_base, cached_test_durations_for_file,
+    has_cached_param_durations_for_file, param_file_fingerprint_matches, TimingCache,
+};
 use crate::discovery::TestFile;
 
 mod intern;
@@ -237,6 +242,7 @@ pub fn choose_workers_and_build_plan(
     available_cores: usize,
     is_windows: bool,
     split_opts: SplitOptions,
+    root: Option<&Path>,
 ) -> (WorkerSelection, ExecutionPlan) {
     let (selection, mut precomputed_splits) = choose_worker_count_internal(
         tests,
@@ -245,6 +251,7 @@ pub fn choose_workers_and_build_plan(
         available_cores,
         is_windows,
         split_opts,
+        root,
     );
     let plan = build_plan_internal(
         tests,
@@ -252,6 +259,7 @@ pub fn choose_workers_and_build_plan(
         selection.jobs,
         split_opts,
         precomputed_splits.as_mut(),
+        root,
     );
     (selection, plan)
 }
@@ -284,7 +292,7 @@ pub(super) fn build_plan_with_options(
     max_jobs: usize,
     split_opts: SplitOptions,
 ) -> ExecutionPlan {
-    build_plan_internal(tests, cache, max_jobs, split_opts, None)
+    build_plan_internal(tests, cache, max_jobs, split_opts, None, None)
 }
 
 fn build_plan_internal<'a>(
@@ -293,6 +301,7 @@ fn build_plan_internal<'a>(
     max_jobs: usize,
     split_opts: SplitOptions,
     mut precomputed_splits: Option<&mut HashMap<&'a str, Option<SplitCandidate<'a>>>>,
+    root: Option<&Path>,
 ) -> ExecutionPlan {
     let mut gui_files = Vec::new();
     let mut gui_folded_files = Vec::new();
@@ -355,6 +364,7 @@ fn build_plan_internal<'a>(
         .all(|(t, _)| !cache.contains_key(&t.key));
 
     let requested_workers = max_jobs.max(1);
+    let few_files_cold_split = parallel_tests.len() < requested_workers;
     let total_est: f64 = parallel_tests.iter().map(|(_, est)| *est).sum();
     let split_cutoff = split_cutoff_secs(total_est, requested_workers, split_opts.threshold);
 
@@ -370,11 +380,38 @@ fn build_plan_internal<'a>(
                 .and_then(|map| map.remove(test.key.as_str()))
             {
                 Some(cached) => cached,
-                None => verified_split_candidate(test, est, cache),
+                None => verified_split_candidate(test, est, cache, root),
             };
             if let Some(split) = split_opt {
                 split_files += 1;
                 for unit in split.units {
+                    split_test_count += 1 + unit.grouped_targets.len();
+                    work_units.push(WorkUnit {
+                        target: unit.target.to_string(),
+                        grouped_targets: unit
+                            .grouped_targets
+                            .into_iter()
+                            .map(str::to_owned)
+                            .collect(),
+                        estimated_secs: unit.estimated_secs,
+                        affinity_imports: Arc::clone(&shared_imports),
+                        conftest_dir: test.conftest_dir.clone(),
+                    });
+                }
+                continue;
+            }
+        }
+        // When a cold run has fewer test files than workers (e.g. targeting a single
+        // slow file), split statically discovered nodes so all cores participate right
+        // from the very first run instead of idling behind one file.
+        if split_opts.enabled
+            && requested_workers > 1
+            && few_files_cold_split
+            && !cache.contains_key(&test.key)
+        {
+            if let Some(cold_units) = cold_split_units(test, est) {
+                split_files += 1;
+                for unit in cold_units {
                     split_test_count += 1 + unit.grouped_targets.len();
                     work_units.push(WorkUnit {
                         target: unit.target.to_string(),
@@ -467,12 +504,19 @@ fn verified_split_candidate<'a>(
     test: &'a TestFile,
     est: f64,
     cache: &'a TimingCache,
+    root: Option<&Path>,
 ) -> Option<SplitCandidate<'a>> {
     if est < MIN_SPLIT_FILE_SECS {
         return None;
     }
     let nodes = verified_split_nodes(test, cache)?;
-    let (units, raw_durations) = build_split_units(test, &nodes)?;
+    let allow_param_split = root.is_some_and(|r| {
+        has_cached_param_durations_for_file(cache, &test.key)
+            && fs::read(r.join(&test.key))
+                .ok()
+                .is_some_and(|bytes| param_file_fingerprint_matches(cache, &test.key, &bytes))
+    });
+    let (units, raw_durations) = build_split_units(test, &nodes, cache, allow_param_split)?;
     let slowest_node = worth_splitting_slowest_node(est, &raw_durations)?;
     Some(SplitCandidate {
         slowest_node,
@@ -480,14 +524,107 @@ fn verified_split_candidate<'a>(
     })
 }
 
+/// Build equal-weight split units for an uncached, split-safe test file when a cold run
+/// has fewer files than requested workers. Preserves `fixture_groups` atomically so
+/// module/class-scoped fixtures never execute more than once.
+fn cold_split_units<'a>(test: &'a TestFile, est: f64) -> Option<Vec<SplitUnit<'a>>> {
+    if test.is_serial || test.is_gui_serial || !test.split_safe || test.test_nodes.len() < 2 {
+        return None;
+    }
+    let mut grouped_members: HashMap<&str, bool> = HashMap::new();
+    let mut raw_units: Vec<(&'a str, Vec<&'a str>, usize)> = Vec::new();
+    for group in &test.fixture_groups {
+        let (first, rest) = group.split_first()?;
+        if !test.test_nodes.contains(first.as_str())
+            || grouped_members.insert(first.as_str(), true).is_some()
+        {
+            return None;
+        }
+        let mut extras = Vec::with_capacity(rest.len());
+        for member in rest {
+            if !test.test_nodes.contains(member.as_str())
+                || grouped_members.insert(member.as_str(), true).is_some()
+            {
+                return None;
+            }
+            extras.push(member.as_str());
+        }
+        let size = 1 + extras.len();
+        raw_units.push((first.as_str(), extras, size));
+    }
+    for node_id in &test.test_nodes {
+        if !grouped_members.contains_key(node_id.as_str()) {
+            raw_units.push((node_id.as_str(), Vec::new(), 1));
+        }
+    }
+    if raw_units.len() < 2 {
+        return None;
+    }
+    let total_nodes = test.test_nodes.len().max(1) as f64;
+    let per_node = (est / total_nodes).max(0.02);
+    Some(
+        raw_units
+            .into_iter()
+            .map(|(target, grouped_targets, size)| SplitUnit {
+                target,
+                grouped_targets,
+                estimated_secs: per_node * size as f64,
+            })
+            .collect(),
+    )
+}
+
+fn expand_slow_param_node<'a>(
+    node_id: &'a str,
+    node_secs: f64,
+    cache: &'a TimingCache,
+    allow_param_split: bool,
+    units: &mut Vec<SplitUnit<'a>>,
+    raw_durations: &mut Vec<f64>,
+) -> bool {
+    if !allow_param_split {
+        return false;
+    }
+    let param_entries = cached_param_durations_for_base(cache, node_id);
+    if param_entries.len() < 2 {
+        return false;
+    }
+    let param_raw: Vec<f64> = param_entries.iter().map(|&(_, d)| d.max(0.0)).collect();
+    if worth_splitting_slowest_node(node_secs.max(param_raw.iter().sum()), &param_raw).is_none() {
+        return false;
+    }
+    for (param_id, param_secs) in param_entries {
+        let raw = param_secs.max(0.0);
+        raw_durations.push(raw);
+        units.push(SplitUnit {
+            target: param_id,
+            grouped_targets: Vec::new(),
+            estimated_secs: raw.max(0.01),
+        });
+    }
+    true
+}
+
 fn build_split_units<'a>(
     test: &'a TestFile,
     nodes: &[(&'a str, f64)],
+    cache: &'a TimingCache,
+    allow_param_split: bool,
 ) -> Option<(Vec<SplitUnit<'a>>, Vec<f64>)> {
     if test.fixture_groups.is_empty() {
         let mut units = Vec::with_capacity(nodes.len());
         let mut raw_durations = Vec::with_capacity(nodes.len());
         for &(node_id, node_secs) in nodes {
+            if expand_slow_param_node(
+                node_id,
+                node_secs,
+                cache,
+                allow_param_split,
+                &mut units,
+                &mut raw_durations,
+            ) {
+                continue;
+            }
             let raw = node_secs.max(0.0);
             raw_durations.push(raw);
             units.push(SplitUnit {
@@ -533,6 +670,16 @@ fn build_split_units<'a>(
 
     for &(node_id, node_secs) in nodes {
         if grouped_members.contains_key(node_id) {
+            continue;
+        }
+        if expand_slow_param_node(
+            node_id,
+            node_secs,
+            cache,
+            allow_param_split,
+            &mut units,
+            &mut raw_durations,
+        ) {
             continue;
         }
         let raw = node_secs.max(0.0);

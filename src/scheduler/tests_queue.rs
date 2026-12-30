@@ -636,10 +636,13 @@ fn work_queue_cold_calibration_should_keep_pure_and_import_scales_separate() {
         .iter()
         .all(|u| u.target.starts_with("tests/heavy_")));
 
-    // All 30 remaining pure units (30 * 0.01s = 0.30s <= MIN_BATCH_SECS 0.75s) fit in 1 batch.
-    let pure_batch = queue.pop_batch(0).expect("pure batch");
-    assert!(pure_batch.is_pure);
-    assert_eq!(pure_batch.units.len(), 30);
+    // Remaining 30 pure units drain as pure batches bounded by COLD_MAX_BATCH_UNITS (8).
+    let mut pure_sizes = Vec::new();
+    while let Some(pure_batch) = queue.pop_batch(0) {
+        assert!(pure_batch.is_pure);
+        pure_sizes.push(pure_batch.units.len());
+    }
+    assert_eq!(pure_sizes, vec![8, 8, 8, 6]);
     assert_eq!(queue.remaining(), 0);
 }
 

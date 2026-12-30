@@ -16,9 +16,36 @@ pub(super) enum ProtocolRead {
     Eof,
 }
 
+pub(super) enum WorkerChild {
+    Direct(ManagedChild),
+    Pooled(std::net::TcpStream),
+}
+
+impl WorkerChild {
+    pub(super) fn kill_and_wait(&mut self) {
+        match self {
+            Self::Direct(child) => child.kill_and_wait(),
+            Self::Pooled(stream) => {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
+
+    pub(super) fn wait(&mut self) {
+        match self {
+            Self::Direct(child) => {
+                let _ = child.wait();
+            }
+            Self::Pooled(stream) => {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
+}
+
 pub(super) fn recv_done_line(
     rx: &mpsc::Receiver<std::io::Result<String>>,
-    child: &mut ManagedChild,
+    child: &mut WorkerChild,
     label: &str,
     cancel: &AtomicBool,
     abort: &AtomicBool,
@@ -58,7 +85,7 @@ fn parse_prog_line(line: &str) -> Option<(LiveCounts, &str)> {
 
 pub(super) fn recv_protocol_line(
     rx: &mpsc::Receiver<std::io::Result<String>>,
-    child: &mut ManagedChild,
+    child: &mut WorkerChild,
     label: &str,
     cancel: &AtomicBool,
     abort: &AtomicBool,
@@ -108,6 +135,7 @@ pub(crate) struct TimingPayload {
     pub counts: Option<TestCounts>,
     pub file_durations: BTreeMap<String, f64>,
     pub test_durations: BTreeMap<String, f64>,
+    pub param_durations: BTreeMap<String, f64>,
 }
 
 fn normalize_worker_newlines(content: String) -> String {
@@ -140,6 +168,7 @@ pub(super) struct DonePayload {
     pub(super) counts: Option<TestCounts>,
     pub(super) file_durations: BTreeMap<String, f64>,
     pub(super) test_durations: BTreeMap<String, f64>,
+    pub(super) param_durations: BTreeMap<String, f64>,
 }
 
 fn split_next_token(s: &str) -> (&str, &str) {
@@ -195,6 +224,7 @@ pub(super) fn parse_done_line(line: &str) -> Option<DonePayload> {
         counts: timing.counts,
         file_durations: timing.file_durations,
         test_durations: timing.test_durations,
+        param_durations: timing.param_durations,
     })
 }
 
@@ -232,6 +262,9 @@ pub(crate) fn parse_timing_payload_json(json: &str) -> Option<TimingPayload> {
             }
             "t" => {
                 out.test_durations = parser.parse_f64_map()?;
+            }
+            "p" => {
+                out.param_durations = parser.parse_f64_map()?;
             }
             "collect" => {
                 if let Ok(secs) = parser.parse_number_token().parse::<f64>() {
@@ -296,6 +329,40 @@ fn parse_counts_object(parser: &mut FlatJsonParser<'_>) -> Option<TestCounts> {
     }
 }
 
+/// Parsed response from a persistent streaming worker's `SESSION_DONE` protocol line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SessionDonePayload {
+    pub(super) exit_code: i32,
+    pub(super) out_bytes: Option<u64>,
+    pub(super) err_bytes: Option<u64>,
+}
+
+pub(super) fn parse_session_done_line(line: &str) -> Option<SessionDonePayload> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix("SESSION_DONE ")?.trim_start();
+    let (code_str, after_code) = split_next_token(rest);
+    let exit_code = code_str.parse::<i32>().ok()?;
+    let (out_bytes, err_bytes) = if after_code.is_empty() {
+        (None, None)
+    } else {
+        let (out_tok, after_out) = split_next_token(after_code);
+        let (err_tok, _) = split_next_token(after_out);
+        let parse_opt_size = |tok: &str| -> Option<Option<u64>> {
+            let signed = tok.parse::<i64>().ok()?;
+            Some((signed >= 0).then_some(signed as u64))
+        };
+        match (parse_opt_size(out_tok), parse_opt_size(err_tok)) {
+            (Some(ob), Some(eb)) => (ob, eb),
+            _ => (None, None),
+        }
+    };
+    Some(SessionDonePayload {
+        exit_code,
+        out_bytes,
+        err_bytes,
+    })
+}
+
 pub(super) fn encode_run_request(
     args: &[String],
     out_path: &Path,
@@ -304,7 +371,66 @@ pub(super) fn encode_run_request(
     record_timings: bool,
     env_overrides: &[(&str, &str)],
 ) -> String {
-    let mut json = String::from(r#"{"cmd":"run","args":["#);
+    encode_cmd_request(
+        "run",
+        args,
+        out_path,
+        err_path,
+        cov_file,
+        record_timings,
+        env_overrides,
+    )
+}
+
+pub(super) fn encode_stream_start_request(
+    args: &[String],
+    out_path: &Path,
+    err_path: &Path,
+    cov_file: Option<&Path>,
+    record_timings: bool,
+    env_overrides: &[(&str, &str)],
+) -> String {
+    encode_cmd_request(
+        "stream_start",
+        args,
+        out_path,
+        err_path,
+        cov_file,
+        record_timings,
+        env_overrides,
+    )
+}
+
+pub(super) fn encode_run_batch_request(
+    args: &[String],
+    out_path: &Path,
+    err_path: &Path,
+    record_timings: bool,
+    env_overrides: &[(&str, &str)],
+) -> String {
+    encode_cmd_request(
+        "run_batch",
+        args,
+        out_path,
+        err_path,
+        None,
+        record_timings,
+        env_overrides,
+    )
+}
+
+fn encode_cmd_request(
+    cmd: &str,
+    args: &[String],
+    out_path: &Path,
+    err_path: &Path,
+    cov_file: Option<&Path>,
+    record_timings: bool,
+    env_overrides: &[(&str, &str)],
+) -> String {
+    let mut json = String::from(r#"{"cmd":"#);
+    push_json_string(&mut json, cmd);
+    json.push_str(r#","args":["#);
     for (i, arg) in args.iter().enumerate() {
         if i > 0 {
             json.push(',');

@@ -125,6 +125,7 @@ pub(super) fn run_shard_process(
     let mut total_counts = TestCounts::default();
     let mut file_durations = BTreeMap::new();
     let mut test_durations = BTreeMap::new();
+    let mut param_durations = BTreeMap::new();
     let mut startup_overheads = Vec::new();
     let mut collection_samples = Vec::new();
     let mut junit_xmls = Vec::new();
@@ -259,12 +260,15 @@ pub(super) fn run_shard_process(
             if config.record_timings && chunk_complete && chunk_outcome != RunOutcome::NoTests {
                 let mut chunk_files_dur = BTreeMap::new();
                 let mut chunk_tests_dur = BTreeMap::new();
+                let mut chunk_params_dur = BTreeMap::new();
                 record_filtered_durations(
                     chunk_files,
                     payload.file_durations,
                     payload.test_durations,
+                    payload.param_durations,
                     &mut chunk_files_dur,
                     &mut chunk_tests_dur,
+                    &mut chunk_params_dur,
                 );
                 if !chunk_files_dur.is_empty() {
                     let testcase_sum: f64 = chunk_files_dur.values().sum();
@@ -274,6 +278,9 @@ pub(super) fn run_shard_process(
                     }
                     for (k, v) in chunk_tests_dur {
                         *test_durations.entry(k).or_insert(0.0) += v;
+                    }
+                    for (k, v) in chunk_params_dur {
+                        *param_durations.entry(k).or_insert(0.0) += v;
                     }
                 }
                 if has_plugin_counts {
@@ -359,6 +366,7 @@ pub(super) fn run_shard_process(
     if incomplete_timings {
         file_durations.clear();
         test_durations.clear();
+        param_durations.clear();
         startup_overheads.clear();
         collection_samples.clear();
     }
@@ -374,6 +382,7 @@ pub(super) fn run_shard_process(
         incomplete_timings,
         file_durations,
         test_durations,
+        param_durations,
         worker_startups: Vec::new(),
         startup_overheads,
         collection_samples,

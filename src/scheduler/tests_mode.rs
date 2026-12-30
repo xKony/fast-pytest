@@ -92,8 +92,8 @@ fn resolve_scheduler_mode_should_pick_static_on_cold_homogeneous_suite() {
     let plan = plan_with_loads(&[0.5, 0.5], 6);
 
     let sel = resolve_scheduler_mode(SchedulerMode::Auto, &tests, &TimingCache::new(), &plan, 2);
-    assert_eq!(sel.mode, SchedulerMode::Static);
-    assert!(sel.describe().contains("homogeneous imports"));
+    assert_eq!(sel.mode, SchedulerMode::Dynamic);
+    assert!(sel.describe().contains("0/6 parallel files cached"));
 }
 
 #[test]
@@ -176,8 +176,8 @@ fn resolve_scheduler_mode_should_ignore_single_file_fixture_imports_on_cold_run(
     };
 
     let sel = resolve_scheduler_mode(SchedulerMode::Auto, &tests, &TimingCache::new(), &plan, 2);
-    assert_eq!(sel.mode, SchedulerMode::Static);
-    assert!(sel.describe().contains("homogeneous imports"));
+    assert_eq!(sel.mode, SchedulerMode::Dynamic);
+    assert!(sel.describe().contains("0/6 parallel files cached"));
 }
 
 #[test]

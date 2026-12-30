@@ -1,8 +1,104 @@
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import time
+
+
+_NEGATED_MARK_RE = re.compile(r"^\s*not\s+([A-Za-z_][A-Za-z0-9_]*)\s*$")
+
+
+def _parse_negated_markexpr(expr: str) -> frozenset:
+    """Parse `-m` expressions that are strictly conjunctions of `not <ident>` clauses."""
+    if not expr or not expr.strip():
+        return frozenset()
+    text = expr.strip()
+    while text.startswith("(") and text.endswith(")"):
+        inner = text[1:-1].strip()
+        depth = 0
+        balanced = True
+        for ch in inner:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth < 0:
+                    balanced = False
+                    break
+        if not balanced or depth != 0:
+            break
+        text = inner
+    parts = re.split(r"\band\b", text)
+    negated = set()
+    for part in parts:
+        p = part.strip()
+        if p.startswith("(") and p.endswith(")"):
+            p = p[1:-1].strip()
+        m = _NEGATED_MARK_RE.match(p)
+        if m is None:
+            return frozenset()
+        negated.add(m.group(1))
+    return frozenset(negated)
+
+
+def _iter_marks(obj):
+    marks = getattr(obj, "pytestmark", ())
+    if not marks:
+        return ()
+    if isinstance(marks, (list, tuple)):
+        return marks
+    return (marks,)
+
+
+def _static_parametrize_deselect_count(collector, obj, negated_marks: frozenset) -> int:
+    """Return the exact item count (>= 16) when `obj` is guaranteed deselected by `-m`
+    and uses only plain sized `parametrize` containers, or 0 to fall back to pytest."""
+    if not negated_marks or isinstance(obj, type) or not callable(obj):
+        return 0
+    mod = getattr(collector, "module", None)
+    cls_obj = getattr(collector, "obj", None) if type(collector).__name__ == "Class" else None
+    if hasattr(mod, "pytest_generate_tests") or (
+        cls_obj is not None and hasattr(cls_obj, "pytest_generate_tests")
+    ):
+        return 0
+    # Class/module-level parametrize needs normal pytest collection.
+    for owner in (mod, cls_obj):
+        if owner is None:
+            continue
+        for mk in _iter_marks(owner):
+            if getattr(mk, "name", None) == "parametrize":
+                return 0
+    fn_marks = _iter_marks(obj)
+    if not fn_marks:
+        return 0
+    matched = False
+    param_count = 1
+    for owner in (mod, cls_obj, obj):
+        if owner is None:
+            continue
+        for mk in _iter_marks(owner):
+            mname = getattr(mk, "name", None)
+            if mname in negated_marks:
+                matched = True
+            elif owner is obj and mname == "parametrize":
+                args = getattr(mk, "args", ())
+                kwargs = getattr(mk, "kwargs", {})
+                if len(args) >= 2:
+                    argvalues = args[1]
+                elif "argvalues" in kwargs:
+                    argvalues = kwargs["argvalues"]
+                else:
+                    return 0
+                if not isinstance(argvalues, (list, tuple, range, set, frozenset, dict)):
+                    return 0
+                n = len(argvalues)
+                if n == 0:
+                    return 0
+                param_count *= n
+    if not matched or param_count < 16:
+        return 0
+    return param_count
 
 
 def _rebind_closed_log_handlers(fallback_err) -> None:
@@ -52,7 +148,7 @@ def _load_explicit_targets() -> set:
     return {_path_key(v) for v in values if isinstance(v, str)}
 
 
-def _filter_ignored_args(session, explicit_files) -> None:
+def _filter_ignored_args_list(session, raw_args, explicit_files) -> list:
     # Fast-pytest invokes pytest with individual discovered files, which makes them
     # initial paths and bypasses pytest_ignore_collect for directory-root discovery.
     # Filter those discovered paths as pytest would, but never filter targets that the
@@ -60,27 +156,26 @@ def _filter_ignored_args(session, explicit_files) -> None:
     # a hook would ignore them.
     config = getattr(session, "config", None)
     if config is None:
-        return
+        return list(raw_args)
     try:
         if config.getoption("pyargs", False):
-            return
+            return list(raw_args)
     except Exception:
         pass
-    args = getattr(config, "args", None)
-    if not args:
-        return
+    if not raw_args:
+        return []
     rootpath = getattr(config, "rootpath", None)
     inv_params = getattr(config, "invocation_params", None)
     inv_dir = getattr(inv_params, "dir", None) if inv_params is not None else None
     if rootpath is None or inv_dir is None:
-        return
+        return list(raw_args)
 
     root = os.path.abspath(str(rootpath))
     base_dir = os.path.abspath(str(inv_dir))
     ignore_cache = {}
     kept = []
 
-    for arg in args:
+    for arg in raw_args:
         raw_path = arg.split("::", 1)[0]
         cand = os.path.join(base_dir, raw_path)
         if not os.path.exists(cand):
@@ -126,20 +221,210 @@ def _filter_ignored_args(session, explicit_files) -> None:
         if not ignored:
             kept.append(arg)
 
+    return kept
+
+
+def _filter_ignored_args(session, explicit_files) -> None:
+    config = getattr(session, "config", None)
+    if config is None:
+        return
+    args = getattr(config, "args", None)
+    if not args:
+        return
+    kept = _filter_ignored_args_list(session, args, explicit_files)
     if len(kept) != len(args):
         config.args[:] = kept
 
 
+def _rebind_dir_fixtures(collector, seen_dirs: dict) -> None:
+    # pytest 9 keys FixtureManager maps by Directory object identity rather than nodeid.
+    # When perform_collect() runs again in a streaming session it creates fresh Directory
+    # nodes while conftest modules stay cached in pluginmanager, so transfer registered
+    # fixture definitions and autouse lists from the previous Directory instance.
+    session = getattr(collector, "session", None)
+    fm = getattr(session, "_fixturemanager", None) if session is not None else None
+    if fm is None:
+        return
+    n2f = getattr(fm, "_arg2node2fixturedefs", None)
+    autouse = getattr(fm, "_node_autousenames", None)
+    if n2f is None and autouse is None:
+        return
+    path = getattr(collector, "path", None)
+    if path is None:
+        return
+    prev = seen_dirs.get(path)
+    if prev is None:
+        seen_dirs[path] = collector
+        return
+    if prev is collector:
+        return
+    if n2f is not None:
+        for dmap in n2f.values():
+            if prev in dmap:
+                old_defs = dmap.pop(prev)
+                if collector in dmap:
+                    existing = dmap[collector]
+                    for fdef in old_defs:
+                        if fdef not in existing:
+                            existing.append(fdef)
+                else:
+                    dmap[collector] = old_defs
+    if autouse is not None and prev in autouse:
+        old_auto = autouse.pop(prev)
+        if collector in autouse:
+            existing_auto = autouse[collector]
+            for name in old_auto:
+                if name not in existing_auto:
+                    existing_auto.append(name)
+        else:
+            autouse[collector] = old_auto
+    seen_dirs[path] = collector
+
+
+def _flush_streams(persistent_out, persistent_err) -> None:
+    for stream in (sys.stdout, sys.stderr, persistent_out, persistent_err):
+        try:
+            stream.flush()
+        except Exception:
+            pass
+
+
+def _stat_fd_size(fd: int) -> int:
+    try:
+        return os.lseek(fd, 0, os.SEEK_END)
+    except OSError:
+        return -1
+
+
+class _StreamController:
+    def __init__(
+        self,
+        pytest_mod,
+        proto_in,
+        proto_out,
+        initial_cwd: str,
+        devnull_fd: int,
+        saved_stderr_fd: int,
+        persistent_out,
+        persistent_err,
+        out_path: str,
+        err_path: str,
+        cached_out_path,
+        cached_out_fd: int,
+        cached_err_path,
+        cached_err_fd: int,
+        batch_t0: float,
+    ) -> None:
+        self.pytest_mod = pytest_mod
+        self.proto_in = proto_in
+        self.proto_out = proto_out
+        self.initial_cwd = initial_cwd
+        self.devnull_fd = devnull_fd
+        self.saved_stderr_fd = saved_stderr_fd
+        self.persistent_out = persistent_out
+        self.persistent_err = persistent_err
+        self.out_path = out_path
+        self.err_path = err_path
+        self.cached_out_path = cached_out_path
+        self.cached_out_fd = cached_out_fd
+        self.cached_err_path = cached_err_path
+        self.cached_err_fd = cached_err_fd
+        self.batch_t0 = batch_t0
+        self.seen_dirs = {}
+        self.emitted_initial_done = False
+        self.skip_initial_collect = False
+        self.end_cmd = ""
+        self.total_collected = 0
+        self.should_exit_loop = False
+
+    def activate_outputs(self, out_path: str, err_path: str) -> None:
+        self.out_path = out_path
+        self.err_path = err_path
+        if self.persistent_out.closed:
+            self.persistent_out = open(
+                1, "w", encoding="utf-8", errors="replace", newline="\n", closefd=False
+            )
+        if self.persistent_err.closed:
+            self.persistent_err = open(
+                2, "w", encoding="utf-8", errors="replace", newline="\n", closefd=False
+            )
+        self.cached_out_path, self.cached_out_fd = _open_or_reset_fd(
+            out_path, self.cached_out_path, self.cached_out_fd
+        )
+        self.cached_err_path, self.cached_err_fd = _open_or_reset_fd(
+            err_path, self.cached_err_path, self.cached_err_fd
+        )
+        os.dup2(self.cached_out_fd, 1)
+        os.dup2(self.cached_err_fd, 2)
+        sys.stdout = self.persistent_out
+        sys.__stdout__ = self.persistent_out
+        sys.stderr = self.persistent_err
+        sys.__stderr__ = self.persistent_err
+
+    def deactivate_outputs(self):
+        _flush_streams(self.persistent_out, self.persistent_err)
+        os.dup2(self.devnull_fd, 1)
+        os.dup2(self.saved_stderr_fd, 2)
+        sys.stdout = self.persistent_out
+        sys.__stdout__ = self.persistent_out
+        sys.stderr = self.persistent_err
+        sys.__stderr__ = self.persistent_err
+        _rebind_closed_log_handlers(self.persistent_err)
+        return _stat_fd_size(self.cached_out_fd), _stat_fd_size(self.cached_err_fd)
+
+    def emit_done(self, exit_code: int, plugin) -> None:
+        self.emitted_initial_done = True
+        out_bytes, err_bytes = self.deactivate_outputs()
+        elapsed = time.monotonic() - self.batch_t0
+        if plugin is not None and plugin.entered:
+            payload = json.dumps(
+                plugin.to_payload(),
+                separators=(",", ":"),
+                ensure_ascii=False,
+            )
+            self.proto_out.write(
+                f"DONE {exit_code} {elapsed:.6f} {out_bytes} {err_bytes} {payload}\n"
+            )
+        else:
+            self.proto_out.write(
+                f"DONE {exit_code} {elapsed:.6f} {out_bytes} {err_bytes}\n"
+            )
+        self.proto_out.flush()
+
+    def emit_session_done(self, exit_code: int) -> None:
+        out_bytes, err_bytes = self.deactivate_outputs()
+        self.proto_out.write(f"SESSION_DONE {exit_code} {out_bytes} {err_bytes}\n")
+        self.proto_out.flush()
+
+    def read_next_command(self):
+        for raw_line in self.proto_in:
+            line = raw_line.strip()
+            if not line:
+                continue
+            return json.loads(line)
+        return None
+
+
 class _TimingPlugin:
-    def __init__(self, record_timings: bool, progress_out=None, explicit_files=None) -> None:
+    def __init__(
+        self,
+        record_timings: bool,
+        progress_out=None,
+        explicit_files=None,
+        stream=None,
+    ) -> None:
         self.entered = False
         self.record_timings = record_timings
         self._progress_out = progress_out
         self._explicit_files = explicit_files or set()
+        self._stream = stream
         self._last_progress_ts = 0.0
         self._invocation_dir = os.getcwd()
         self._rootdir = None
         self._file_key_cache = {}
+        self._init_batch_state()
+
+    def _init_batch_state(self) -> None:
         self.counts = {
             "passed": 0,
             "failed": 0,
@@ -153,6 +438,7 @@ class _TimingPlugin:
         }
         self.file_durations = {}
         self.test_durations = {}
+        self._param_by_base = {}
         self._collect_start = None
         self.collection_secs = 0.0
         self._mod_collect_t0 = {}
@@ -163,7 +449,18 @@ class _TimingPlugin:
         self._total_item_gen_secs = 0.0
         self._last_mod_collect_end = None
         self._last_nodeid = None
-        self._last_split = ("", None)
+        self._last_split = ("", None, None)
+        self._collect_failed = False
+        self._collectonly = False
+        self._negated_marks = frozenset()
+
+    def _reset_batch_state(self, record_timings: bool) -> None:
+        self.record_timings = record_timings
+        saved_collectonly = getattr(self, "_collectonly", False)
+        saved_negated = getattr(self, "_negated_marks", frozenset())
+        self._init_batch_state()
+        self._collectonly = saved_collectonly
+        self._negated_marks = saved_negated
 
     def pytest_configure(self, config) -> None:
         self.entered = True
@@ -174,6 +471,21 @@ class _TimingPlugin:
         rootpath = getattr(config, "rootpath", None)
         if rootpath is not None:
             self._rootdir = os.path.abspath(str(rootpath))
+        opt = getattr(config, "option", None)
+        self._collectonly = bool(getattr(opt, "collectonly", False)) if opt is not None else False
+        markexpr = (getattr(opt, "markexpr", "") or "") if opt is not None else ""
+        self._negated_marks = (
+            frozenset() if self._collectonly else _parse_negated_markexpr(markexpr)
+        )
+        if self._negated_marks and opt is not None and getattr(opt, "strict_markers", False):
+            # Let pytest validate unknown markers via normal collection.
+            registered = set()
+            for line in config.getini("markers") or ():
+                mname = str(line).split(":", 1)[0].split("(", 1)[0].strip()
+                if mname:
+                    registered.add(mname)
+            if not self._negated_marks.issubset(registered):
+                self._negated_marks = frozenset()
 
     def _normalize_file_key(self, raw_file: str) -> str:
         cached = self._file_key_cache.get(raw_file)
@@ -209,16 +521,146 @@ class _TimingPlugin:
         raw_file, sep, rest = nodeid.partition("::")
         norm_file = self._normalize_file_key(raw_file)
         if not sep:
-            return norm_file, None
-        base = rest.split("[", 1)[0].strip()
+            return norm_file, None, None
+        bracket_idx = rest.find("[")
+        if bracket_idx >= 0:
+            base = rest[:bracket_idx].strip()
+            if not base:
+                return norm_file, None, None
+            return norm_file, f"{norm_file}::{base}", f"{norm_file}::{rest}"
+        base = rest.strip()
         if not base:
-            return norm_file, None
-        return norm_file, f"{norm_file}::{base}"
+            return norm_file, None, None
+        return norm_file, f"{norm_file}::{base}", None
 
     def pytest_sessionstart(self, session) -> None:
         self.entered = True
         _filter_ignored_args(session, self._explicit_files)
+        if self._stream is not None:
+            cfg = getattr(session, "config", None)
+            if cfg is not None and not getattr(cfg, "args", None):
+                self._stream.skip_initial_collect = True
         self._collect_start = time.monotonic()
+
+    def pytest_collection(self, session):
+        if self._stream is not None and self._stream.skip_initial_collect:
+            session.items = []
+            session.testscollected = 0
+            return True
+        return None
+
+    def pytest_runtestloop(self, session):
+        stream = self._stream
+        if stream is None:
+            return None
+        if getattr(session.config.option, "collectonly", False):
+            return None
+
+        prev_testsfailed = getattr(session, "testsfailed", 0)
+        batch_collected = len(session.items)
+        batch_error_code = None
+
+        while True:
+            cont_on_err = bool(
+                getattr(session.config.option, "continue_on_collection_errors", False)
+            )
+            if self._collect_failed and not cont_on_err:
+                batch_error_code = 2
+            elif getattr(session, "testsfailed", 0) > prev_testsfailed and not cont_on_err and batch_collected == 0:
+                batch_error_code = 2
+            else:
+                try:
+                    items = session.items
+                    last_idx = len(items) - 1
+                    for i, item in enumerate(items):
+                        nextitem = items[i + 1] if i < last_idx else None
+                        item.config.hook.pytest_runtest_protocol(
+                            item=item, nextitem=nextitem
+                        )
+                        if session.shouldfail or session.shouldstop:
+                            break
+                except (KeyboardInterrupt, SystemExit):
+                    batch_error_code = 2
+                except BaseException as exc:
+                    stream.persistent_err.write(
+                        f"fast-pytest worker exception: {exc!r}\n"
+                    )
+                    batch_error_code = 1
+
+            stream.total_collected += batch_collected
+            batch_failed_delta = getattr(session, "testsfailed", 0) - prev_testsfailed
+            if batch_error_code is not None:
+                exit_code = batch_error_code
+            elif (
+                batch_failed_delta > 0
+                or self.counts["failed"] > 0
+                or self.counts["errors"] > 0
+                or bool(session.shouldfail)
+                or bool(session.shouldstop)
+            ):
+                exit_code = 1
+            elif batch_collected == 0:
+                exit_code = 5
+            else:
+                exit_code = 0
+
+            stream.emit_done(exit_code, self)
+
+            req = stream.read_next_command()
+            if req is None:
+                stream.end_cmd = "eof"
+                stream.should_exit_loop = True
+                break
+            cmd = req.get("cmd")
+            if cmd == "shutdown" or cmd == "finish":
+                stream.end_cmd = cmd
+                stream.should_exit_loop = True
+                break
+            if cmd != "run_batch":
+                continue
+
+            env_overrides = req.get("env")
+            if isinstance(env_overrides, dict):
+                for env_key, env_val in env_overrides.items():
+                    os.environ[str(env_key)] = str(env_val)
+            os.chdir(stream.initial_cwd)
+            out_path = req["out_path"]
+            err_path = req["err_path"]
+            stream.activate_outputs(out_path, err_path)
+            stream.batch_t0 = time.monotonic()
+            self._reset_batch_state(bool(req.get("record_timings", True)))
+            session.shouldfail = False
+            session.shouldstop = False
+            prev_testsfailed = getattr(session, "testsfailed", 0)
+            batch_error_code = None
+            batch_collected = 0
+
+            raw_args = req.get("args") or []
+            filtered_args = _filter_ignored_args_list(
+                session, raw_args, self._explicit_files
+            )
+            session.items = []
+            self._collect_start = time.monotonic()
+            if filtered_args:
+                try:
+                    session.perform_collect(args=filtered_args)
+                    batch_collected = len(session.items)
+                except stream.pytest_mod.UsageError as exc:
+                    stream.persistent_err.write(f"ERROR: {exc}\n")
+                    batch_error_code = 4
+                except (KeyboardInterrupt, SystemExit):
+                    batch_error_code = 2
+                except BaseException as exc:
+                    stream.persistent_err.write(
+                        f"fast-pytest collection exception: {exc!r}\n"
+                    )
+                    batch_error_code = 2
+            else:
+                self._collect_start = None
+
+        session.testscollected = stream.total_collected
+        stream.activate_outputs(stream.out_path, stream.err_path)
+        return True
 
     def pytest_make_collect_report(self, collector):
         is_mod = type(collector).__name__ == "Module"
@@ -242,12 +684,24 @@ class _TimingPlugin:
                         self._mod_item_gen_secs.get(file_key, 0.0) + item_gen
                     )
             self._last_mod_collect_end = t1
+        elif self._stream is not None and isinstance(
+            collector, self._stream.pytest_mod.Directory
+        ):
+            _rebind_dir_fixtures(collector, self._stream.seen_dirs)
 
-    def pytest_pycollect_makeitem(self, collector, name, obj) -> None:
+    def pytest_pycollect_makeitem(self, collector, name, obj):
         if type(collector).__name__ == "Module":
             nid = collector.nodeid
             if nid not in self._mod_first_item_ts:
                 self._mod_first_item_ts[nid] = time.monotonic()
+        if self._negated_marks and name.startswith("test"):
+            skipped_count = _static_parametrize_deselect_count(
+                collector, obj, self._negated_marks
+            )
+            if skipped_count > 0:
+                self.counts["deselected"] += skipped_count
+                return []
+        return None
 
     def pytest_collection_modifyitems(self, session, config, items) -> None:
         if self.record_timings and len(items) > 200:
@@ -291,6 +745,7 @@ class _TimingPlugin:
     def pytest_collectreport(self, report) -> None:
         if getattr(report, "failed", False):
             self.counts["errors"] += 1
+            self._collect_failed = True
 
     def pytest_deselected(self, items) -> None:
         self.counts["deselected"] += len(items)
@@ -310,15 +765,21 @@ class _TimingPlugin:
             if dur >= 0.0 and dur == dur and dur != float("inf"):
                 nodeid = getattr(report, "nodeid", "")
                 if nodeid == self._last_nodeid:
-                    file_key, base_node = self._last_split
+                    file_key, base_node, param_node = self._last_split
                 else:
-                    file_key, base_node = self._split_report_nodeid(nodeid)
+                    file_key, base_node, param_node = self._split_report_nodeid(nodeid)
                     self._last_nodeid = nodeid
-                    self._last_split = (file_key, base_node)
+                    self._last_split = (file_key, base_node, param_node)
                 if file_key:
                     self.file_durations[file_key] = self.file_durations.get(file_key, 0.0) + dur
                 if base_node:
                     self.test_durations[base_node] = self.test_durations.get(base_node, 0.0) + dur
+                    if param_node is not None:
+                        bucket = self._param_by_base.get(base_node)
+                        if bucket is None:
+                            bucket = {}
+                            self._param_by_base[base_node] = bucket
+                        bucket[param_node] = bucket.get(param_node, 0.0) + dur
 
         if when == "call":
             if outcome == "rerun":
@@ -368,12 +829,23 @@ class _TimingPlugin:
             self._collect_start = None
 
     def to_payload(self) -> dict:
-        return {
+        slow_params = {}
+        if self._param_by_base:
+            for base_node, instances in self._param_by_base.items():
+                if len(instances) < 2:
+                    continue
+                total_dur = self.test_durations.get(base_node, 0.0)
+                if total_dur >= 0.50 or (total_dur >= 0.20 and max(instances.values()) >= 0.05):
+                    slow_params.update(instances)
+        payload = {
             "c": self.counts,
             "f": self.file_durations,
             "t": self.test_durations,
             "collect": round(self.collection_secs, 6),
         }
+        if slow_params:
+            payload["p"] = slow_params
+        return payload
 
 
 _HOOKS_DECORATED = False
@@ -394,6 +866,12 @@ def _ensure_plugin_hooks(pytest_mod) -> None:
         _TimingPlugin.pytest_collection_modifyitems = hookimpl(tryfirst=True)(
             _TimingPlugin.pytest_collection_modifyitems
         )
+        _TimingPlugin.pytest_collection = hookimpl(tryfirst=True)(
+            _TimingPlugin.pytest_collection
+        )
+        _TimingPlugin.pytest_runtestloop = hookimpl(tryfirst=True)(
+            _TimingPlugin.pytest_runtestloop
+        )
     _HOOKS_DECORATED = True
 
 
@@ -404,12 +882,14 @@ def _invoke_pytest(
     err_stream=None,
     progress_out=None,
     explicit_files=None,
+    stream=None,
 ):
     _ensure_plugin_hooks(pytest_mod)
     plugin = _TimingPlugin(
         record_timings=record_timings,
         progress_out=progress_out,
         explicit_files=explicit_files,
+        stream=stream,
     )
     plugin_used = True
     exit_code = 1
@@ -504,7 +984,11 @@ def _main() -> None:
             cmd = req.get("cmd")
             if cmd == "shutdown":
                 break
-            if cmd != "run":
+            if cmd == "finish":
+                proto_out.write("SESSION_DONE 0 0 0\n")
+                proto_out.flush()
+                break
+            if cmd not in ("run", "stream_start", "run_batch"):
                 continue
 
             args = req["args"]
@@ -521,6 +1005,51 @@ def _main() -> None:
                     os.environ[str(env_key)] = str(env_val)
 
             os.chdir(initial_cwd)
+
+            if cmd == "stream_start":
+                stream = _StreamController(
+                    pytest_mod=pytest,
+                    proto_in=proto_in,
+                    proto_out=proto_out,
+                    initial_cwd=initial_cwd,
+                    devnull_fd=devnull_fd,
+                    saved_stderr_fd=saved_stderr_fd,
+                    persistent_out=persistent_out,
+                    persistent_err=persistent_err,
+                    out_path=out_path,
+                    err_path=err_path,
+                    cached_out_path=cached_out_path,
+                    cached_out_fd=cached_out_fd,
+                    cached_err_path=cached_err_path,
+                    cached_err_fd=cached_err_fd,
+                    batch_t0=time.monotonic(),
+                )
+                exit_code = 1
+                active_plugin = None
+                try:
+                    stream.activate_outputs(out_path, err_path)
+                    exit_code, active_plugin = _invoke_pytest(
+                        pytest,
+                        args,
+                        record_timings,
+                        err_stream=stream.persistent_err,
+                        progress_out=proto_out,
+                        explicit_files=explicit_files,
+                        stream=stream,
+                    )
+                finally:
+                    cached_out_path = stream.cached_out_path
+                    cached_out_fd = stream.cached_out_fd
+                    cached_err_path = stream.cached_err_path
+                    cached_err_fd = stream.cached_err_fd
+                    persistent_out = stream.persistent_out
+                    persistent_err = stream.persistent_err
+                if not stream.emitted_initial_done:
+                    stream.emit_done(exit_code, active_plugin)
+                if stream.end_cmd in ("shutdown", "finish", "eof"):
+                    stream.emit_session_done(exit_code)
+                    break
+                continue
 
             if persistent_out.closed:
                 persistent_out = open(

@@ -6,6 +6,7 @@ mod gui;
 mod imports;
 mod json;
 mod planner;
+mod pool_daemon;
 mod process;
 mod progress;
 mod pytest_config;
@@ -21,8 +22,9 @@ use std::time::Instant;
 
 use cache::{
     config_addopts_fingerprint, has_non_cacheable_config_flags, has_partial_run_flags, load_cache,
-    merge_run_timings, save_cache, set_cache_config_addopts_fp, sync_cache_config_addopts,
-    update_import_costs, update_startup_overhead, update_worker_startup,
+    merge_param_timings, merge_run_timings, save_cache, set_cache_config_addopts_fp,
+    sync_cache_config_addopts, target_file_key, update_import_costs, update_startup_overhead,
+    update_worker_startup,
 };
 use changed::{discover_changed_tests, ChangedDiscoveryOptions};
 use cli::{
@@ -71,9 +73,29 @@ fn empty_discovery_exit_code(changed_mode: bool) -> ExitCode {
 }
 
 fn run() -> Result<ExitCode, String> {
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    if raw_args.first().map(String::as_str) == Some(pool_daemon::INTERNAL_POOL_FLAG) {
+        pool_daemon::run_pool_daemon(&raw_args[1..])?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
     let Some(opts) = parse_args()? else {
         return Ok(ExitCode::SUCCESS);
     };
+    if opts.pool_stop {
+        let cmd = opts
+            .pytest_cmd
+            .clone()
+            .unwrap_or_else(|| detect_pytest_cmd(&opts.root));
+        if let Some(py_cmd) = worker::resolve_python_worker_cmd(&cmd) {
+            if pool_daemon::stop_pool(&opts.root, &py_cmd) {
+                println!("fast-pytest: stopped standby pool.");
+            } else {
+                println!("fast-pytest: no standby pool running for this project.");
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
 
     let plan_start = Instant::now();
     let pytest_overrides = PytestOverrides::from_cli_args(&opts.extra_pytest_args);
@@ -146,6 +168,7 @@ fn run() -> Result<ExitCode, String> {
         cores,
         cfg!(windows),
         opts.split_options,
+        Some(&opts.root),
     );
     let plan_ms = plan_start.elapsed().as_secs_f64() * 1000.0;
     let scheduler_selection = resolve_scheduler_mode(
@@ -325,6 +348,7 @@ fn run() -> Result<ExitCode, String> {
         explicit_files,
         pytest_addopts_env,
         threads_per_worker: opts.threads_per_worker,
+        use_pool: opts.use_pool,
     };
 
     let verbose = opts.verbose;
@@ -349,6 +373,7 @@ fn run() -> Result<ExitCode, String> {
     if record_timings
         && (!summary.updated_timings.is_empty()
             || !summary.updated_test_timings.is_empty()
+            || !summary.updated_param_timings.is_empty()
             || !summary.worker_startups.is_empty()
             || !summary.startup_overheads.is_empty()
             || !summary.collection_samples.is_empty())
@@ -358,6 +383,25 @@ fn run() -> Result<ExitCode, String> {
             &summary.updated_timings,
             &summary.updated_test_timings,
         );
+        let updated_file_keys: std::collections::HashSet<&str> = summary
+            .updated_test_timings
+            .keys()
+            .map(|k| target_file_key(k))
+            .chain(
+                summary
+                    .updated_param_timings
+                    .keys()
+                    .map(|k| target_file_key(k)),
+            )
+            .collect();
+        if !summary.updated_param_timings.is_empty() || !updated_file_keys.is_empty() {
+            merge_param_timings(
+                &mut timing_cache,
+                &opts.root,
+                &updated_file_keys,
+                &summary.updated_param_timings,
+            );
+        }
         update_worker_startup(&mut timing_cache, &summary.worker_startups);
         update_startup_overhead(&mut timing_cache, &summary.startup_overheads);
         update_import_costs(&mut timing_cache, &summary.collection_samples);

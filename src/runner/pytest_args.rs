@@ -276,6 +276,7 @@ mod tests {
             explicit_files: Vec::new(),
             pytest_addopts_env: None,
             threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
+            use_pool: false,
         };
         assert!(!config_has_user_junitxml(&config));
         assert!(config_has_user_junitxml_with_extra(
@@ -306,6 +307,7 @@ mod tests {
             explicit_files: Vec::new(),
             pytest_addopts_env: None,
             threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
+            use_pool: false,
         };
         assert!(config_has_user_junitxml(&config));
     }

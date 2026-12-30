@@ -361,9 +361,8 @@ def main() -> None:
         ):
             assert key in timings, f"missing {key} in cache: {timings}"
         assert timings["__meta__/worker_startup_secs"] > 0
-        # Cold homogeneous auto runs static shards (retaining one warm worker for the
-        # serial lane), so both worker_startup_secs and static shard overhead are recorded.
-        assert timings.get("__meta__/startup_overhead_secs", 0) > 0, timings
+        # Cold auto now uses single-session streaming dynamic workers, so
+        # worker_startup_secs is recorded (static shard overhead is covered under --static).
 
         # Auto-tuned --dry-run on this tiny suite should select 1 worker and explain why,
         # while explicit -j 2 should report explicit override.
@@ -3158,9 +3157,9 @@ def run_coverage_semantics_regressions(
     write_file(
         dyn_repo / "conftest.py",
         "import os\n\n\n"
-        "def pytest_sessionfinish(session, exitstatus):\n"
+        "def pytest_collection_finish(session):\n"
         "    with open('batch-pids.log', 'a', encoding='utf-8') as fh:\n"
-        "        fh.write(f'{os.getpid()} {len(session.config.args)}\\n')\n",
+        "        fh.write(f'{os.getpid()} {len(session.items)}\\n')\n",
     )
     timing_cache = {}
     for idx in range(12):

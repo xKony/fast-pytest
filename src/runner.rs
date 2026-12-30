@@ -187,6 +187,8 @@ pub struct RunConfig {
     pub pytest_addopts_env: Option<String>,
     /// Policy for capping native thread-pool env vars on concurrent worker processes (#76).
     pub threads_per_worker: ThreadsPerWorker,
+    /// Acquire pristine pre-warmed Python workers from the local standby pool when available.
+    pub use_pool: bool,
 }
 
 /// Returns true if pytest arguments passed by `config` (forwarded args or embedded
@@ -225,6 +227,7 @@ pub struct ShardResult {
     pub incomplete_timings: bool,
     pub file_durations: BTreeMap<String, f64>,
     pub test_durations: BTreeMap<String, f64>,
+    pub param_durations: BTreeMap<String, f64>,
     /// Dynamic worker spawn + `import pytest` startup times (seconds, up to `READY`).
     pub worker_startups: Vec<f64>,
     /// Static shard non-test overhead times (seconds, `chunk_elapsed - testcase_sum`).
@@ -243,6 +246,7 @@ pub struct RunSummary {
     pub counts: TestCounts,
     pub updated_timings: TimingCache,
     pub updated_test_timings: TimingCache,
+    pub updated_param_timings: TimingCache,
     /// Dynamic worker spawn + `import pytest` startup samples (seconds).
     pub worker_startups: Vec<f64>,
     /// Static shard non-test overhead samples (seconds).
