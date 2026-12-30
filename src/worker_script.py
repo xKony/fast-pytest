@@ -6,6 +6,143 @@ import sys
 import time
 
 
+_VALUE_FLAGS = frozenset({
+    "-k",
+    "-m",
+    "-o",
+    "-c",
+    "-p",
+    "-W",
+    "--rootdir",
+    "--confcutdir",
+    "--junitxml",
+    "--override-ini",
+    "--color",
+    "--tb",
+    "--maxfail",
+    "--basetemp",
+    "--cov",
+    "--cov-report",
+    "--cov-config",
+    "--cov-fail-under",
+    "--ignore",
+    "--ignore-glob",
+    "--deselect",
+    "--import-mode",
+    "--asyncio-mode",
+    "--log-level",
+    "--log-format",
+    "--log-date-format",
+    "--log-cli-level",
+})
+
+
+def _norm_target_key(target: str) -> str:
+    norm = target.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def _collapse_nodeid_args(args):
+    """Collapse 2+ explicit `file.py::...` nodeids from the same file into one file arg
+    plus an O(1) collection filter so pytest collects and imports each file once instead
+    of re-resolving the same module N times."""
+    if not args:
+        return args, None
+    whole_files = set()
+    nodeid_groups = {}
+    target_indices = []
+    skip_next = False
+    after_double_dash = False
+    for idx, arg in enumerate(args):
+        if skip_next:
+            skip_next = False
+            continue
+        if not after_double_dash and arg == "--":
+            after_double_dash = True
+            continue
+        if not after_double_dash and arg.startswith("-"):
+            if "=" not in arg and arg in _VALUE_FLAGS:
+                skip_next = True
+            continue
+        if "::" in arg:
+            file_part = arg.split("::", 1)[0]
+            if file_part.endswith(".py"):
+                fkey = _norm_target_key(file_part)
+                nodeid_groups.setdefault(fkey, []).append((idx, arg, _norm_target_key(arg)))
+                target_indices.append((idx, fkey))
+        elif arg.endswith(".py"):
+            whole_files.add(_norm_target_key(arg))
+
+    collapsible = {
+        fkey
+        for fkey, entries in nodeid_groups.items()
+        if len(entries) >= 2 and fkey not in whole_files
+    }
+    if not collapsible:
+        return args, None
+
+    exact_nodeids = set()
+    base_nodeids = set()
+    for fkey in collapsible:
+        for _, _, nkey in nodeid_groups[fkey]:
+            exact_nodeids.add(nkey)
+            if "[" not in nkey:
+                base_nodeids.add(nkey)
+
+    emitted_files = set()
+    new_args = []
+    idx_to_fkey = dict(target_indices)
+    for idx, arg in enumerate(args):
+        fkey = idx_to_fkey.get(idx)
+        if fkey in collapsible:
+            if fkey not in emitted_files:
+                emitted_files.add(fkey)
+                new_args.append(arg.split("::", 1)[0])
+        else:
+            new_args.append(arg)
+
+    # Files NOT collapsed (either whole_files or single explicit nodeid args) pass through.
+    passthrough_files = set(whole_files)
+    passthrough_exact = set()
+    passthrough_base = set()
+    for fkey, entries in nodeid_groups.items():
+        if fkey not in collapsible:
+            for _, _, nkey in entries:
+                passthrough_exact.add(nkey)
+                if "[" not in nkey:
+                    passthrough_base.add(nkey)
+
+    exact_nodeids |= passthrough_exact
+    base_nodeids |= passthrough_base
+    return new_args, (passthrough_files, exact_nodeids, base_nodeids)
+
+
+def _item_matches_nodeid_filter(nodeid: str, nodeid_filter) -> bool:
+    whole_files, exact_nodeids, base_nodeids = nodeid_filter
+    nkey = _norm_target_key(nodeid)
+    if nkey in exact_nodeids:
+        return True
+    file_key, sep, rest = nkey.partition("::")
+    if file_key in whole_files:
+        return True
+    if not sep:
+        return False
+    base = nkey.split("[", 1)[0]
+    if base in base_nodeids:
+        return True
+    # Match class/nested-class targets like `file.py::TestCls`.
+    prefix = base
+    while "::" in prefix:
+        prefix = prefix.rsplit("::", 1)[0]
+        if prefix == file_key:
+            break
+        if prefix in base_nodeids:
+            return True
+    return False
+
+
 _NEGATED_MARK_RE = re.compile(r"^\s*not\s+([A-Za-z_][A-Za-z0-9_]*)\s*$")
 
 
@@ -453,6 +590,7 @@ class _TimingPlugin:
         self._collect_failed = False
         self._collectonly = False
         self._negated_marks = frozenset()
+        self._shard_nodeid_filter = None
 
     def _reset_batch_state(self, record_timings: bool) -> None:
         self.record_timings = record_timings
@@ -461,6 +599,7 @@ class _TimingPlugin:
         self._init_batch_state()
         self._collectonly = saved_collectonly
         self._negated_marks = saved_negated
+        self._shard_nodeid_filter = None
 
     def pytest_configure(self, config) -> None:
         self.entered = True
@@ -639,11 +778,13 @@ class _TimingPlugin:
             filtered_args = _filter_ignored_args_list(
                 session, raw_args, self._explicit_files
             )
+            collect_args, nodeid_filter = _collapse_nodeid_args(filtered_args)
+            self._shard_nodeid_filter = nodeid_filter
             session.items = []
             self._collect_start = time.monotonic()
-            if filtered_args:
+            if collect_args:
                 try:
-                    session.perform_collect(args=filtered_args)
+                    session.perform_collect(args=collect_args)
                     batch_collected = len(session.items)
                 except stream.pytest_mod.UsageError as exc:
                     stream.persistent_err.write(f"ERROR: {exc}\n")
@@ -655,7 +796,10 @@ class _TimingPlugin:
                         f"fast-pytest collection exception: {exc!r}\n"
                     )
                     batch_error_code = 2
+                finally:
+                    self._shard_nodeid_filter = None
             else:
+                self._shard_nodeid_filter = None
                 self._collect_start = None
 
         session.testscollected = stream.total_collected
@@ -704,6 +848,9 @@ class _TimingPlugin:
         return None
 
     def pytest_collection_modifyitems(self, session, config, items) -> None:
+        if self._shard_nodeid_filter is not None:
+            filt = self._shard_nodeid_filter
+            items[:] = [it for it in items if _item_matches_nodeid_filter(it.nodeid, filt)]
         if self.record_timings and len(items) > 200:
             counts = self._mod_item_counts
             for item in items:
@@ -885,17 +1032,22 @@ def _invoke_pytest(
     stream=None,
 ):
     _ensure_plugin_hooks(pytest_mod)
+    nodeid_filter = None
+    run_args = args
+    if stream is None and getattr(pytest_mod, "hookimpl", None) is not None:
+        run_args, nodeid_filter = _collapse_nodeid_args(args)
     plugin = _TimingPlugin(
         record_timings=record_timings,
         progress_out=progress_out,
         explicit_files=explicit_files,
         stream=stream,
     )
+    plugin._shard_nodeid_filter = nodeid_filter
     plugin_used = True
     exit_code = 1
     try:
         try:
-            rc = pytest_mod.main(args, plugins=[plugin])
+            rc = pytest_mod.main(run_args, plugins=[plugin])
         except TypeError as exc:
             if not plugin.entered and "plugins" in str(exc):
                 plugin_used = False
