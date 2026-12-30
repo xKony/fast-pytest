@@ -406,6 +406,7 @@ impl PoolShared {
             .arg(&self.script_path)
             .current_dir(&self.root)
             .env("PYTHONUTF8", "1")
+            .env("FAST_PYTEST_POOL_STANDBY", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());

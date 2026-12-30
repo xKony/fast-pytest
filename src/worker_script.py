@@ -967,6 +967,55 @@ def _main() -> None:
 
     import pytest
 
+    if os.environ.pop("FAST_PYTEST_POOL_STANDBY", None) == "1":
+        # Standby workers pre-import pytest internals and stdlib modules commonly
+        # loaded during pytest_configure while parked in the background (no user code).
+        for _mod in (
+            "_pytest.config",
+            "_pytest.main",
+            "_pytest.runner",
+            "_pytest.python",
+            "_pytest.fixtures",
+            "_pytest.capture",
+            "_pytest.terminal",
+            "_pytest.assertion.rewrite",
+            "_pytest.junitxml",
+            "_pytest.doctest",
+            "_pytest.monkeypatch",
+            "_pytest.tmpdir",
+            "_pytest.logging",
+            "_pytest.unittest",
+            "_pytest.stepwise",
+            "_pytest.cacheprovider",
+            "_pytest.warnings",
+            "_pytest.recwarn",
+            "_pytest.skipping",
+            "_pytest.mark",
+            "_pytest.nodes",
+            "_pytest.reports",
+            "asyncio",
+            "concurrent.futures",
+            "ctypes",
+            "difflib",
+            "doctest",
+            "cmd",
+            "code",
+            "csv",
+            "json",
+            "xml.etree.ElementTree",
+            "unittest",
+            "ssl",
+            "socket",
+            "pickle",
+            "tempfile",
+            "shutil",
+            "platform",
+        ):
+            try:
+                __import__(_mod)
+            except Exception:
+                pass
+
     proto_out.write("READY\n")
     proto_out.flush()
 
