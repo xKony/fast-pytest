@@ -536,6 +536,7 @@ pub fn discover_changed_tests(opts: &ChangedDiscoveryOptions<'_>) -> Result<Vec<
             test_nodes: item.meta.test_nodes.clone(),
             fixture_groups: item.meta.fixture_groups.clone(),
             split_safe: item.split_safe,
+            parametrize_range_hint: 0,
         }
     });
 

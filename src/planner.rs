@@ -580,11 +580,15 @@ fn estimate_file_duration(test: &TestFile, cache: &TimingCache) -> f64 {
     if let Some(&secs) = cache.get(&test.key) {
         return secs.max(0.05);
     }
-    // Cold-start heuristic: pure-unit files typically complete in tens of milliseconds,
-    // while files with third-party imports tend to have higher startup/test cost.
-    if test.affinity_imports.is_empty() {
-        0.05
+    // Cold-start heuristic anchored on statically discovered test count and literal
+    // `parametrize(..., range(N))` counts so LPT isolates large or collection-heavy
+    // files even when every file shares the same conftest/package imports.
+    let base = if test.affinity_imports.is_empty() {
+        0.01
     } else {
-        0.15 + (test.affinity_imports.len() as f64) * 0.15
-    }
+        0.03
+    };
+    let per_test = (test.test_nodes.len() as f64) * 0.015;
+    let param_overhead = (test.parametrize_range_hint as f64) * 0.0001;
+    (base + per_test + param_overhead).max(0.02)
 }

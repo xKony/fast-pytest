@@ -206,6 +206,7 @@ pub(crate) fn import_idf_weight(doc_freq: usize, total_docs: usize) -> f64 {
 pub(crate) struct ImportTargetExtractor {
     module_path: Option<ModulePath>,
     active_from_base: Option<String>,
+    type_checking_indent: Option<usize>,
     targets: BTreeSet<String>,
 }
 
@@ -214,6 +215,7 @@ impl ImportTargetExtractor {
         Self {
             module_path: ModulePath::from_file_key(importer_file_key),
             active_from_base: None,
+            type_checking_indent: None,
             targets: BTreeSet::new(),
         }
     }
@@ -221,6 +223,20 @@ impl ImportTargetExtractor {
     pub(crate) fn process_line(&mut self, raw_code: &str) {
         let line = raw_code.trim();
         if line.is_empty() {
+            return;
+        }
+        let indent = leading_indent(raw_code);
+        if let Some(tc_indent) = self.type_checking_indent {
+            if indent > tc_indent {
+                return;
+            }
+            self.type_checking_indent = None;
+        }
+        if let Some(inline_body) = strip_type_checking_if(line) {
+            self.active_from_base = None;
+            if inline_body.is_empty() {
+                self.type_checking_indent = Some(indent);
+            }
             return;
         }
         for statement in split_unquoted_semicolons(line) {
@@ -342,6 +358,31 @@ fn resolve_relative_module(pkg_parts: &[String], raw_mod: &str) -> Option<String
         base.extend(remainder.split('.'));
     }
     Some(base.join("."))
+}
+
+fn leading_indent(line: &str) -> usize {
+    let mut width = 0usize;
+    for b in line.bytes() {
+        match b {
+            b' ' => width += 1,
+            b'\t' => width += 4,
+            _ => break,
+        }
+    }
+    width
+}
+
+/// Returns `Some(inline_body)` when `line` starts an `if TYPE_CHECKING:` (or
+/// `if typing.TYPE_CHECKING:`) guard whose body never executes at runtime.
+fn strip_type_checking_if(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("if ")?;
+    let (cond, body) = rest.split_once(':')?;
+    let cond = cond.trim();
+    let is_tc = cond == "TYPE_CHECKING"
+        || cond
+            .strip_suffix(".TYPE_CHECKING")
+            .is_some_and(is_valid_dotted_ident);
+    is_tc.then_some(body.trim())
 }
 
 fn is_valid_ident(s: &str) -> bool {
@@ -621,6 +662,36 @@ import alpha, \\
         assert!(targets.contains("b"));
         assert!(targets.contains("pkg2.c"));
         assert!(!targets.contains("d"));
+    }
+
+    #[test]
+    fn extract_import_targets_should_skip_type_checking_blocks() {
+        let src = r#"
+from typing import TYPE_CHECKING
+import real_top
+
+if TYPE_CHECKING:
+    import _typeshed
+    from fake_stub import (
+        Foo,
+        Bar,
+    )
+    if True:
+        import nested_fake
+else:
+    import runtime_fallback
+
+if typing.TYPE_CHECKING: import inline_fake
+import after_tc
+"#;
+        let targets = extract_import_targets(src, "tests/test_tc.py");
+        assert!(targets.contains("real_top"));
+        assert!(targets.contains("runtime_fallback"));
+        assert!(targets.contains("after_tc"));
+        assert!(!targets.contains("_typeshed"));
+        assert!(!targets.contains("fake_stub"));
+        assert!(!targets.contains("nested_fake"));
+        assert!(!targets.contains("inline_fake"));
     }
 
     #[test]

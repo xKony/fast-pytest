@@ -118,6 +118,20 @@ pub fn resolve_scheduler_mode(
             }
 
             if total == 0 || cached * 100 < total * AUTO_STATIC_MIN_COVERAGE_PCT {
+                // On fully cold runs of homogeneous suites (where files share the same
+                // package/conftest import stack rather than mixing pure-unit and heavy
+                // specialized libraries), static LPT runs a single pytest.main() per
+                // worker and avoids dynamic micro-batch re-entry overhead.
+                if cached == 0
+                    && total > 0
+                    && plan.parallel_buckets.len() >= expected_workers
+                    && !has_diverse_cold_imports(tests, &plan.parallel_buckets)
+                {
+                    return SchedulerSelection {
+                        mode: SchedulerMode::Static,
+                        reason: format!("auto: cold cache (0/{total} files), homogeneous imports"),
+                    };
+                }
                 return SchedulerSelection {
                     mode: SchedulerMode::Dynamic,
                     reason: format!(
@@ -206,6 +220,81 @@ pub fn resolve_scheduler_mode(
             }
         }
     }
+}
+
+/// Return true when a cold suite appears to mix distinct workload profiles (pure-unit
+/// files alongside import-bearing files, skewed multi-file specialized import stacks,
+/// or disjoint specialized import clusters across shards such as `pandas` vs `polars`
+/// vs `openpyxl`) so dynamic work-stealing can adapt to unknown runtime skew.
+/// Single-file fixture imports (`df == 1`, e.g. local test apps or optional plugin tests)
+/// are ignored so homogeneous repos stay on low-overhead cold static LPT.
+fn has_diverse_cold_imports(tests: &[TestFile], buckets: &[Bucket]) -> bool {
+    let mut pure_count = 0usize;
+    let mut imp_count = 0usize;
+    let mut file_imports: HashMap<&str, &BTreeSet<String>> = HashMap::new();
+    let mut doc_freq: HashMap<&str, usize> = HashMap::new();
+    for test in tests.iter().filter(|t| !t.is_serial && !t.is_gui_serial) {
+        if test.affinity_imports.is_empty() {
+            pure_count += 1;
+        } else {
+            imp_count += 1;
+        }
+        file_imports.insert(test.key.as_str(), &test.affinity_imports);
+        for imp in &test.affinity_imports {
+            *doc_freq.entry(imp.as_str()).or_insert(0) += 1;
+        }
+    }
+    let total = pure_count + imp_count;
+    if total >= 4 && pure_count * 4 >= total && imp_count * 4 >= total {
+        return true;
+    }
+    if total < 2 {
+        return false;
+    }
+    let specialized: HashSet<&str> = doc_freq
+        .into_iter()
+        .filter(|&(_, df)| df >= 2 && df < total && df * 2 <= total)
+        .map(|(imp, _)| imp)
+        .collect();
+    if specialized.is_empty() {
+        return false;
+    }
+
+    let mut min_count = usize::MAX;
+    let mut max_count = 0usize;
+    let mut bucket_sets: Vec<HashSet<&str>> = Vec::with_capacity(buckets.len());
+    for bucket in buckets {
+        let mut seen: HashSet<&str> = HashSet::new();
+        for target in &bucket.files {
+            if let Some(&imps) = file_imports.get(target_file_key(target)) {
+                for imp in imps {
+                    if specialized.contains(imp.as_str()) {
+                        seen.insert(imp.as_str());
+                    }
+                }
+            }
+        }
+        let count = seen.len();
+        min_count = min_count.min(count);
+        max_count = max_count.max(count);
+        if !seen.is_empty() {
+            bucket_sets.push(seen);
+        }
+    }
+    if max_count >= 3 && max_count >= min_count + 2 {
+        return true;
+    }
+    // Disjoint specialized stacks across shards (e.g. pandas-only vs polars-only vs
+    // openpyxl-only buckets) carry high cold-runtime skew risk where static assignment
+    // can strand an entire slow library on one worker.
+    for i in 0..bucket_sets.len() {
+        for j in (i + 1)..bucket_sets.len() {
+            if bucket_sets[i].is_disjoint(&bucket_sets[j]) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Return `(min_distinct, max_distinct)` counts of specialized (non-ubiquitous, `df <= 50%`)

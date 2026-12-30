@@ -102,6 +102,9 @@ pub struct TestFile {
     pub fixture_groups: Vec<Vec<String>>,
     /// True if this file is safe to split into individual test node IDs.
     pub split_safe: bool,
+    /// Sum of literal integer counts from `parametrize(..., range(N))` decorators
+    /// used only to improve cold-start duration estimation.
+    pub parametrize_range_hint: usize,
 }
 
 /// Discover test files under `root` using forwarded pytest CLI config overrides.
@@ -257,6 +260,7 @@ pub fn discover_test_files_with_config(
                     test_nodes: analysis.test_nodes,
                     fixture_groups: analysis.fixture_groups,
                     split_safe,
+                    parametrize_range_hint: analysis.parametrize_range_hint,
                 },
                 analysis.import_targets,
             ))

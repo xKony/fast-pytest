@@ -19,6 +19,9 @@ pub(crate) struct AnalyzedPythonFile {
     pub(crate) fixture_groups: Vec<Vec<String>>,
     pub(crate) split_safe: bool,
     pub(crate) uses_qt_fixture: bool,
+    /// Sum of literal integer counts from `parametrize(..., range(N))` decorators
+    /// so cold-start estimates reflect collection-heavy stress/parametrized files.
+    pub(crate) parametrize_range_hint: usize,
 }
 
 /// Analyze imports, serial marker, fixture scopes, and split-safe test nodes in a single lexer pass.
@@ -55,6 +58,7 @@ fn analyze_python_source_inner(
     let check_test_scope = !serial_pattern_matched && source.contains("scope");
     let check_qt_fixture =
         source.contains("qtbot") || source.contains("qapp") || source.contains("qtmodeltester");
+    let check_param_range = source.contains("parametrize") && source.contains("range(");
     let maybe_positional_scoped_fixture = !serial_pattern_matched
         && source.contains("fixture(")
         && (source.contains("\"module\"")
@@ -69,6 +73,7 @@ fn analyze_python_source_inner(
 
     let mut found_serial = serial_pattern_matched;
     let mut uses_qt_fixture = false;
+    let mut parametrize_range_hint = 0usize;
     let found_hard_blocking_scope = Cell::new(false);
     let found_groupable_scope = Cell::new(false);
     let mut serial_aliases = SerialAliases::default();
@@ -99,6 +104,10 @@ fn analyze_python_source_inner(
             }
             if check_qt_fixture && !uses_qt_fixture && line_uses_pytest_qt_fixture(line) {
                 uses_qt_fixture = true;
+            }
+            if check_param_range && line.contains("parametrize") && line.contains("range(") {
+                parametrize_range_hint =
+                    parametrize_range_hint.saturating_add(extract_parametrize_range_sum(line));
             }
             if !found_serial {
                 if let Some(analyzer) = split_analyzer.as_mut() {
@@ -135,7 +144,35 @@ fn analyze_python_source_inner(
         fixture_groups,
         split_safe,
         uses_qt_fixture,
+        parametrize_range_hint,
     }
+}
+
+/// Extract the sum of positive integer literals from `range(N)` calls appearing on a
+/// `parametrize(...)` decorator line (supporting optional `_` digit separators).
+fn extract_parametrize_range_sum(line: &str) -> usize {
+    let mut total = 0usize;
+    let mut rest = line;
+    while let Some(pos) = rest.find("range(") {
+        let after = &rest[pos + "range(".len()..];
+        let trimmed = after.trim_start();
+        let digits: String = trimmed
+            .bytes()
+            .take_while(|b| b.is_ascii_digit() || *b == b'_')
+            .filter(|b| b.is_ascii_digit())
+            .map(char::from)
+            .collect();
+        let remainder = trimmed
+            .trim_start_matches(|c: char| c.is_ascii_digit() || c == '_')
+            .trim_start();
+        if !digits.is_empty() && remainder.starts_with(')') {
+            if let Ok(n) = digits.parse::<usize>() {
+                total = total.saturating_add(n);
+            }
+        }
+        rest = after;
+    }
+    total
 }
 
 /// Returns true if `line` defines a Python function taking a `pytest-qt` fixture parameter
@@ -1018,5 +1055,25 @@ def test_two():
         let multiline_bases = "class TestExample(\n    BaseMixin,\n):\n    def test_a(self): pass\n    def test_b(self): pass\n";
         let (_, safe) = analyze_test_file_for_splitting(multiline_bases, "tests/test_p.py", false);
         assert!(!safe);
+    }
+
+    #[test]
+    fn extract_parametrize_range_sum_should_parse_literal_counts_with_underscores() {
+        assert_eq!(
+            extract_parametrize_range_sum("@pytest.mark.parametrize('_', range(10_000))"),
+            10_000
+        );
+        assert_eq!(
+            extract_parametrize_range_sum("@pytest.mark.parametrize('a', range( 250 ))"),
+            250
+        );
+        assert_eq!(
+            extract_parametrize_range_sum("@pytest.mark.parametrize('a', range(1, 10))"),
+            0
+        );
+        assert_eq!(
+            extract_parametrize_range_sum("@pytest.mark.parametrize('a', range(n))"),
+            0
+        );
     }
 }

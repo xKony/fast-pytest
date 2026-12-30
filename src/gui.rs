@@ -254,6 +254,7 @@ mod tests {
             test_nodes: BTreeSet::new(),
             fixture_groups: Vec::new(),
             split_safe: !is_serial,
+            parametrize_range_hint: 0,
         }
     }
 

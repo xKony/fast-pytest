@@ -20,6 +20,7 @@ pub(super) fn make_test(key: &str, imports: &[&str], conftest: &str, serial: boo
         test_nodes: BTreeSet::new(),
         fixture_groups: Vec::new(),
         split_safe: !serial,
+        parametrize_range_hint: 0,
     }
 }
 
@@ -39,6 +40,7 @@ pub(super) fn make_splittable_test(
         test_nodes: nodes.iter().map(|n| format!("{key}::{n}")).collect(),
         fixture_groups: Vec::new(),
         split_safe,
+        parametrize_range_hint: 0,
     }
 }
 
@@ -162,11 +164,20 @@ fn estimate_file_duration_should_use_realistic_cold_defaults_and_flag_cold_plan(
     let empty = TimingCache::new();
     let pure = make_test("tests/test_pure.py", &[], "", false);
     let one_imp = make_test("tests/test_one.py", &["polars"], "", false);
-    let two_imp = make_test("tests/test_two.py", &["pandas", "openpyxl"], "", false);
+    let larger = make_splittable_test(
+        "tests/test_larger.py",
+        &["polars"],
+        &["test_a", "test_b", "test_c", "test_d"],
+        false,
+    );
 
-    assert!((estimate_file_duration(&pure, &empty) - 0.05).abs() < 1e-9);
-    assert!((estimate_file_duration(&one_imp, &empty) - 0.30).abs() < 1e-9);
-    assert!((estimate_file_duration(&two_imp, &empty) - 0.45).abs() < 1e-9);
+    assert!((estimate_file_duration(&pure, &empty) - 0.02).abs() < 1e-9);
+    assert!((estimate_file_duration(&one_imp, &empty) - 0.03).abs() < 1e-9);
+    assert!((estimate_file_duration(&larger, &empty) - 0.09).abs() < 1e-9);
+
+    let mut heavy_param = make_test("tests/test_stress.py", &["click"], "", false);
+    heavy_param.parametrize_range_hint = 30_000;
+    assert!((estimate_file_duration(&heavy_param, &empty) - 3.03).abs() < 1e-9);
 
     let cold_plan = build_plan(&[pure.clone(), one_imp], &empty, 2);
     assert!(cold_plan.has_cold_estimates);
@@ -471,7 +482,7 @@ fn build_plan_should_not_fold_uncached_non_gui_tests_into_gui_lane() {
             .iter()
             .map(|u| u.target.as_str())
             .collect::<Vec<_>>(),
-        vec!["tests/test_new.py", "tests/test_unit_a.py"]
+        vec!["tests/test_unit_a.py", "tests/test_new.py"]
     );
 }
 

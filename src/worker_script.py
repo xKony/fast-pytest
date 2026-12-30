@@ -155,6 +155,13 @@ class _TimingPlugin:
         self.test_durations = {}
         self._collect_start = None
         self.collection_secs = 0.0
+        self._mod_collect_t0 = {}
+        self._mod_first_item_ts = {}
+        self._mod_item_gen_secs = {}
+        self._mod_item_counts = {}
+        self._total_import_secs = 0.0
+        self._total_item_gen_secs = 0.0
+        self._last_mod_collect_end = None
         self._last_nodeid = None
         self._last_split = ("", None)
 
@@ -177,9 +184,10 @@ class _TimingPlugin:
             norm = norm[2:]
         # pytest nodeids are relative to the session rootdir (which can be a
         # subdirectory such as `tests/`); fast-pytest cache keys are relative
-        # to the invocation directory.
-        if not os.path.isabs(raw_file) and os.path.exists(
-            os.path.join(self._invocation_dir, raw_file)
+        # to the invocation directory. When both match, skip the per-file stat.
+        if not os.path.isabs(raw_file) and (
+            self._rootdir == self._invocation_dir
+            or os.path.exists(os.path.join(self._invocation_dir, raw_file))
         ):
             self._file_key_cache[raw_file] = norm
             return norm
@@ -212,9 +220,72 @@ class _TimingPlugin:
         _filter_ignored_args(session, self._explicit_files)
         self._collect_start = time.monotonic()
 
+    def pytest_make_collect_report(self, collector):
+        is_mod = type(collector).__name__ == "Module"
+        if is_mod:
+            self._mod_collect_t0[collector.nodeid] = time.monotonic()
+        yield
+        if is_mod:
+            t1 = time.monotonic()
+            nid = collector.nodeid
+            t0 = self._mod_collect_t0.pop(nid, t1)
+            fi = self._mod_first_item_ts.pop(nid, None)
+            if fi is None:
+                self._total_import_secs += max(0.0, t1 - t0)
+            else:
+                self._total_import_secs += max(0.0, fi - t0)
+                item_gen = max(0.0, t1 - fi)
+                self._total_item_gen_secs += item_gen
+                if self.record_timings and item_gen > 0.0:
+                    file_key = self._normalize_file_key(nid)
+                    self._mod_item_gen_secs[file_key] = (
+                        self._mod_item_gen_secs.get(file_key, 0.0) + item_gen
+                    )
+            self._last_mod_collect_end = t1
+
+    def pytest_pycollect_makeitem(self, collector, name, obj) -> None:
+        if type(collector).__name__ == "Module":
+            nid = collector.nodeid
+            if nid not in self._mod_first_item_ts:
+                self._mod_first_item_ts[nid] = time.monotonic()
+
+    def pytest_collection_modifyitems(self, session, config, items) -> None:
+        if self.record_timings and len(items) > 200:
+            counts = self._mod_item_counts
+            for item in items:
+                raw_file = item.nodeid.partition("::")[0]
+                file_key = self._normalize_file_key(raw_file)
+                counts[file_key] = counts.get(file_key, 0) + 1
+
     def pytest_collection_finish(self, session) -> None:
         if self._collect_start is not None:
-            self.collection_secs = max(0.0, time.monotonic() - self._collect_start)
+            now = time.monotonic()
+            total_collect = max(0.0, now - self._collect_start)
+            modify_overhead = (
+                max(0.0, now - self._last_mod_collect_end)
+                if self._last_mod_collect_end is not None
+                else 0.0
+            )
+            # Attribute per-file parametrization/item-generation time (and any large
+            # modifyitems/deselection pass) to file durations rather than shared import
+            # costs so files like parametrized 30k-item modules don't poison import_cost/*.
+            if self.record_timings:
+                for file_key, secs in self._mod_item_gen_secs.items():
+                    self.file_durations[file_key] = (
+                        self.file_durations.get(file_key, 0.0) + secs
+                    )
+                if modify_overhead >= 0.05 and self._mod_item_counts:
+                    total_items = sum(self._mod_item_counts.values())
+                    if total_items > 0:
+                        for file_key, cnt in self._mod_item_counts.items():
+                            share = modify_overhead * (cnt / total_items)
+                            self.file_durations[file_key] = (
+                                self.file_durations.get(file_key, 0.0) + share
+                            )
+            non_import = self._total_item_gen_secs + (
+                modify_overhead if modify_overhead >= 0.05 and self._mod_item_counts else 0.0
+            )
+            self.collection_secs = max(0.0, total_collect - non_import)
             self._collect_start = None
 
     def pytest_collectreport(self, report) -> None:
@@ -305,6 +376,27 @@ class _TimingPlugin:
         }
 
 
+_HOOKS_DECORATED = False
+
+
+def _ensure_plugin_hooks(pytest_mod) -> None:
+    global _HOOKS_DECORATED
+    if _HOOKS_DECORATED:
+        return
+    hookimpl = getattr(pytest_mod, "hookimpl", None)
+    if hookimpl is not None:
+        _TimingPlugin.pytest_make_collect_report = hookimpl(hookwrapper=True)(
+            _TimingPlugin.pytest_make_collect_report
+        )
+        _TimingPlugin.pytest_pycollect_makeitem = hookimpl(tryfirst=True)(
+            _TimingPlugin.pytest_pycollect_makeitem
+        )
+        _TimingPlugin.pytest_collection_modifyitems = hookimpl(tryfirst=True)(
+            _TimingPlugin.pytest_collection_modifyitems
+        )
+    _HOOKS_DECORATED = True
+
+
 def _invoke_pytest(
     pytest_mod,
     args,
@@ -313,6 +405,7 @@ def _invoke_pytest(
     progress_out=None,
     explicit_files=None,
 ):
+    _ensure_plugin_hooks(pytest_mod)
     plugin = _TimingPlugin(
         record_timings=record_timings,
         progress_out=progress_out,

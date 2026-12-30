@@ -361,8 +361,9 @@ def main() -> None:
         ):
             assert key in timings, f"missing {key} in cache: {timings}"
         assert timings["__meta__/worker_startup_secs"] > 0
-        # Serial lane reuses a warm dynamic worker, so no cold static shard overhead is recorded.
-        assert "__meta__/startup_overhead_secs" not in timings, timings
+        # Cold homogeneous auto runs static shards (retaining one warm worker for the
+        # serial lane), so both worker_startup_secs and static shard overhead are recorded.
+        assert timings.get("__meta__/startup_overhead_secs", 0) > 0, timings
 
         # Auto-tuned --dry-run on this tiny suite should select 1 worker and explain why,
         # while explicit -j 2 should report explicit override.
