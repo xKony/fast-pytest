@@ -2485,6 +2485,7 @@ collect_ignore_glob = ["test_glob_*.py"]
         run_thread_pool_caps_regression(binary, pytest_override, tmp_dir)
         run_param_split_completeness_regression(binary, pytest_override, tmp_dir)
         run_param_cache_bloat_regression()
+        run_pool_env_parity_regression(binary, pytest_override, tmp_dir)
 
         print("All E2E tests passed!")
     finally:
@@ -3920,6 +3921,71 @@ def run_param_cache_bloat_regression() -> None:
     assert "p" in payload
     assert all(k.startswith("tests/test_serving.py::") for k in payload["p"])
     assert len(payload["p"]) == 4
+
+
+def run_pool_env_parity_regression(
+    binary: Path, pytest_override: str, tmp_dir: Path
+) -> None:
+    """Issue #184: --pool standby workers must reflect arbitrary per-run caller
+    environment variables (set, overridden, and unset) instead of keeping stale
+    daemon-startup values.
+    """
+    repo = tmp_dir / "pool-env-repo"
+    write_file(
+        repo / "tests" / "test_pool_env.py",
+        "import json, os\n"
+        "from pathlib import Path\n\n"
+        "def test_env_snapshot():\n"
+        "    data = {\n"
+        "        'changed': os.environ.get('FP_POOL_CHANGED'),\n"
+        "        'added': os.environ.get('FP_POOL_ADDED'),\n"
+        "        'unset_me': os.environ.get('FP_POOL_UNSET_ME'),\n"
+        "    }\n"
+        "    out = Path(__file__).resolve().parent.parent / 'pool_env.json'\n"
+        "    out.write_text(json.dumps(data), encoding='utf-8')\n"
+        "    assert True\n",
+    )
+    snap_path = repo / "pool_env.json"
+
+    try:
+        # Run 1 starts the background pool daemon with initial env values.
+        env1 = os.environ.copy()
+        env1["FP_POOL_CHANGED"] = "first"
+        env1["FP_POOL_UNSET_ME"] = "daemon_only"
+        env1.pop("FP_POOL_ADDED", None)
+        res1 = run_cmd(
+            [str(binary), "--pool", "--dynamic", "-j", "1", "--no-cache", "--pytest", pytest_override],
+            repo,
+            env=env1,
+        )
+        assert "PASSED (1 passed)" in res1.stdout, (res1.stdout, res1.stderr)
+
+        # Give the detached pool daemon a moment to spawn its standby worker.
+        time.sleep(1.5)
+
+        # Run 2 hits the standby worker with modified, added, and unset env vars.
+        env2 = os.environ.copy()
+        env2["FP_POOL_CHANGED"] = "second"
+        env2["FP_POOL_ADDED"] = "present"
+        env2.pop("FP_POOL_UNSET_ME", None)
+        res2 = run_cmd(
+            [str(binary), "--pool", "--dynamic", "-j", "1", "--no-cache", "--pytest", pytest_override],
+            repo,
+            env=env2,
+        )
+        assert "PASSED (1 passed)" in res2.stdout, (res2.stdout, res2.stderr)
+        snap = json.loads(snap_path.read_text(encoding="utf-8"))
+        assert snap == {
+            "changed": "second",
+            "added": "present",
+            "unset_me": None,
+        }, snap
+    finally:
+        run_cmd(
+            [str(binary), "--pool-stop", "--pytest", pytest_override],
+            repo,
+            check=False,
+        )
 
 
 if __name__ == "__main__":

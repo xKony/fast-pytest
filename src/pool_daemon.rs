@@ -44,8 +44,21 @@ pub fn pool_state_path(root: &Path, python_cmd: &PythonWorkerCmd) -> PathBuf {
     for arg in &python_cmd.prefix_args {
         feed(arg);
     }
-    if let Ok(venv) = env::var("VIRTUAL_ENV") {
-        feed(&venv);
+    for var in [
+        "VIRTUAL_ENV",
+        "PYTHONPATH",
+        "PYTHONHASHSEED",
+        "PYTHONOPTIMIZE",
+        "PYTHONNOUSERSITE",
+        "PYTEST_DISABLE_PLUGIN_AUTOLOAD",
+    ] {
+        feed(var);
+        if let Ok(val) = env::var(var) {
+            feed("1");
+            feed(&val);
+        } else {
+            feed("0");
+        }
     }
     env::temp_dir().join(format!("fast-pytest-pool-{hash:016x}.state"))
 }
@@ -658,6 +671,17 @@ mod tests {
         assert_eq!(p1, p2);
         assert_ne!(p1, p3);
         assert_ne!(p1, p4);
+
+        let orig = env::var_os("PYTHONPATH");
+        env::set_var("PYTHONPATH", "/tmp/pool_a");
+        let p_env_a = pool_state_path(Path::new("/repo/a"), &py_a);
+        env::set_var("PYTHONPATH", "/tmp/pool_b");
+        let p_env_b = pool_state_path(Path::new("/repo/a"), &py_a);
+        match orig {
+            Some(v) => env::set_var("PYTHONPATH", v),
+            None => env::remove_var("PYTHONPATH"),
+        }
+        assert_ne!(p_env_a, p_env_b);
     }
 
     #[test]

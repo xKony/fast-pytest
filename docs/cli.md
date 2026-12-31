@@ -32,6 +32,8 @@ Options accept both `--flag value` and `--flag=value` forms. `-j` also accepts `
 | `--static` | — | Alias for `--scheduler static` (pre-assigned LPT shards). |
 | `--dynamic` | — | Alias for `--scheduler dynamic` (persistent warm workers with guided micro-batching). |
 | `--threads-per-worker <VAL>` | `auto` | Cap unset native thread-pool env vars (`OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `NUMEXPR_NUM_THREADS`, `POLARS_MAX_THREADS`, `LOKY_MAX_CPU_COUNT`) per worker: `auto` (`max(1, cores // workers)` when running `> 1` concurrent workers), a fixed integer `>= 1`, or `off` to disable. |
+| `--pool` | `false` | Acquire pristine pre-warmed standby Python workers (parked right after `import pytest` with zero user code imported) from a background daemon. Each worker executes one run and exits while replacements warm in the background. On acquisition, the caller's environment snapshot (set, overridden, and unset vars) is synced into the worker; interpreter-startup vars (`VIRTUAL_ENV`, `PYTHONPATH`, `PYTHONHASHSEED`, `PYTHONOPTIMIZE`, `PYTHONNOUSERSITE`, `PYTEST_DISABLE_PLUGIN_AUTOLOAD`) key separate pools. Falls back to direct spawning when explicit file targets are passed. |
+| `--pool-stop` | `false` | Stop the background standby pool for this project and exit. |
 | `--junitxml <PATH>`, `--junit-xml <PATH>` | None | Write a merged JUnit XML report across all shards. Also detected when passed after `--`. |
 | `--dry-run` | `false` | Print planned shards/work queue and exit without running `pytest`. |
 | `-v, --verbose` | `false` | Show full worker stdout/stderr even for passing shards, plus plan details. |

@@ -245,8 +245,10 @@ fn run_persistent_worker(
         stream_junit_path: _,
         stream_cov_file: _,
         initial_env,
+        sync_env,
     } = *worker;
     let mut initial_env_opt = (!initial_env.is_empty()).then_some(initial_env);
+    let mut sync_env_once = sync_env;
 
     // Under `-x --junitxml`, keep per-batch pytest.main() so a sibling worker aborted
     // mid-batch still preserves JUnit XML for every unit it already completed.
@@ -311,6 +313,7 @@ fn run_persistent_worker(
                     stream_junit_path,
                     stream_cov_file,
                     initial_env: Vec::new(),
+                    sync_env: false,
                 });
             } else if stream_started {
                 if let Ok(Some((fin_out, fin_err))) = finish_stream_session(
@@ -412,6 +415,7 @@ fn run_persistent_worker(
                 stream_cov_file.as_deref(),
                 config.record_timings,
                 &env_refs,
+                std::mem::take(&mut sync_env_once),
             );
             stream_started = true;
             (None, line)
@@ -449,6 +453,7 @@ fn run_persistent_worker(
                 batch_cov_file.as_deref(),
                 config.record_timings,
                 &env_refs,
+                std::mem::take(&mut sync_env_once),
             );
             (unit_junit_path, line)
         };

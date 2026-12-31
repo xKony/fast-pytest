@@ -633,7 +633,8 @@ OPTIONS:
       --dynamic              Force dynamic work-stealing workers (alias for --scheduler dynamic)
       --threads-per-worker <VAL>
                              Cap unset native thread-pool env vars per worker: auto (default), N (>=1), or off
-      --pool                 Use clean pre-warmed standby Python workers for faster repeated runs
+      --pool                 Use clean pre-warmed standby Python workers (syncs caller env;
+                             skips pool when explicit file targets are passed)
       --pool-stop            Stop the background standby pool for this project and exit
       --junitxml <PATH>      Write a merged JUnit XML report across all shards
       --dry-run              Print planned shards and exit without running pytest

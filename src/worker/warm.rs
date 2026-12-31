@@ -46,6 +46,7 @@ pub(crate) struct WarmWorker {
     pub(super) stream_junit_path: Option<PathBuf>,
     pub(super) stream_cov_file: Option<PathBuf>,
     pub(super) initial_env: Vec<(String, String)>,
+    pub(super) sync_env: bool,
 }
 
 impl WarmWorker {
@@ -222,6 +223,7 @@ impl WarmWorker {
             pytest_args.extend(config.extra_args.iter().cloned());
             pytest_args.extend(targets.iter().cloned());
 
+            let sync_env = std::mem::take(&mut self.sync_env);
             encode_run_request(
                 &pytest_args,
                 &self.out_path,
@@ -229,6 +231,7 @@ impl WarmWorker {
                 cov_file,
                 config.record_timings,
                 env_overrides,
+                sync_env,
             )
         };
 
@@ -402,6 +405,58 @@ fn empty_aborted_shard_result(label: String) -> ShardResult {
     }
 }
 
+fn set_env_entry(env_entries: &mut Vec<(String, String)>, key: &str, value: String) {
+    let matches = |existing: &str| {
+        if cfg!(windows) {
+            existing.eq_ignore_ascii_case(key)
+        } else {
+            existing == key
+        }
+    };
+    if let Some((_, slot)) = env_entries.iter_mut().find(|(k, _)| matches(k)) {
+        *slot = value;
+    } else {
+        env_entries.push((key.to_string(), value));
+    }
+}
+
+/// Build the full caller environment snapshot sent to a pooled standby worker so
+/// set, overridden, and unset env vars match direct spawning (#184).
+fn build_pooled_worker_env(
+    worker_id: usize,
+    worker_count: usize,
+    config: &crate::runner::RunConfig,
+    param_guards_path: Option<&Path>,
+) -> Vec<(String, String)> {
+    let mut env_entries: Vec<(String, String)> = std::env::vars().collect();
+    set_env_entry(&mut env_entries, "PYTEST_SHARD_ID", worker_id.to_string());
+    set_env_entry(
+        &mut env_entries,
+        "PYTEST_SHARD_COUNT",
+        worker_count.to_string(),
+    );
+    set_env_entry(&mut env_entries, "PYTHONUTF8", "1".to_string());
+    for (k, v) in compute_thread_pool_env_updates(
+        config.threads_per_worker,
+        worker_count,
+        available_cores(),
+        |var| matches!(std::env::var_os(var), Some(val) if !val.is_empty()),
+    ) {
+        set_env_entry(&mut env_entries, k, v);
+    }
+    if let Some(addopts) = &config.pytest_addopts_env {
+        set_env_entry(&mut env_entries, "PYTEST_ADDOPTS", addopts.clone());
+    }
+    if let Some(guards_path) = param_guards_path {
+        set_env_entry(
+            &mut env_entries,
+            "FAST_PYTEST_PARAM_GUARDS",
+            guards_path.to_string_lossy().into_owned(),
+        );
+    }
+    env_entries
+}
+
 pub(super) fn spawn_warm_worker(
     worker_id: usize,
     worker_count: usize,
@@ -442,27 +497,8 @@ pub(super) fn spawn_warm_worker(
                         }
                     }
                 });
-                let mut initial_env = vec![
-                    ("PYTEST_SHARD_ID".to_string(), worker_id.to_string()),
-                    ("PYTEST_SHARD_COUNT".to_string(), worker_count.to_string()),
-                ];
-                for (k, v) in compute_thread_pool_env_updates(
-                    config.threads_per_worker,
-                    worker_count,
-                    available_cores(),
-                    |var| matches!(std::env::var_os(var), Some(val) if !val.is_empty()),
-                ) {
-                    initial_env.push((k.to_string(), v));
-                }
-                if let Some(addopts) = &config.pytest_addopts_env {
-                    initial_env.push(("PYTEST_ADDOPTS".to_string(), addopts.clone()));
-                }
-                if let Some(guards_path) = ctx.param_guards_path {
-                    initial_env.push((
-                        "FAST_PYTEST_PARAM_GUARDS".to_string(),
-                        guards_path.to_string_lossy().into_owned(),
-                    ));
-                }
+                let initial_env =
+                    build_pooled_worker_env(worker_id, worker_count, config, ctx.param_guards_path);
                 let child = match stream.try_clone() {
                     Ok(ctrl) => WorkerChild::Pooled(ctrl),
                     Err(_) => {
@@ -487,6 +523,7 @@ pub(super) fn spawn_warm_worker(
                         stream_junit_path: None,
                         stream_cov_file: None,
                         initial_env,
+                        sync_env: true,
                     }),
                     pool_start.elapsed().as_secs_f64(),
                 )));
@@ -613,6 +650,7 @@ pub(super) fn spawn_warm_worker(
             stream_junit_path: None,
             stream_cov_file: None,
             initial_env: Vec::new(),
+            sync_env: false,
         }),
         startup_secs,
     )))
@@ -803,4 +841,23 @@ pub(crate) fn run_static_bucket_warm(
         },
         retained,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_env_entry_should_replace_existing_key_without_duplicating() {
+        let mut entries = vec![
+            ("FOO".to_string(), "old".to_string()),
+            ("BAR".to_string(), "keep".to_string()),
+        ];
+        set_env_entry(&mut entries, "FOO", "new".to_string());
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0], ("FOO".to_string(), "new".to_string()));
+        set_env_entry(&mut entries, "BAZ", "added".to_string());
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[2], ("BAZ".to_string(), "added".to_string()));
+    }
 }

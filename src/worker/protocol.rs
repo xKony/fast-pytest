@@ -376,6 +376,7 @@ pub(super) fn encode_run_request(
     cov_file: Option<&Path>,
     record_timings: bool,
     env_overrides: &[(&str, &str)],
+    sync_env: bool,
 ) -> String {
     encode_cmd_request(
         "run",
@@ -385,6 +386,7 @@ pub(super) fn encode_run_request(
         cov_file,
         record_timings,
         env_overrides,
+        sync_env,
     )
 }
 
@@ -395,6 +397,7 @@ pub(super) fn encode_stream_start_request(
     cov_file: Option<&Path>,
     record_timings: bool,
     env_overrides: &[(&str, &str)],
+    sync_env: bool,
 ) -> String {
     encode_cmd_request(
         "stream_start",
@@ -404,6 +407,7 @@ pub(super) fn encode_stream_start_request(
         cov_file,
         record_timings,
         env_overrides,
+        sync_env,
     )
 }
 
@@ -422,9 +426,11 @@ pub(super) fn encode_run_batch_request(
         None,
         record_timings,
         env_overrides,
+        false,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_cmd_request(
     cmd: &str,
     args: &[String],
@@ -433,6 +439,7 @@ fn encode_cmd_request(
     cov_file: Option<&Path>,
     record_timings: bool,
     env_overrides: &[(&str, &str)],
+    sync_env: bool,
 ) -> String {
     let mut json = String::from(r#"{"cmd":"#);
     push_json_string(&mut json, cmd);
@@ -453,6 +460,9 @@ fn encode_cmd_request(
     }
     if !record_timings {
         json.push_str(r#","record_timings":false"#);
+    }
+    if sync_env {
+        json.push_str(r#","sync_env":true"#);
     }
     if !env_overrides.is_empty() {
         json.push_str(r#","env":{"#);
@@ -483,13 +493,27 @@ mod tests {
             Some(Path::new(r"C:\tmp\.cov")),
             true,
             &[],
+            false,
         );
         assert!(req.contains(r#""cmd":"run""#));
         assert!(req.contains(r#"foo\"bar"#));
         assert!(req.contains(r#"C:\\tmp\\out.txt"#));
         assert!(req.contains(r#""cov_file":"C:\\tmp\\.cov""#));
         assert!(!req.contains("record_timings"));
+        assert!(!req.contains("sync_env"));
         assert!(!req.contains(r#""env":"#));
+
+        let req_sync = encode_run_request(
+            &[],
+            Path::new("out.txt"),
+            Path::new("err.txt"),
+            None,
+            true,
+            &[("FOO", "bar")],
+            true,
+        );
+        assert!(req_sync.contains(r#""sync_env":true"#));
+        assert!(req_sync.contains(r#""env":{"FOO":"bar"}"#));
 
         let req_no_timings = encode_run_request(
             &[],
@@ -498,6 +522,7 @@ mod tests {
             None,
             false,
             &[("PYTEST_SHARD_ID", "serial"), ("PYTEST_SHARD_COUNT", "1")],
+            false,
         );
         assert!(req_no_timings.contains(r#""record_timings":false"#));
         assert!(req_no_timings

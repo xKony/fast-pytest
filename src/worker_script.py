@@ -1336,12 +1336,17 @@ def _main() -> None:
             cov_file = req.get("cov_file")
             record_timings = bool(req.get("record_timings", True))
 
-            if cov_file is not None:
-                os.environ["COVERAGE_FILE"] = cov_file
             env_overrides = req.get("env")
+            if req.get("sync_env") and isinstance(env_overrides, dict):
+                # Standby pool workers inherit the daemon's environment at boot; replace it
+                # with the caller's exact snapshot on acquisition so set, overridden, and
+                # unset env vars match non-pool runs (#184).
+                os.environ.clear()
             if isinstance(env_overrides, dict):
                 for env_key, env_val in env_overrides.items():
                     os.environ[str(env_key)] = str(env_val)
+            if cov_file is not None:
+                os.environ["COVERAGE_FILE"] = cov_file
 
             os.chdir(initial_cwd)
 
