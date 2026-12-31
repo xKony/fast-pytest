@@ -398,7 +398,45 @@ class TestTelemetryAndSetup(unittest.TestCase):
             )
             self.assertEqual(res["exit_code"], 0)
             self.assertTrue(res["not_warm"])
+            self.assertNotIn("hang_dump_dir", res)
+            self.assertFalse((d / "logs" / "_hangs").exists())
             self.assertIn("hello_bench", Path(res["log_file"]).read_text(encoding="utf-8"))
+
+    def test_execute_step_saves_hang_diagnostics_on_timeout(self) -> None:
+        hang_script = (
+            "import time\n"
+            "def _stall_here():\n"
+            "    time.sleep(10)\n"
+            "_stall_here()\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            res = _execute_step(
+                "hang_probe",
+                [sys.executable, "-c", hang_script],
+                cwd=d,
+                timeout_secs=1.6,
+                log_dir=d / "logs",
+            )
+            self.assertTrue(res["timed_out"])
+            self.assertEqual(res["exit_code"], -1)
+            dump_dir_raw = res.get("hang_dump_dir")
+            self.assertIsNotNone(dump_dir_raw)
+            dump_dir = Path(str(dump_dir_raw))
+            self.assertTrue(dump_dir.is_dir())
+
+            meta_files = list(dump_dir.glob("*.meta"))
+            trace_files = list(dump_dir.glob("*.trace"))
+            self.assertTrue(meta_files, "expected worker .meta file in hang dump")
+            self.assertTrue(trace_files, "expected non-empty faulthandler .trace file")
+            trace_text = trace_files[0].read_text(encoding="utf-8")
+            self.assertIn("_stall_here", trace_text)
+
+            tree_file = dump_dir / "process_tree.txt"
+            self.assertTrue(tree_file.is_file())
+            tree_text = tree_file.read_text(encoding="utf-8")
+            self.assertIn("root_pid=", tree_text)
+            self.assertIn("name=", tree_text)
 
     def test_execute_step_captures_process_tree_ram_and_cpu(self) -> None:
         # Spawn a parent Python process that spawns a child allocating ~32 MiB

@@ -17,7 +17,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .env_info import CpuSampler, capture_env_snapshot, run_monitored_subprocess
+from .env_info import (
+    CpuSampler,
+    capture_env_snapshot,
+    capture_process_tree_snapshot,
+    run_monitored_subprocess,
+)
 from .parity import (
     counts_signature,
     diff_junit_reports,
@@ -316,6 +321,82 @@ def _safe_filename(label: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", label).strip("_") or "step"
 
 
+_HANG_SITECUSTOMIZE_SRC = """\
+import atexit
+import faulthandler
+import os
+import sys
+import time
+
+_fp_hang_dir = os.environ.get("FP_HANG_DUMP_DIR")
+_fp_hang_after_raw = os.environ.get("FP_HANG_DUMP_AFTER", "0")
+try:
+    _fp_hang_after = float(_fp_hang_after_raw)
+except ValueError:
+    _fp_hang_after = 0.0
+
+if _fp_hang_dir and _fp_hang_after > 0:
+    try:
+        _fp_pid = os.getpid()
+        _fp_shard = os.environ.get("PYTEST_SHARD_ID", "nosid")
+        _fp_base = os.path.join(_fp_hang_dir, f"pid{_fp_pid}-shard{_fp_shard}")
+        with open(_fp_base + ".meta", "w", encoding="utf-8") as _fp_mf:
+            _fp_mf.write(
+                f"time={time.time()}\\n"
+                f"pid={_fp_pid}\\n"
+                f"ppid={os.getppid()}\\n"
+                f"shard={_fp_shard}\\n"
+                f"argv={sys.argv!r}\\n"
+            )
+        _fp_hang_fh = open(_fp_base + ".trace", "w", encoding="utf-8", buffering=1)
+        faulthandler.dump_traceback_later(_fp_hang_after, repeat=False, file=_fp_hang_fh)
+
+        def _fp_hang_cancel() -> None:
+            try:
+                faulthandler.cancel_dump_traceback_later()
+                _fp_hang_fh.close()
+            except Exception:
+                pass
+
+        atexit.register(_fp_hang_cancel)
+    except Exception:
+        pass
+"""
+
+
+def _save_hang_artifacts(
+    label: str,
+    log_dir: Path,
+    dump_dir: Path,
+    proc_tree_snapshot: str | None,
+) -> Path | None:
+    hang_dir = log_dir / "_hangs" / _safe_filename(label)
+    wrote_any = False
+    try:
+        hang_dir.mkdir(parents=True, exist_ok=True)
+        if proc_tree_snapshot:
+            (hang_dir / "process_tree.txt").write_text(proc_tree_snapshot, encoding="utf-8")
+            wrote_any = True
+        for path in sorted(dump_dir.iterdir()):
+            if not path.is_file():
+                continue
+            if path.suffix == ".meta":
+                shutil.copy2(path, hang_dir / path.name)
+                wrote_any = True
+            elif path.suffix == ".trace" and path.stat().st_size > 0:
+                shutil.copy2(path, hang_dir / path.name)
+                wrote_any = True
+    except OSError:
+        return None
+    if not wrote_any:
+        try:
+            hang_dir.rmdir()
+        except OSError:
+            pass
+        return None
+    return hang_dir
+
+
 def _execute_step(
     label: str,
     cmd: list[str],
@@ -329,25 +410,55 @@ def _execute_step(
     env_overrides: dict[str, str] | None = None,
     meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    proc_env = None
-    if env_overrides:
-        proc_env = os.environ.copy()
-        proc_env.update(env_overrides)
-
     cache_before = _inspect_cache(cache_file)
     start_wall = time.perf_counter()
     timed_out = False
     stdout = ""
     stderr = ""
     exit_code: int | None = None
+    hang_dump_dir: Path | None = None
 
-    with CpuSampler(interval_secs=0.25) as sampler:
-        exit_code, stdout, stderr, timed_out, proc_metrics = run_monitored_subprocess(
-            cmd,
-            cwd=cwd,
-            env=proc_env,
-            timeout_secs=timeout_secs,
+    with tempfile.TemporaryDirectory(prefix="fp-hang-") as hang_tmp:
+        hang_tmp_path = Path(hang_tmp)
+        site_dir = hang_tmp_path / "site"
+        dump_dir = hang_tmp_path / "dumps"
+        site_dir.mkdir()
+        dump_dir.mkdir()
+        (site_dir / "sitecustomize.py").write_text(_HANG_SITECUSTOMIZE_SRC, encoding="utf-8")
+
+        proc_env = os.environ.copy()
+        if env_overrides:
+            proc_env.update(env_overrides)
+        existing_py = proc_env.get("PYTHONPATH", "")
+        proc_env["PYTHONPATH"] = (
+            f"{site_dir}{os.pathsep}{existing_py}" if existing_py else str(site_dir)
         )
+        proc_env["FP_HANG_DUMP_DIR"] = str(dump_dir)
+        # Fire faulthandler before the hard kill so live Python thread stacks survive.
+        dump_after = max(0.25, timeout_secs * 0.75)
+        proc_env["FP_HANG_DUMP_AFTER"] = f"{dump_after:.2f}"
+
+        tree_snapshot: list[str] = []
+
+        def _on_timeout(root_pid: int) -> None:
+            tree_snapshot.append(capture_process_tree_snapshot(root_pid))
+
+        with CpuSampler(interval_secs=0.25) as sampler:
+            exit_code, stdout, stderr, timed_out, proc_metrics = run_monitored_subprocess(
+                cmd,
+                cwd=cwd,
+                env=proc_env,
+                timeout_secs=timeout_secs,
+                on_timeout=_on_timeout,
+            )
+
+        if timed_out:
+            hang_dump_dir = _save_hang_artifacts(
+                label,
+                log_dir,
+                dump_dir,
+                tree_snapshot[0] if tree_snapshot else None,
+            )
 
     elapsed = round(time.perf_counter() - start_wall, 3)
     cache_after = _inspect_cache(cache_file)
@@ -391,6 +502,8 @@ def _execute_step(
         **telemetry,
         **proc_metrics,
     }
+    if hang_dump_dir is not None:
+        result["hang_dump_dir"] = str(hang_dump_dir)
     if cache_before is not None:
         result["cache_before"] = cache_before
     if cache_after is not None:
