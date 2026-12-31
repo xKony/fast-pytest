@@ -44,6 +44,30 @@ def _norm_target_key(target: str) -> str:
     return norm
 
 
+def _is_worth_caching_params(total_dur: float, instances: dict) -> bool:
+    """Return True when an unsplit parametrized base node is slow and heavy enough
+    to justify persisting individual `__param__/` durations (#195)."""
+    count = len(instances)
+    if count < 2 or total_dur < 0.50:
+        return False
+    max_dur = 0.0
+    slow_count = 0
+    for d in instances.values():
+        if d > max_dur:
+            max_dur = d
+        if d >= 0.05:
+            slow_count += 1
+    # Require meaningful single-instance duration and parallelizable headroom outside
+    # the slowest instance (splitting cannot finish faster than max_dur).
+    if max_dur < 0.05 or (total_dur - max_dur) < 0.20:
+        return False
+    # For high-cardinality functions (>32 params), require at least two genuinely slow
+    # instances so a single transient spike on a 1ms param does not persist hundreds of keys.
+    if count > 32 and slow_count < 2:
+        return False
+    return True
+
+
 def _param_base_of(nkey: str):
     sep_idx = nkey.find("::")
     if sep_idx < 0:
@@ -1090,10 +1114,8 @@ class _TimingPlugin:
                     # single-instance shards (#193).
                     slow_params.update(instances)
                     continue
-                if len(instances) < 2:
-                    continue
                 total_dur = self.test_durations.get(base_node, 0.0)
-                if total_dur >= 0.50 or (total_dur >= 0.20 and max(instances.values()) >= 0.05):
+                if _is_worth_caching_params(total_dur, instances):
                     slow_params.update(instances)
         payload = {
             "c": self.counts,

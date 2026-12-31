@@ -2484,6 +2484,7 @@ collect_ignore_glob = ["test_glob_*.py"]
         run_fixture_aware_splitting_regression(binary, pytest_override, tmp_dir)
         run_thread_pool_caps_regression(binary, pytest_override, tmp_dir)
         run_param_split_completeness_regression(binary, pytest_override, tmp_dir)
+        run_param_cache_bloat_regression()
 
         print("All E2E tests passed!")
     finally:
@@ -3863,6 +3864,62 @@ def run_param_split_completeness_regression(
             scheduler,
             cache_five,
         )
+
+
+def run_param_cache_bloat_regression() -> None:
+    """Issue #195: fast high-cardinality parametrized tests (e.g. click's 384x ~1ms
+    test_styling with one spike, or attrs's 256x 3-7ms combo test) must not emit
+    hundreds of __param__/ entries, while genuinely slow parametrized tests still do.
+    """
+    import importlib.util
+
+    worker_path = Path(__file__).resolve().parent.parent / "src" / "worker_script.py"
+    spec = importlib.util.spec_from_file_location("fp_worker_script", worker_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # click-like: 384 fast ~1ms instances with one 0.06s spike.
+    click_style = {f"tests/test_style.py::test_styling[{i}]": 0.001 for i in range(384)}
+    click_style["tests/test_style.py::test_styling[0]"] = 0.06
+    assert not mod._is_worth_caching_params(sum(click_style.values()), click_style)
+
+    # attrs-like: 256 instances at 0.0045s (total 1.152s, max < 0.05s).
+    attrs_combo = {f"tests/test_func.py::test_combo[{i}]": 0.0045 for i in range(256)}
+    assert not mod._is_worth_caching_params(sum(attrs_combo.values()), attrs_combo)
+
+    # Skewed 2-param test: splitting saves only 0.01s.
+    skewed = {
+        "tests/test_s.py::test_skew[0]": 1.0,
+        "tests/test_s.py::test_skew[1]": 0.01,
+    }
+    assert not mod._is_worth_caching_params(sum(skewed.values()), skewed)
+
+    # Genuine slow parametrized test (werkzeug-like): 4 params ~0.2s-0.7s.
+    werkzeug_srv = {
+        "tests/test_serving.py::test_server[http]": 0.5,
+        "tests/test_serving.py::test_server[https]": 0.6,
+        "tests/test_serving.py::test_server[unix socket]": 0.2,
+        "tests/test_serving.py::test_server[reloader]": 0.7,
+    }
+    assert mod._is_worth_caching_params(sum(werkzeug_srv.values()), werkzeug_srv)
+
+    # High-cardinality test with >= 2 genuinely slow instances is still eligible.
+    mixed_big = {f"tests/test_m.py::test_mix[{i}]": 0.001 for i in range(100)}
+    mixed_big["tests/test_m.py::test_mix[10]"] = 0.4
+    mixed_big["tests/test_m.py::test_mix[20]"] = 0.3
+    assert mod._is_worth_caching_params(sum(mixed_big.values()), mixed_big)
+
+    # End-to-end check on _TimingPlugin.to_payload() for unsplit vs explicit split.
+    plugin = mod._TimingPlugin(record_timings=True)
+    plugin._param_by_base["tests/test_func.py::test_combo"] = attrs_combo
+    plugin.test_durations["tests/test_func.py::test_combo"] = sum(attrs_combo.values())
+    plugin._param_by_base["tests/test_serving.py::test_server"] = werkzeug_srv
+    plugin.test_durations["tests/test_serving.py::test_server"] = sum(werkzeug_srv.values())
+    payload = plugin.to_payload()
+    assert "p" in payload
+    assert all(k.startswith("tests/test_serving.py::") for k in payload["p"])
+    assert len(payload["p"]) == 4
 
 
 if __name__ == "__main__":
