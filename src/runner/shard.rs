@@ -143,6 +143,7 @@ pub(super) fn run_shard_process(
     let mut junit_xmls = Vec::new();
     let mut coverage_files = Vec::new();
     let mut aborted = false;
+    let mut has_collection_error = false;
     let mut has_incomplete_chunk = false;
 
     for (chunk_idx, chunk_files) in chunks.into_iter().enumerate() {
@@ -263,6 +264,10 @@ pub(super) fn run_shard_process(
 
         let exit_code = status.code().unwrap_or(1);
         let chunk_outcome = RunOutcome::from_pytest_exit(exit_code);
+        let chunk_collection_error = exit_code == 2;
+        if chunk_collection_error {
+            has_collection_error = true;
+        }
         let chunk_complete = exit_code_has_complete_timings(exit_code, config.fail_fast);
         if !chunk_complete {
             has_incomplete_chunk = true;
@@ -381,7 +386,12 @@ pub(super) fn run_shard_process(
             }
         }
 
-        if config.fail_fast && chunk_outcome == RunOutcome::Failed {
+        if super::should_abort_for_outcome(
+            chunk_outcome,
+            chunk_collection_error,
+            config.fail_fast,
+            config.continue_on_collection_errors,
+        ) {
             ctx.abort.store(true, Ordering::SeqCst);
             break;
         }
@@ -414,6 +424,7 @@ pub(super) fn run_shard_process(
         stderr: combined_stderr,
         counts: total_counts,
         aborted,
+        collection_error: has_collection_error,
         incomplete_timings,
         file_durations,
         test_durations,

@@ -2486,6 +2486,7 @@ collect_ignore_glob = ["test_glob_*.py"]
         run_param_split_completeness_regression(binary, pytest_override, tmp_dir)
         run_param_cache_bloat_regression()
         run_pool_env_parity_regression(binary, pytest_override, tmp_dir)
+        run_collection_error_abort_regression(binary, pytest_override, tmp_dir)
 
         print("All E2E tests passed!")
     finally:
@@ -3985,6 +3986,78 @@ def run_pool_env_parity_regression(
             [str(binary), "--pool-stop", "--pytest", pytest_override],
             repo,
             check=False,
+        )
+
+
+def run_collection_error_abort_regression(
+    binary: Path,
+    pytest_override: str,
+    tmp_dir: Path,
+) -> None:
+    """Issue #189: fatal collection error (exit 2) aborts sibling shards early
+    unless --continue-on-collection-errors is active."""
+    for scheduler in ("--static", "--dynamic"):
+        repo = tmp_dir / f"collect-err-{scheduler.lstrip('-')}"
+        marker = repo / "slow_ran.txt"
+        write_file(
+            repo / "tests" / "test_aaa_broken.py",
+            "import nonexistent_pkg_for_fp_189\n\ndef test_never():\n    assert True\n",
+        )
+        write_file(
+            repo / "tests" / "test_zzz_slow.py",
+            "import time\n"
+            "from pathlib import Path\n\n"
+            "def test_slow():\n"
+            "    time.sleep(2.5)\n"
+            f"    Path({str(marker)!r}).write_text('done', encoding='utf-8')\n"
+            "    assert True\n",
+        )
+        t0 = time.monotonic()
+        res = run_cmd(
+            [
+                str(binary),
+                scheduler,
+                "-j",
+                "2",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+            ],
+            repo,
+            check=False,
+        )
+        elapsed = time.monotonic() - t0
+        assert res.returncode != 0, (scheduler, res.stdout, res.stderr)
+        assert "nonexistent_pkg_for_fp_189" in (res.stdout + res.stderr), (
+            scheduler,
+            res.stdout,
+            res.stderr,
+        )
+        assert not marker.exists(), (
+            f"expected sibling slow test to be aborted on exit 2 ({scheduler}), "
+            f"elapsed={elapsed:.2f}s"
+        )
+
+        # With --continue-on-collection-errors, sibling shard runs to completion.
+        res_cont = run_cmd(
+            [
+                str(binary),
+                scheduler,
+                "-j",
+                "2",
+                "--no-cache",
+                "--pytest",
+                pytest_override,
+                "--",
+                "--continue-on-collection-errors",
+            ],
+            repo,
+            check=False,
+        )
+        assert res_cont.returncode != 0, (scheduler, res_cont.stdout, res_cont.stderr)
+        assert marker.exists(), (
+            f"expected sibling slow test to finish with --continue-on-collection-errors "
+            f"({scheduler}):\n{res_cont.stdout}\n{res_cont.stderr}"
         )
 
 

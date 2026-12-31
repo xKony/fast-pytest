@@ -460,7 +460,11 @@ fn run_dynamic_lanes(
                     &gui_junit,
                     ctx,
                 );
-                if should_abort_on_lane_result(&res, ctx.config.fail_fast) {
+                if should_abort_on_lane_result(
+                    &res,
+                    ctx.config.fail_fast,
+                    ctx.config.continue_on_collection_errors,
+                ) {
                     ctx.abort.store(true, Ordering::SeqCst);
                 }
                 res
@@ -648,10 +652,19 @@ fn has_recorded_shard_data(sr: &ShardResult) -> bool {
 pub(super) fn should_abort_on_lane_result(
     res: &Result<ShardResult, String>,
     fail_fast: bool,
+    continue_on_collection_errors: bool,
 ) -> bool {
     match res {
         Err(_) => true,
-        Ok(sr) => fail_fast && !sr.aborted && sr.outcome == RunOutcome::Failed,
+        Ok(sr) => {
+            !sr.aborted
+                && super::should_abort_for_outcome(
+                    sr.outcome,
+                    sr.collection_error,
+                    fail_fast,
+                    continue_on_collection_errors,
+                )
+        }
     }
 }
 
@@ -668,7 +681,14 @@ fn record_lane_result(
             if sr.aborted || sr.incomplete_timings {
                 acc.mark_failed_targets(targets);
             }
-            if !sr.aborted && ctx.config.fail_fast && sr.outcome == RunOutcome::Failed {
+            if !sr.aborted
+                && super::should_abort_for_outcome(
+                    sr.outcome,
+                    sr.collection_error,
+                    ctx.config.fail_fast,
+                    ctx.config.continue_on_collection_errors,
+                )
+            {
                 ctx.abort.store(true, Ordering::SeqCst);
             }
             if !sr.aborted || has_recorded_shard_data(&sr) {

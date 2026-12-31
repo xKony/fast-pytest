@@ -13,8 +13,8 @@ use crate::process::append_output;
 use crate::progress::LiveCounts;
 use crate::reports::{parse_pytest_summary_counts, TestCounts};
 use crate::runner::{
-    config_has_user_junitxml_with_extra, exit_code_has_complete_timings, RunContext, RunOutcome,
-    ShardResult,
+    config_has_user_junitxml_with_extra, exit_code_has_complete_timings, should_abort_for_outcome,
+    RunContext, RunOutcome, ShardResult,
 };
 use crate::scheduler::WorkQueue;
 
@@ -160,7 +160,12 @@ where
                         }
                     }
                     if let Some(sr) = outcome.shard {
-                        if ctx.config.fail_fast && sr.outcome == RunOutcome::Failed {
+                        if should_abort_for_outcome(
+                            sr.outcome,
+                            sr.collection_error,
+                            ctx.config.fail_fast,
+                            ctx.config.continue_on_collection_errors,
+                        ) {
                             ctx.abort.store(true, Ordering::SeqCst);
                         }
                         // Stream the result to the accumulator immediately instead of retaining
@@ -275,6 +280,7 @@ fn run_persistent_worker(
     let mut completed_units = 0usize;
     let mut batch_seq = 0usize;
     let mut aborted = false;
+    let mut has_collection_error = false;
     let mut serial_worker: Option<WarmWorker> = None;
 
     loop {
@@ -520,6 +526,10 @@ fn run_persistent_worker(
 
         completed_units += batch_unit_count;
         let unit_outcome = RunOutcome::from_pytest_exit(done.exit_code);
+        let unit_collection_error = done.exit_code == 2;
+        if unit_collection_error {
+            has_collection_error = true;
+        }
         unit_outcomes.push(unit_outcome);
 
         let batch_stdout = read_worker_output(&out_path, done.out_bytes);
@@ -600,7 +610,12 @@ fn run_persistent_worker(
             }
         }
 
-        if config.fail_fast && unit_outcome == RunOutcome::Failed {
+        if should_abort_for_outcome(
+            unit_outcome,
+            unit_collection_error,
+            config.fail_fast,
+            config.continue_on_collection_errors,
+        ) {
             abort.store(true, Ordering::SeqCst);
             if stream_started {
                 if let Ok(Some((fin_out, fin_err))) = finish_stream_session(
@@ -691,7 +706,8 @@ fn run_persistent_worker(
             stderr: combined_stderr,
             counts: total_counts,
             aborted,
-            incomplete_timings: aborted,
+            collection_error: has_collection_error,
+            incomplete_timings: aborted || has_collection_error,
             file_durations,
             test_durations,
             param_durations,

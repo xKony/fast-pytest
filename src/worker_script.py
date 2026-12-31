@@ -868,6 +868,7 @@ class _TimingPlugin:
             self._reset_batch_state(bool(req.get("record_timings", True)))
             session.shouldfail = False
             session.shouldstop = False
+            self._collect_failed = False
             prev_testsfailed = getattr(session, "testsfailed", 0)
             batch_error_code = None
             batch_collected = 0

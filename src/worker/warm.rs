@@ -15,8 +15,8 @@ use crate::process::{append_output, ManagedChild};
 use crate::progress::LiveCounts;
 use crate::reports::{parse_pytest_summary_counts, TestCounts};
 use crate::runner::{
-    config_has_user_junitxml_with_extra, exit_code_has_complete_timings, RunContext, RunOutcome,
-    ShardResult,
+    config_has_user_junitxml_with_extra, exit_code_has_complete_timings, should_abort_for_outcome,
+    RunContext, RunOutcome, ShardResult,
 };
 
 use super::command::{
@@ -177,6 +177,7 @@ impl WarmWorker {
             stderr: exec.stderr,
             counts: exec.counts,
             aborted: false,
+            collection_error: exec.collection_error,
             incomplete_timings: exec.incomplete_timings,
             file_durations: exec.file_durations,
             test_durations: exec.test_durations,
@@ -340,6 +341,7 @@ impl WarmWorker {
 
         Ok(Some(BatchExecResult {
             outcome,
+            collection_error: done.exit_code == 2,
             incomplete_timings: !batch_complete,
             stdout: combined_stdout,
             stderr: combined_stderr,
@@ -370,6 +372,7 @@ impl WarmWorker {
 
 struct BatchExecResult {
     outcome: RunOutcome,
+    collection_error: bool,
     incomplete_timings: bool,
     stdout: String,
     stderr: String,
@@ -392,6 +395,7 @@ fn empty_aborted_shard_result(label: String) -> ShardResult {
         stderr: String::new(),
         counts: TestCounts::default(),
         aborted: true,
+        collection_error: false,
         incomplete_timings: true,
         file_durations: BTreeMap::new(),
         test_durations: BTreeMap::new(),
@@ -806,7 +810,12 @@ pub(crate) fn run_static_bucket_warm(
         p.worker_finish_task(&label, 1, LiveCounts::from_test_counts(&exec.counts));
     }
 
-    let retain_worker = if ctx.config.fail_fast && exec.outcome == RunOutcome::Failed {
+    let retain_worker = if should_abort_for_outcome(
+        exec.outcome,
+        exec.collection_error,
+        ctx.config.fail_fast,
+        ctx.config.continue_on_collection_errors,
+    ) {
         ctx.abort.store(true, Ordering::SeqCst);
         false
     } else {
@@ -828,6 +837,7 @@ pub(crate) fn run_static_bucket_warm(
             stderr: exec.stderr,
             counts: exec.counts,
             aborted: false,
+            collection_error: exec.collection_error,
             incomplete_timings: exec.incomplete_timings,
             file_durations: exec.file_durations,
             test_durations: exec.test_durations,

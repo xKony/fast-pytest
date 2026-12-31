@@ -20,7 +20,7 @@ mod shard;
 mod tests;
 
 pub use orchestrate::run_plan;
-pub use pytest_args::has_fail_fast_flag;
+pub use pytest_args::{has_continue_on_collection_errors_flag, has_fail_fast_flag};
 pub(crate) use shard::{chunk_for_cmdline, MAX_CMDLINE_LEN};
 
 /// Outcome of checking whether dynamic work-stealing can run for a plan and pytest command.
@@ -169,6 +169,19 @@ pub(crate) fn exit_code_has_complete_timings(exit_code: i32, fail_fast: bool) ->
     matches!(exit_code, 0 | 5) || (exit_code == 1 && !fail_fast)
 }
 
+/// Returns true when a completed chunk/unit/shard result should trigger aborting
+/// sibling workers and remaining work (`fail_fast` on any failure, or pytest exit
+/// code `2` fatal collection error / interrupt unless `--continue-on-collection-errors`).
+pub(crate) fn should_abort_for_outcome(
+    outcome: RunOutcome,
+    collection_error: bool,
+    fail_fast: bool,
+    continue_on_collection_errors: bool,
+) -> bool {
+    (fail_fast && outcome == RunOutcome::Failed)
+        || (!continue_on_collection_errors && collection_error)
+}
+
 /// Runtime configuration for invoking pytest worker processes.
 #[derive(Debug, Clone)]
 pub struct RunConfig {
@@ -179,6 +192,8 @@ pub struct RunConfig {
     pub junit_output: Option<PathBuf>,
     pub coverage: Option<CoverageConfig>,
     pub fail_fast: bool,
+    /// True when `--continue-on-collection-errors` is active (CLI, addopts, or env).
+    pub continue_on_collection_errors: bool,
     pub scheduler: SchedulerMode,
     /// Absolute paths of explicit CLI file targets (bypass runtime ignore filtering, #152).
     pub explicit_files: Vec<String>,
@@ -222,6 +237,8 @@ pub struct ShardResult {
     pub stderr: String,
     pub counts: TestCounts,
     pub aborted: bool,
+    /// True when any chunk/unit exited with pytest exit code `2` (`INTERRUPTED` / fatal collection error).
+    pub collection_error: bool,
     /// True when any chunk/unit exited abnormally (`exit >= 2`, or `exit == 1` under
     /// fail-fast) or was aborted, so its targets' timings must be discarded.
     pub incomplete_timings: bool,

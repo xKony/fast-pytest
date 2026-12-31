@@ -43,8 +43,8 @@ use pytest_config::{
 };
 use reports::{extract_coverage_config_sources, extract_junitxml_sources};
 use runner::{
-    dynamic_plan_fallback, has_fail_fast_flag, resolve_dynamic_dispatch, run_plan, DynamicDispatch,
-    PytestCmd, RunConfig, RunOutcome,
+    dynamic_plan_fallback, has_continue_on_collection_errors_flag, has_fail_fast_flag,
+    resolve_dynamic_dispatch, run_plan, DynamicDispatch, PytestCmd, RunConfig, RunOutcome,
 };
 use scheduler::{resolve_scheduler_mode, SchedulerMode};
 use worker::{pytest_cmd_extra_args, with_pytest_cmd_extra_args};
@@ -303,6 +303,11 @@ fn run() -> Result<ExitCode, String> {
         env_addopts_raw.as_deref(),
     );
     let fail_fast = flag_sources_match(&extra_flag_sources, &shard_extra_args, has_fail_fast_flag);
+    let continue_on_collection_errors = flag_sources_match(
+        &extra_flag_sources,
+        &shard_extra_args,
+        has_continue_on_collection_errors_flag,
+    );
     let config_addopts_is_default =
         combined_overrides.addopts.is_none() && combined_overrides.config_file.is_none();
     let record_timings = opts.use_cache
@@ -340,6 +345,7 @@ fn run() -> Result<ExitCode, String> {
         junit_output,
         coverage,
         fail_fast,
+        continue_on_collection_errors,
         scheduler: if dynamic_enabled {
             SchedulerMode::Dynamic
         } else {
