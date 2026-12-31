@@ -23,15 +23,18 @@ use std::time::Instant;
 use cache::{
     config_addopts_fingerprint, has_non_cacheable_config_flags, has_partial_run_flags, load_cache,
     merge_param_timings, merge_run_timings, save_cache, set_cache_config_addopts_fp,
-    sync_cache_config_addopts, target_file_key, update_import_costs, update_startup_overhead,
-    update_worker_startup,
+    sync_cache_config_addopts, target_file_key, update_import_costs_excluding,
+    update_startup_overhead, update_worker_startup,
 };
 use changed::{discover_changed_tests, ChangedDiscoveryOptions};
 use cli::{
     format_plan_details, format_plan_summary, format_scheduler_description, parse_args,
     print_shard_result, resolve_path,
 };
-use discovery::{available_cores, discover_test_files_with_overrides, relative_to_root};
+use discovery::{
+    available_cores, detect_local_test_packages, discover_test_files_with_overrides,
+    relative_to_root,
+};
 use gui::{apply_live_display_gui_guard, DisplayEnv};
 use planner::choose_workers_and_build_plan;
 use process::is_cancelled;
@@ -421,7 +424,12 @@ fn run() -> Result<ExitCode, String> {
         }
         update_worker_startup(&mut timing_cache, &summary.worker_startups);
         update_startup_overhead(&mut timing_cache, &summary.startup_overheads);
-        update_import_costs(&mut timing_cache, &summary.collection_samples);
+        let excluded_import_cost_libs = detect_local_test_packages(&opts.root, &tests);
+        update_import_costs_excluding(
+            &mut timing_cache,
+            &summary.collection_samples,
+            &excluded_import_cost_libs,
+        );
         set_cache_config_addopts_fp(&mut timing_cache, save_config_addopts_fp);
         if let Err(e) = save_cache(&opts.cache_file, &timing_cache) {
             eprintln!("fast-pytest: warning: {e}");

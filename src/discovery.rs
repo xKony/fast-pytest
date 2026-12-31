@@ -310,3 +310,25 @@ pub fn discover_test_files_with_config(
 
     Ok(results)
 }
+
+/// Detect top-level local test package directory names (such as `"tests"` or `"test"`)
+/// that hold discovered test files and are not mirrored under `src/`, so import-cost
+/// attribution skips them while preserving intra-suite affinity credits (#190).
+pub fn detect_local_test_packages(root: &Path, tests: &[TestFile]) -> BTreeSet<String> {
+    let mut excluded = BTreeSet::new();
+    for test in tests {
+        let Some((top, _)) = test.key.split_once('/') else {
+            continue;
+        };
+        if !(top.eq_ignore_ascii_case("tests") || top.eq_ignore_ascii_case("test")) {
+            continue;
+        }
+        if excluded.contains(top) {
+            continue;
+        }
+        if root.join(top).is_dir() && !root.join("src").join(top).exists() {
+            excluded.insert(top.to_string());
+        }
+    }
+    excluded
+}

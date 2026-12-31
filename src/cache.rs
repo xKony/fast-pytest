@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use import_costs::{
-    cached_base_collection, cached_import_costs, update_import_costs, CollectionSample,
+    cached_base_collection, cached_import_costs, update_import_costs_excluding, CollectionSample,
 };
 pub use junit::parse_junit_durations;
 

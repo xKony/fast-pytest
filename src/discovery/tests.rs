@@ -676,3 +676,39 @@ fn discover_should_detect_transitive_conftest_tkinter_pil_imagetk_and_qt_fixture
         by_key["tests/test_qt_fixture.py"].gui_imports
     );
 }
+
+#[test]
+fn detect_local_test_packages_should_match_top_level_test_dirs_only() {
+    let guard = crate::process::TempDir::create().expect("create temp dir");
+    let root = guard.path();
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::create_dir_all(root.join("rich")).unwrap();
+    fs::create_dir_all(root.join("src/test")).unwrap();
+    fs::create_dir_all(root.join("test")).unwrap();
+    fs::write(root.join("tests/test_a.py"), "def test_a(): pass\n").unwrap();
+    fs::write(root.join("rich/test_b.py"), "def test_b(): pass\n").unwrap();
+    fs::write(root.join("test/test_c.py"), "def test_c(): pass\n").unwrap();
+
+    let make = |key: &str| TestFile {
+        key: key.to_string(),
+        affinity_imports: BTreeSet::new(),
+        gui_imports: BTreeSet::new(),
+        is_gui_serial: false,
+        conftest_dir: String::new(),
+        is_serial: false,
+        test_nodes: BTreeSet::new(),
+        fixture_groups: Vec::new(),
+        split_safe: true,
+        parametrize_range_hint: 0,
+    };
+    let excluded = super::detect_local_test_packages(
+        root,
+        &[
+            make("tests/test_a.py"),
+            make("rich/test_b.py"),
+            make("test/test_c.py"),
+            make("test_root.py"),
+        ],
+    );
+    assert_eq!(excluded, BTreeSet::from(["tests".to_string()]));
+}

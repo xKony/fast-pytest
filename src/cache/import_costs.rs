@@ -1,6 +1,6 @@
 //! Symmetric, spike-resistant non-negative estimator for per-library import costs.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::{TimingCache, BASE_COLLECTION_KEY, IMPORT_COST_PREFIX, MAX_STARTUP_OVERHEAD_SECS};
 
@@ -226,7 +226,23 @@ pub fn cached_base_collection(cache: &TimingCache) -> Option<f64> {
 ///
 /// Only libraries appearing in `samples` are updated; previously cached libraries absent
 /// from a partial (e.g. `--changed`) run remain untouched.
+#[cfg(test)]
 pub fn update_import_costs(cache: &mut TimingCache, samples: &[CollectionSample]) {
+    update_import_costs_excluding(cache, samples, &BTreeSet::new());
+}
+
+/// Update `cache`'s `__meta__/base_collection_secs` and `__meta__/import_cost/<lib>` entries
+/// from observed `CollectionSample`s using symmetric, spike-resistant non-negative fitting,
+/// excluding any library names in `excluded_libs` (such as local test packages, #190) and
+/// removing stale entries for them.
+pub fn update_import_costs_excluding(
+    cache: &mut TimingCache,
+    samples: &[CollectionSample],
+    excluded_libs: &BTreeSet<String>,
+) {
+    for lib in excluded_libs {
+        cache.remove(&format!("{IMPORT_COST_PREFIX}{lib}"));
+    }
     let valid_samples: Vec<(&[String], f64)> = samples
         .iter()
         .filter(|s| s.secs.is_finite() && s.secs >= 0.0)
@@ -253,7 +269,7 @@ pub fn update_import_costs(cache: &mut TimingCache, samples: &[CollectionSample]
         let mut unique: Vec<&str> = imports
             .iter()
             .map(String::as_str)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && !excluded_libs.contains(*s))
             .collect();
         unique.sort_unstable();
         unique.dedup();
@@ -841,5 +857,37 @@ mod tests {
                 "expected poisoned collinear group to heal symmetrically near 2.0s: {healed:?}"
             );
         }
+    }
+
+    #[test]
+    fn update_import_costs_excluding_should_drop_local_test_package_and_attribute_real_lib() {
+        let mut cache = TimingCache::new();
+        cache.insert(format!("{IMPORT_COST_PREFIX}tests"), 0.2074);
+        let excluded = std::collections::BTreeSet::from(["tests".to_string()]);
+
+        update_import_costs_excluding(
+            &mut cache,
+            &[
+                CollectionSample {
+                    imports: vec!["tests".to_string()],
+                    secs: 0.05,
+                },
+                CollectionSample {
+                    imports: vec!["tests".to_string(), "rich".to_string()],
+                    secs: 0.25,
+                },
+            ],
+            &excluded,
+        );
+
+        let costs = cached_import_costs(&cache);
+        assert!(
+            !costs.contains_key("tests"),
+            "excluded local test package must not remain in import_costs: {costs:?}"
+        );
+        assert!(
+            (costs["rich"] - 0.20).abs() < 0.05,
+            "expected real library cost to be attributed to rich: {costs:?}"
+        );
     }
 }
