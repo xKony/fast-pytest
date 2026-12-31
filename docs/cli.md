@@ -28,14 +28,14 @@ Options accept both `--flag value` and `--flag=value` forms. `-j` also accepts `
 | `--no-cache` | `false` | Disable reading and writing the timing cache. |
 | `--no-split` | `false` | Disable splitting slow outlier files into individual pytest node IDs. |
 | `--split-threshold <F>` | `1.25` | Outlier multiplier over target shard time to trigger file splitting (must be finite and `>= 1.0`). |
-| `--scheduler <MODE>` | `auto` | Parallel scheduling mode: `auto`, `dynamic`, or `static`. |
-| `--static` | — | Alias for `--scheduler static` (pre-assigned LPT shards). |
+| `--scheduler <MODE>` | `auto` | Parallel scheduling mode: `auto` (defaults to streaming `dynamic` when cold/partial/skewed, `static` when warm and balanced), `dynamic`, or `static`. |
+| `--static` | — | Alias for `--scheduler static` (pre-assigned LPT shards; sorted alphabetically when cold). |
 | `--dynamic` | — | Alias for `--scheduler dynamic` (persistent warm workers with guided micro-batching). |
 | `--threads-per-worker <VAL>` | `auto` | Cap unset native thread-pool env vars (`OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `NUMEXPR_NUM_THREADS`, `POLARS_MAX_THREADS`, `LOKY_MAX_CPU_COUNT`) per worker: `auto` (`max(1, cores // workers)` when running `> 1` concurrent workers), a fixed integer `>= 1`, or `off` to disable. |
 | `--pool` | `false` | Acquire pristine pre-warmed standby Python workers (parked right after `import pytest` with zero user code imported) from a background daemon. Each worker executes one run and exits while replacements warm in the background. On acquisition, the caller's environment snapshot (set, overridden, and unset vars) is synced into the worker; interpreter-startup vars (`VIRTUAL_ENV`, `PYTHONPATH`, `PYTHONHASHSEED`, `PYTHONOPTIMIZE`, `PYTHONNOUSERSITE`, `PYTEST_DISABLE_PLUGIN_AUTOLOAD`) key separate pools. Falls back to direct spawning when explicit file targets are passed. |
 | `--pool-stop` | `false` | Stop the background standby pool for this project and exit. |
 | `--junitxml <PATH>`, `--junit-xml <PATH>` | None | Write a merged JUnit XML report across all shards. Also detected when passed after `--`. |
-| `--dry-run` | `false` | Print planned shards/work queue and exit without running `pytest`. |
+| `--dry-run` | `false` | Print planned shards/work queue and exit without running `pytest`. Use with `--static` to inspect static alphabetical shard ordering when diagnosing order-dependent suites. |
 | `-v, --verbose` | `false` | Show full worker stdout/stderr even for passing shards, plus plan details. |
 | `-V, --version` | — | Print version information and exit. |
 | `-h, --help` | — | Print help message and exit. |
@@ -48,6 +48,12 @@ When `--pytest` (or `pytest` in `[tool.fast-pytest]`) is not set, `fast-pytest` 
 2. Active `VIRTUAL_ENV` environment variable
 3. `uv run --no-sync pytest` if `<root>/uv.lock` exists and `uv` is on `PATH`
 4. `pytest` on `PATH`
+
+### Order-Dependent Suites & Dynamic LPT Scheduling
+
+In `auto` mode, cold, partial, and skewed runs use streaming `dynamic` scheduling with Longest Processing Time (LPT) ordering. Suites with latent cross-file global-state mutation (for example, a test that mutates module-level state without restoring it, as seen in `Textualize/rich` where `tests/test_table.py` mutates `rich.box.ASCII.__dict__`) can pass under sequential `pytest` or alphabetical cold `--static` shards and still fail when dynamic LPT dispatches the mutating file before the reader on the same worker.
+
+If a suite fails intermittently or differently under `dynamic` / cold `auto` than under sequential `pytest`, pass `--static` (or set `scheduler = "static"` in `[tool.fast-pytest]`) to keep pre-assigned shards. When cold (no cached durations), static shards preserve alphabetical file order within shards; warm runs still pack by LPT, so fix the shared-state mutation or isolate affected tests with `@pytest.mark.serial` / `--serial-pattern` for long-term determinism.
 
 ### Forwarded Flags with Special Handling
 
