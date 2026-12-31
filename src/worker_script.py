@@ -1480,9 +1480,21 @@ def _run_oneshot(argv) -> int:
     if idx < len(argv) and argv[idx] == "--no-timings":
         record_timings = False
         idx += 1
-    if idx < len(argv) and argv[idx] == "--":
-        idx += 1
-    args = argv[idx:]
+    if idx + 1 < len(argv) and argv[idx] == "--args-file":
+        try:
+            with open(argv[idx + 1], "r", encoding="utf-8") as fh:
+                loaded_args = json.load(fh)
+        except OSError as exc:
+            sys.stderr.write(f"fast-pytest: failed reading args file: {exc}\n")
+            return 2
+        if not isinstance(loaded_args, list):
+            sys.stderr.write("fast-pytest: invalid --args-file payload\n")
+            return 2
+        args = [str(a) for a in loaded_args]
+    else:
+        if idx < len(argv) and argv[idx] == "--":
+            idx += 1
+        args = argv[idx:]
 
     initial_cwd = os.getcwd()
     if initial_cwd not in sys.path:

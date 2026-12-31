@@ -356,6 +356,11 @@ def main(args, plugins=None):
         print("=== 1 failed in 0.03s ===")
         return 1
     return 0
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(main(sys.argv[1:]))
 "#;
     fs::write(tmp.path().join("pytest.py"), stub_pytest).expect("write stub pytest.py");
 
@@ -413,9 +418,9 @@ def main(args, plugins=None):
     let cancel = AtomicBool::new(false);
     let mut reported = Vec::new();
 
-    // A tiny command-line budget forces one file per chunk so shard-0 completes a
-    // chunk before a sibling's fail-fast aborts it mid-flight.
-    let summary = run_plan_with_options(&plan, &config, 1, &cancel, None, |sr| {
+    // A tiny command-line budget on the non-plugin wrapper path forces one file per
+    // chunk so shard-0 completes a chunk before a sibling's fail-fast aborts it mid-flight.
+    let summary = run_plan_with_options(&plan, &config, 1, &cancel, Some(None), |sr| {
         reported.push((
             sr.label.clone(),
             sr.aborted,
@@ -665,4 +670,87 @@ def main(args, plugins=None):
     assert_eq!(summary.outcome, RunOutcome::Passed);
     assert_eq!(summary.collection_samples.len(), 1);
     assert_eq!(summary.collection_samples[0].imports, vec!["openpyxl"]);
+}
+
+#[test]
+fn run_plan_static_should_use_args_file_without_chunking_on_small_cmdline_limit() {
+    let python = find_test_python();
+    let tmp = TempDir::create().expect("create test temp dir");
+    let stub_pytest = r#"
+class _FakeReport:
+    def __init__(self, nodeid, when, outcome, duration):
+        self.nodeid = nodeid
+        self.when = when
+        self.outcome = outcome
+        self.duration = duration
+
+
+def main(args, plugins=None):
+    assert plugins, "expected _TimingPlugin"
+    plugin = plugins[0]
+    plugin.pytest_configure(None)
+    plugin.pytest_sessionstart(None)
+    plugin.pytest_collection_finish(None)
+    targets = [a for a in args if a.endswith('.py') or '::' in a]
+    print(f"INVOKED_COUNT={len(targets)}")
+    for t in targets:
+        print(f"TARGET={t}")
+        plugin.pytest_runtest_logreport(_FakeReport(f"{t}::test_ok" if "::" not in t else t, "call", "passed", 0.05))
+    plugin.pytest_sessionfinish(None, 0)
+    return 0
+"#;
+    fs::write(tmp.path().join("pytest.py"), stub_pytest).expect("write stub pytest.py");
+
+    let files = vec![
+        "tests/test_make.py::test_a[0]".to_string(),
+        "tests/test_make.py::test_a[1]".to_string(),
+        "tests/test_make.py::test_a[2]".to_string(),
+        "tests/test_other.py".to_string(),
+    ];
+    let plan = ExecutionPlan {
+        parallel_buckets: vec![Bucket {
+            id: 0,
+            files,
+            estimated_secs: 0.2,
+            import_overhead_secs: 0.0,
+            affinity_groups: vec![],
+        }],
+        work_units: vec![],
+        gui_files: vec![],
+        gui_folded_files: Vec::new(),
+        serial_files: vec![],
+        serial_affinity_imports: vec![],
+        split_files: 0,
+        split_test_count: 0,
+        has_cold_estimates: false,
+        expected_param_sets: std::collections::BTreeMap::new(),
+    };
+    let config = RunConfig {
+        root: tmp.path().to_path_buf(),
+        pytest_cmd: PytestCmd::new(python, vec!["-m".to_string(), "pytest".to_string()]),
+        extra_args: vec![],
+        record_timings: true,
+        junit_output: None,
+        coverage: None,
+        fail_fast: false,
+        scheduler: SchedulerMode::Static,
+        explicit_files: Vec::new(),
+        pytest_addopts_env: None,
+        threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
+        use_pool: false,
+    };
+    let cancel = AtomicBool::new(false);
+    let mut shard_outputs = Vec::new();
+    let summary = run_plan_with_options(&plan, &config, 1, &cancel, None, |sr| {
+        shard_outputs.push(sr.stdout.clone());
+    })
+    .expect("static args-file run");
+
+    assert_eq!(summary.outcome, RunOutcome::Passed);
+    assert_eq!(shard_outputs.len(), 1);
+    assert!(
+        shard_outputs[0].contains("INVOKED_COUNT=4"),
+        "expected single Python invocation with all 4 targets (#196), got:\n{}",
+        shard_outputs[0]
+    );
 }

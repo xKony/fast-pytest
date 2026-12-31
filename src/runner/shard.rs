@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use crate::cache::{parse_junit_durations, target_file_key, CollectionSample};
 use crate::discovery::available_cores;
+use crate::json::push_json_string;
 use crate::process::{append_output, run_child_cancellable};
 use crate::progress::LiveCounts;
 use crate::reports::{parse_pytest_summary_counts, TestCounts};
@@ -115,7 +116,17 @@ pub(super) fn run_shard_process(
             0
         };
 
-    let chunks = chunk_for_cmdline(files, base_len, ctx.max_cmdline_len, String::len);
+    let chunks = if static_plugin.is_some() {
+        // Static `--oneshot` workers read targets from a JSON `--args-file`, avoiding
+        // MAX_CMDLINE_LEN chunking so every shard runs in a single Python/pytest process (#196).
+        if files.is_empty() {
+            Vec::new()
+        } else {
+            vec![files]
+        }
+    } else {
+        chunk_for_cmdline(files, base_len, ctx.max_cmdline_len, String::len)
+    };
     let multi_chunk = chunks.len() > 1;
 
     let start = Instant::now();
@@ -161,8 +172,25 @@ pub(super) fn run_shard_process(
             }
         });
 
+        let mut args_file_path: Option<std::path::PathBuf> = None;
         let (mut cmd, spawn_program) =
             if let (Some(plugin), Some(ref summary_path)) = (static_plugin, &chunk_summary_path) {
+                let mut pytest_args = Vec::with_capacity(
+                    plugin.python_cmd.extra_pytest_args.len()
+                        + config.extra_args.len()
+                        + chunk_files.len()
+                        + usize::from(inject_junit),
+                );
+                pytest_args.extend(plugin.python_cmd.extra_pytest_args.iter().cloned());
+                if inject_junit {
+                    pytest_args.push(format!("--junitxml={}", chunk_junit_path.display()));
+                }
+                pytest_args.extend(config.extra_args.iter().cloned());
+                pytest_args.extend(chunk_files.iter().cloned());
+                let args_path = ctx
+                    .temp_dir
+                    .join(format!("args-{shard_id}-{chunk_idx}.json"));
+                write_args_file(&args_path, &pytest_args)?;
                 let mut cmd = Command::new(&plugin.python_cmd.program);
                 cmd.args(&plugin.python_cmd.prefix_args);
                 cmd.arg(plugin.script_path);
@@ -171,8 +199,9 @@ pub(super) fn run_shard_process(
                 if !config.record_timings {
                     cmd.arg("--no-timings");
                 }
-                cmd.arg("--");
-                cmd.args(&plugin.python_cmd.extra_pytest_args);
+                cmd.arg("--args-file");
+                cmd.arg(&args_path);
+                args_file_path = Some(args_path);
                 apply_explicit_files_env(&mut cmd, &config.explicit_files);
                 if let Some(guards_path) = ctx.param_guards_path {
                     cmd.env("FAST_PYTEST_PARAM_GUARDS", guards_path);
@@ -181,6 +210,11 @@ pub(super) fn run_shard_process(
             } else {
                 let mut cmd = Command::new(&config.pytest_cmd.program);
                 cmd.args(&config.pytest_cmd.args);
+                if inject_junit {
+                    cmd.arg(format!("--junitxml={}", chunk_junit_path.display()));
+                }
+                cmd.args(&config.extra_args);
+                cmd.args(chunk_files);
                 (cmd, config.pytest_cmd.program.as_path())
             };
 
@@ -206,13 +240,6 @@ pub(super) fn run_shard_process(
             coverage_files.push(cov_file);
         }
 
-        if inject_junit {
-            cmd.arg(format!("--junitxml={}", chunk_junit_path.display()));
-        }
-
-        cmd.args(&config.extra_args);
-        cmd.args(chunk_files);
-
         if let Some(p) = ctx.progress {
             let task_label = match chunk_files {
                 [] => label.clone(),
@@ -223,9 +250,12 @@ pub(super) fn run_shard_process(
         }
 
         let chunk_start = Instant::now();
-        let Some((status, stdout_bytes, stderr_bytes)) =
-            run_child_cancellable(&mut cmd, &label, spawn_program, ctx.cancel, ctx.abort)?
-        else {
+        let child_res =
+            run_child_cancellable(&mut cmd, &label, spawn_program, ctx.cancel, ctx.abort);
+        if let Some(ref args_path) = args_file_path {
+            let _ = fs::remove_file(args_path);
+        }
+        let Some((status, stdout_bytes, stderr_bytes)) = child_res? else {
             aborted = true;
             break;
         };
@@ -395,6 +425,21 @@ pub(super) fn run_shard_process(
         junit_xmls,
         coverage_files,
     })
+}
+
+fn write_args_file(path: &Path, args: &[String]) -> Result<(), String> {
+    let mut json = String::from("[");
+    for (i, arg) in args.iter().enumerate() {
+        if arg.contains('\0') {
+            return Err("invalid pytest argument containing NUL byte".to_string());
+        }
+        if i > 0 {
+            json.push(',');
+        }
+        push_json_string(&mut json, arg);
+    }
+    json.push(']');
+    fs::write(path, json).map_err(|e| format!("failed to write shard args file: {e}"))
 }
 
 #[cfg(test)]
