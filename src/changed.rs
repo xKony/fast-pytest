@@ -252,12 +252,16 @@ pub fn discover_changed_tests(opts: &ChangedDiscoveryOptions<'_>) -> Result<Vec<
             if let Some(node_suffix) = node_suffix {
                 node_targets.insert(norm.clone(), format!("{norm}{node_suffix}"));
             }
-        } else if norm.is_empty() {
+            continue;
+        }
+        if norm.is_empty() {
             walk_all_dirs = true;
-            explicit_dir_keys.insert(norm);
         } else {
             dir_prefixes.push(format!("{norm}/"));
             explicit_dir_roots.push(r.clone());
+        }
+        // Configured testpaths set the search scope but do not override collect_ignore.
+        if !opts.search_paths.is_empty() {
             explicit_dir_keys.insert(norm);
         }
     }
@@ -305,7 +309,8 @@ pub fn discover_changed_tests(opts: &ChangedDiscoveryOptions<'_>) -> Result<Vec<
             return;
         }
         let is_explicit_file = explicit_file_keys.contains(&key);
-        let in_dir_scope = matches_python_files(&python_files, name, &key)
+        let in_dir_scope = name != "conftest.py"
+            && matches_python_files(&python_files, name, &key)
             && (walk_all_dirs || dir_prefixes.iter().any(|p| key.starts_with(p)));
         candidates.push(PyCandidate {
             key,

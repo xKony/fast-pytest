@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+- Made `--changed` respect directory ignores under configured `testpaths` and exclude `conftest.py` from test discovery unless explicitly targeted, even with `python_files = *.py` (#176).
+
 ## [0.3.0] - 2026-12-23
 
 ### Added
