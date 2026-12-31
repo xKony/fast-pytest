@@ -248,6 +248,7 @@ pub fn discover_changed_tests(opts: &ChangedDiscoveryOptions<'_>) -> Result<Vec<
     let mut dir_prefixes: Vec<String> = Vec::new();
     let mut node_targets: BTreeMap<String, String> = BTreeMap::new();
     let mut walk_all_dirs = false;
+    let explicit_dirs_allowed = !opts.search_paths.is_empty();
     for (r, node_suffix) in &roots_to_walk {
         let rel = relative_to_root(root, r).unwrap_or(Cow::Borrowed(r.as_path()));
         let norm = normalize_rel_path(&rel);
@@ -258,11 +259,15 @@ pub fn discover_changed_tests(opts: &ChangedDiscoveryOptions<'_>) -> Result<Vec<
             }
         } else if norm.is_empty() {
             walk_all_dirs = true;
-            explicit_dir_keys.insert(norm);
+            if explicit_dirs_allowed {
+                explicit_dir_keys.insert(norm);
+            }
         } else {
             dir_prefixes.push(format!("{norm}/"));
             explicit_dir_roots.push(r.clone());
-            explicit_dir_keys.insert(norm);
+            if explicit_dirs_allowed {
+                explicit_dir_keys.insert(norm);
+            }
         }
     }
 
@@ -310,7 +315,8 @@ pub fn discover_changed_tests(opts: &ChangedDiscoveryOptions<'_>) -> Result<Vec<
             return;
         }
         let is_explicit_file = explicit_file_keys.contains(&key);
-        let in_dir_scope = matches_python_files(&python_files, name, &key)
+        let in_dir_scope = name != "conftest.py"
+            && matches_python_files(&python_files, name, &key)
             && (walk_all_dirs || dir_prefixes.iter().any(|p| key.starts_with(p)));
         candidates.push(PyCandidate {
             key,

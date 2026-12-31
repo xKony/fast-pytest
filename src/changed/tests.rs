@@ -745,3 +745,98 @@ fn discover_changed_tests_should_skip_default_and_cli_norecursedirs() {
     .collect();
     assert_eq!(cli_keys, vec!["tests/test_real.py".to_string()]);
 }
+
+#[test]
+fn discover_changed_tests_should_be_subset_of_normal_discovery_for_collect_ignore_and_conftest() {
+    use crate::discovery::discover_test_files_with_config;
+    use crate::pytest_config::{load_pytest_config_with_overrides, PytestOverrides};
+
+    let _guard = crate::process::TempDir::create().expect("create temp repo");
+    let repo_root = _guard.path().to_path_buf();
+    fs::create_dir_all(repo_root.join("tests/ignored_dir")).unwrap();
+    init_test_repo(&repo_root);
+
+    fs::write(
+        repo_root.join("pyproject.toml"),
+        "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\npython_files = [\"*.py\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_root.join("tests/conftest.py"),
+        "collect_ignore = [\"ignored_dir\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_root.join("tests/ignored_dir/test_skip.py"),
+        "def test_s(): pass\n",
+    )
+    .unwrap();
+    fs::write(repo_root.join("tests/test_keep.py"), "def test_k(): pass\n").unwrap();
+    run_test_git(&repo_root, &["add", "."]);
+    run_test_git(&repo_root, &["commit", "-q", "-m", "init"]);
+
+    // Modify both files (without touching pyproject.toml/conftest.py so full-run trigger is skipped).
+    fs::write(
+        repo_root.join("tests/ignored_dir/test_skip.py"),
+        "def test_s(): pass\n# edit\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_root.join("tests/test_keep.py"),
+        "def test_k(): pass\n# edit\n",
+    )
+    .unwrap();
+
+    let cfg = load_pytest_config_with_overrides(&repo_root, None, &PytestOverrides::default());
+    let normal_keys: BTreeSet<String> = discover_test_files_with_config(&repo_root, &[], &[], &cfg)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.key)
+        .collect();
+    let cache = repo_root.join(".fast-pytest-cache.json");
+    let changed_keys: BTreeSet<String> = discover_changed_tests(&repo_root, &[], &[], None, &cache)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.key)
+        .collect();
+
+    assert_eq!(normal_keys, ["tests/test_keep.py".to_string()].into());
+    assert_eq!(changed_keys, normal_keys);
+    assert!(changed_keys.is_subset(&normal_keys));
+
+    // When the user explicitly passes tests/ignored_dir, both normal and --changed bypass
+    // collect_ignore on the explicit dir target, while still excluding conftest.py.
+    let explicit_paths = vec![repo_root.join("tests/ignored_dir")];
+    let normal_explicit: BTreeSet<String> =
+        discover_test_files_with_config(&repo_root, &explicit_paths, &[], &cfg)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.key)
+            .collect();
+    let changed_explicit: BTreeSet<String> =
+        discover_changed_tests(&repo_root, &explicit_paths, &[], None, &cache)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.key)
+            .collect();
+    assert_eq!(
+        normal_explicit,
+        ["tests/ignored_dir/test_skip.py".to_string()].into()
+    );
+    assert_eq!(changed_explicit, normal_explicit);
+
+    // Modifying tests/conftest.py under python_files = ["*.py"] must not select conftest.py.
+    fs::write(
+        repo_root.join("tests/conftest.py"),
+        "collect_ignore = [\"ignored_dir\"]\n# comment\n",
+    )
+    .unwrap();
+    let changed_with_conftest: BTreeSet<String> =
+        discover_changed_tests(&repo_root, &[], &[], None, &cache)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.key)
+            .collect();
+    assert!(!changed_with_conftest.contains("tests/conftest.py"));
+    assert!(changed_with_conftest.is_subset(&normal_keys));
+}
