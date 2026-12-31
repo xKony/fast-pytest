@@ -611,6 +611,99 @@ fn build_plan_should_cold_split_single_file_across_workers_and_preserve_fixture_
 }
 
 #[test]
+fn build_plan_should_cap_split_fanout_and_preserve_every_test_node() {
+    let names: Vec<String> = (0..200).map(|i| format!("test_{i:03}")).collect();
+    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut test = make_splittable_test("tests/test_many.py", &[], &name_refs, true);
+    let mut cache = TimingCache::new();
+    cache.insert("tests/test_many.py".to_string(), 20.0);
+    for name in &names {
+        cache.insert(format!("tests/test_many.py::{name}"), 0.1);
+    }
+    // An entangled fixture group must stay in one chunk even after coalescing.
+    test.fixture_groups = vec![
+        vec![
+            "tests/test_many.py::test_000".to_string(),
+            "tests/test_many.py::test_001".to_string(),
+        ],
+        vec![
+            "tests/test_many.py::test_198".to_string(),
+            "tests/test_many.py::test_199".to_string(),
+        ],
+    ];
+
+    let jobs = 6;
+    let plan = build_plan(&[test], &cache, jobs);
+    assert_eq!(plan.split_files, 1);
+    assert!(
+        plan.work_units.len() <= jobs * 2,
+        "split fan-out must be capped to 2x workers, got {}",
+        plan.work_units.len()
+    );
+    assert_eq!(
+        plan.work_units.len(),
+        2,
+        "high-cardinality splits collapse to a couple of coarse chunks"
+    );
+    let mut seen: Vec<String> = Vec::new();
+    for unit in &plan.work_units {
+        seen.push(unit.target.clone());
+        seen.extend(unit.grouped_targets.iter().cloned());
+    }
+    for name in &names {
+        let node = format!("tests/test_many.py::{name}");
+        assert_eq!(
+            seen.iter().filter(|t| *t == &node).count(),
+            1,
+            "{node} scheduled exactly once"
+        );
+    }
+    assert_eq!(plan.split_test_count, names.len());
+    for (first, second) in [
+        (
+            "tests/test_many.py::test_000",
+            "tests/test_many.py::test_001",
+        ),
+        (
+            "tests/test_many.py::test_198",
+            "tests/test_many.py::test_199",
+        ),
+    ] {
+        let unit = plan
+            .work_units
+            .iter()
+            .find(|u| u.target == first || u.grouped_targets.iter().any(|t| t == first))
+            .expect("fixture member scheduled");
+        let members = std::iter::once(unit.target.as_str())
+            .chain(unit.grouped_targets.iter().map(String::as_str))
+            .collect::<Vec<_>>();
+        let same = members.contains(&first) && members.contains(&second);
+        assert!(same, "fixture group must remain together: {unit:?}");
+    }
+    // Coalesced chunks keep both the raw and floored duration sums consistent.
+    let est_sum: f64 = plan.work_units.iter().map(|u| u.estimated_secs).sum();
+    assert!(
+        (est_sum - 20.0).abs() < 0.5,
+        "unexpected estimate sum {est_sum}"
+    );
+}
+
+#[test]
+fn build_plan_should_cold_split_coalesced_when_fewer_files_than_workers() {
+    let names: Vec<String> = (0..40).map(|i| format!("test_{i:03}")).collect();
+    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let test = make_splittable_test("tests/test_many.py", &[], &name_refs, true);
+    let plan = build_plan(&[test], &TimingCache::new(), 4);
+    assert_eq!(plan.split_files, 1);
+    assert!(
+        plan.work_units.len() <= 8,
+        "cold coalescing must cap fan-out, got {}",
+        plan.work_units.len()
+    );
+    assert_eq!(plan.split_test_count, 40);
+}
+
+#[test]
 fn build_plan_should_expand_slow_parametrized_node_when_fingerprint_matches() {
     use crate::cache::{
         content_fingerprint_f64, PARAM_COUNT_PREFIX, PARAM_DURATION_PREFIX, PARAM_FILE_FP_PREFIX,

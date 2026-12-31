@@ -409,7 +409,12 @@ impl<'a> ImportCostEvaluator<'a> {
                 let base = self.base_units[idx];
                 if let Some(ref split) = profile.split {
                     if profile.est > cutoff {
-                        for unit in &split.units {
+                        let Some(coalesced) = super::split_for_workers(split, p, profile.est)
+                        else {
+                            units_p.push(base);
+                            continue;
+                        };
+                        for unit in &coalesced.units {
                             units_p.push(InternedUnit {
                                 target: unit.target,
                                 extra_targets: &[],
@@ -630,8 +635,13 @@ fn tune_with_constant_overhead(
         for profile in profiles {
             if let Some(ref split) = profile.split {
                 if profile.est > cutoff {
-                    t_max_p = t_max_p.max(split.slowest_node);
-                    work_units_p += split.units.len();
+                    if let Some(coalesced) = super::split_for_workers(split, p, profile.est) {
+                        t_max_p = t_max_p.max(coalesced.slowest_node);
+                        work_units_p += coalesced.units.len();
+                    } else {
+                        t_max_p = t_max_p.max(profile.est);
+                        work_units_p += 1;
+                    }
                     continue;
                 }
             }

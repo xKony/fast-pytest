@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -40,6 +41,12 @@ const MIN_SPLIT_SAVING_SECS: f64 = 0.10;
 /// slow outlier file so heavily skewed files do not pay extra import overhead for
 /// negligible wall-clock gain.
 const MIN_SPLIT_SAVING_RATIO: f64 = 0.20;
+
+/// A split file with more than this many units per requested worker is considered
+/// high-cardinality (many tiny test items). Its units are coalesced into coarse chunks
+/// instead of scattering hundreds of node IDs across workers and repeatedly collecting
+/// the same module, which costs more than the balance gain.
+const COARSE_SPLIT_FANOUT_MULTIPLE: usize = 4;
 
 /// Maximum number of import names displayed in affinity summaries before collapsing the rest.
 const MAX_DISPLAY_IMPORTS: usize = 5;
@@ -224,6 +231,8 @@ struct SplitUnit<'a> {
     target: &'a str,
     grouped_targets: Vec<&'a str>,
     estimated_secs: f64,
+    /// Raw observed (or cold-estimated) duration before the 10ms scheduling floor.
+    raw_secs: f64,
 }
 
 #[derive(Clone)]
@@ -236,6 +245,105 @@ struct SplitCandidate<'a> {
 struct FileProfile<'a> {
     est: f64,
     split: Option<SplitCandidate<'a>>,
+}
+
+/// Min-heap entry used to coalesce the smallest split units first.
+struct SplitChunkOrder {
+    secs: f64,
+    index: usize,
+}
+
+impl PartialEq for SplitChunkOrder {
+    fn eq(&self, other: &Self) -> bool {
+        self.secs.to_bits() == other.secs.to_bits() && self.index == other.index
+    }
+}
+
+impl Eq for SplitChunkOrder {}
+
+impl PartialOrd for SplitChunkOrder {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SplitChunkOrder {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Reverse the duration comparison so `BinaryHeap` pops the lightest unit first;
+        // ties resolve to the earliest unit for deterministic output.
+        other
+            .secs
+            .total_cmp(&self.secs)
+            .then_with(|| other.index.cmp(&self.index))
+    }
+}
+
+fn split_chunk_cap(unit_count: usize, requested_workers: usize) -> usize {
+    if unit_count > requested_workers.saturating_mul(COARSE_SPLIT_FANOUT_MULTIPLE) {
+        requested_workers.min(2)
+    } else {
+        unit_count
+    }
+}
+
+fn merge_split_units<'a>(first: SplitUnit<'a>, second: SplitUnit<'a>) -> SplitUnit<'a> {
+    let mut grouped_targets = first.grouped_targets;
+    if first.target != second.target {
+        grouped_targets.push(second.target);
+    }
+    grouped_targets.extend(second.grouped_targets);
+    SplitUnit {
+        target: first.target,
+        grouped_targets,
+        estimated_secs: first.estimated_secs + second.estimated_secs,
+        raw_secs: first.raw_secs + second.raw_secs,
+    }
+}
+
+/// Coalesce split units into at most `max_chunks` coarse chunks by repeatedly merging the
+/// two lightest units. Each input unit (including any fixture group) is always kept
+/// intact, so all original test node IDs are still scheduled exactly once.
+fn coalesce_split_units<'a>(units: Vec<SplitUnit<'a>>, max_chunks: usize) -> Vec<SplitUnit<'a>> {
+    let max_chunks = max_chunks.max(1);
+    if units.len() <= max_chunks {
+        return units;
+    }
+    let mut chunks: Vec<Option<SplitUnit<'a>>> = units.into_iter().map(Some).collect();
+    let mut heap: BinaryHeap<SplitChunkOrder> = chunks
+        .iter()
+        .enumerate()
+        .filter_map(|(index, unit)| {
+            unit.as_ref().map(|u| SplitChunkOrder {
+                secs: u.estimated_secs,
+                index,
+            })
+        })
+        .collect();
+    while heap.len() > max_chunks {
+        let (Some(a), Some(b)) = (heap.pop(), heap.pop()) else {
+            break;
+        };
+        let (first_idx, second_idx) = if a.index <= b.index {
+            (a.index, b.index)
+        } else {
+            (b.index, a.index)
+        };
+        let (Some(first), Some(second)) = (
+            chunks.get_mut(first_idx).and_then(Option::take),
+            chunks.get_mut(second_idx).and_then(Option::take),
+        ) else {
+            continue;
+        };
+        let merged = merge_split_units(first, second);
+        let new_index = chunks.len();
+        let secs = merged.estimated_secs;
+        chunks.push(Some(merged));
+        heap.push(SplitChunkOrder {
+            secs,
+            index: new_index,
+        });
+    }
+    chunks.into_iter().flatten().collect()
 }
 
 /// Choose worker count and build the execution plan in one pass so `verified_split_candidate`
@@ -390,6 +498,16 @@ fn build_plan_internal<'a>(
                 None => verified_split_candidate(test, est, cache, root),
             };
             if let Some(split) = split_opt {
+                let Some(split) = split_for_workers(&split, requested_workers, est) else {
+                    work_units.push(WorkUnit {
+                        target: test.key.clone(),
+                        grouped_targets: Vec::new(),
+                        estimated_secs: est,
+                        affinity_imports: shared_imports,
+                        conftest_dir: test.conftest_dir.clone(),
+                    });
+                    continue;
+                };
                 split_files += 1;
                 for (base_node, param_ids) in split.expanded_params {
                     expected_param_sets.insert(
@@ -422,7 +540,7 @@ fn build_plan_internal<'a>(
             && few_files_cold_split
             && !cache.contains_key(&test.key)
         {
-            if let Some(cold_units) = cold_split_units(test, est) {
+            if let Some(cold_units) = cold_split_units(test, est, requested_workers) {
                 split_files += 1;
                 for unit in cold_units {
                     split_test_count += 1 + unit.grouped_targets.len();
@@ -540,10 +658,34 @@ fn verified_split_candidate<'a>(
     })
 }
 
+/// Return a clone of `split` whose units are coalesced to at most `max_chunks`, then
+/// re-verify that the coarser chunks still provide enough critical-path reduction to
+/// justify splitting. Returns `None` when coalescing removes the benefit of splitting.
+fn split_for_workers<'a>(
+    split: &SplitCandidate<'a>,
+    requested_workers: usize,
+    est: f64,
+) -> Option<SplitCandidate<'a>> {
+    let mut coalesced = split.clone();
+    let max_chunks = split_chunk_cap(split.units.len(), requested_workers);
+    coalesced.units = coalesce_split_units(split.units.clone(), max_chunks);
+    let raw_durations: Vec<f64> = coalesced
+        .units
+        .iter()
+        .map(|u| u.raw_secs.max(0.0))
+        .collect();
+    coalesced.slowest_node = worth_splitting_slowest_node(est, &raw_durations)?;
+    Some(coalesced)
+}
+
 /// Build equal-weight split units for an uncached, split-safe test file when a cold run
 /// has fewer files than requested workers. Preserves `fixture_groups` atomically so
 /// module/class-scoped fixtures never execute more than once.
-fn cold_split_units<'a>(test: &'a TestFile, est: f64) -> Option<Vec<SplitUnit<'a>>> {
+fn cold_split_units<'a>(
+    test: &'a TestFile,
+    est: f64,
+    requested_workers: usize,
+) -> Option<Vec<SplitUnit<'a>>> {
     if test.is_serial || test.is_gui_serial || !test.split_safe || test.test_nodes.len() < 2 {
         return None;
     }
@@ -578,16 +720,20 @@ fn cold_split_units<'a>(test: &'a TestFile, est: f64) -> Option<Vec<SplitUnit<'a
     }
     let total_nodes = test.test_nodes.len().max(1) as f64;
     let per_node = (est / total_nodes).max(0.02);
-    Some(
-        raw_units
-            .into_iter()
-            .map(|(target, grouped_targets, size)| SplitUnit {
+    let units: Vec<SplitUnit<'a>> = raw_units
+        .into_iter()
+        .map(|(target, grouped_targets, size)| {
+            let raw_secs = per_node * size as f64;
+            SplitUnit {
                 target,
                 grouped_targets,
-                estimated_secs: per_node * size as f64,
-            })
-            .collect(),
-    )
+                estimated_secs: raw_secs,
+                raw_secs,
+            }
+        })
+        .collect();
+    let max_chunks = split_chunk_cap(units.len(), requested_workers);
+    Some(coalesce_split_units(units, max_chunks))
 }
 
 fn expand_slow_param_node<'a>(
@@ -622,6 +768,7 @@ fn expand_slow_param_node<'a>(
             target: param_id,
             grouped_targets: Vec::new(),
             estimated_secs: raw.max(0.01),
+            raw_secs: raw,
         });
     }
     expanded_params.push((node_id, param_ids));
@@ -658,6 +805,7 @@ fn build_split_units<'a>(
                 target: node_id,
                 grouped_targets: Vec::new(),
                 estimated_secs: raw.max(0.01),
+                raw_secs: raw,
             });
         }
         return Some((units, raw_durations, expanded_params));
@@ -692,6 +840,7 @@ fn build_split_units<'a>(
             target: first_key,
             grouped_targets,
             estimated_secs: raw_sum.max(0.01),
+            raw_secs: raw_sum,
         });
     }
 
@@ -716,6 +865,7 @@ fn build_split_units<'a>(
             target: node_id,
             grouped_targets: Vec::new(),
             estimated_secs: raw.max(0.01),
+            raw_secs: raw,
         });
     }
 
