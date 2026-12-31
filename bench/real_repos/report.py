@@ -56,7 +56,11 @@ def _fmt_cache_state(state: dict[str, Any] | None) -> str:
         return "missing"
     if state.get("parse_error"):
         return "invalid"
-    return f"{state.get('file_entries', 0)}f/{state.get('test_entries', 0)}t"
+    base = f"{state.get('file_entries', 0)}f/{state.get('test_entries', 0)}t"
+    param_entries = state.get("param_entries", 0)
+    if param_entries:
+        return f"{base}/{param_entries}p"
+    return base
 
 
 def render_markdown_report(record: dict[str, Any], *, redact: bool = True) -> str:

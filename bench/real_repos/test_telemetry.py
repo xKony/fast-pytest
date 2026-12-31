@@ -19,7 +19,7 @@ from real_repos.env_info import run_monitored_subprocess  # noqa: E402
 from real_repos.orchestrator import _parse_env_pairs  # noqa: E402
 from real_repos.parity import normalize_counts_for_junit_comparison, parse_junit_report  # noqa: E402
 from real_repos.repo_setup import _detect_dependency_groups, resolve_dependency_groups  # noqa: E402
-from real_repos.report import compare_runs, render_markdown_report  # noqa: E402
+from real_repos.report import _fmt_cache_state, compare_runs, render_markdown_report  # noqa: E402
 from real_repos.runner import (  # noqa: E402
     BinarySpec,
     _build_dry_run_cmd,
@@ -52,7 +52,18 @@ class TestTelemetryAndSetup(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
             missing = _inspect_cache(d / "nope.json")
-            self.assertEqual(missing, {"exists": False, "file_entries": 0, "test_entries": 0, "meta_entries": 0})
+            self.assertEqual(
+                missing,
+                {
+                    "exists": False,
+                    "file_entries": 0,
+                    "test_entries": 0,
+                    "meta_entries": 0,
+                    "param_entries": 0,
+                    "param_cnt_entries": 0,
+                    "param_fp_entries": 0,
+                },
+            )
 
             cache_path = d / "cache.json"
             cache_path.write_text(
@@ -60,6 +71,10 @@ class TestTelemetryAndSetup(unittest.TestCase):
                     {
                         "__meta__/startup_overhead_secs": 1.2,
                         "__meta__/worker_startup_secs": 0.4,
+                        "__param__/tests/test_a.py::test_one[0]": 0.25,
+                        "__param__/tests/test_a.py::test_one[1]": 0.25,
+                        "__param_cnt__/tests/test_a.py::test_one": 2.0,
+                        "__param_fp__/tests/test_a.py": 12345.0,
                         "tests/test_a.py": 2.0,
                         "tests/test_a.py::test_one": 0.5,
                         "tests/test_b.py": 1.0,
@@ -69,7 +84,20 @@ class TestTelemetryAndSetup(unittest.TestCase):
             )
             self.assertEqual(
                 _inspect_cache(cache_path),
-                {"exists": True, "file_entries": 2, "test_entries": 1, "meta_entries": 2},
+                {
+                    "exists": True,
+                    "file_entries": 2,
+                    "test_entries": 1,
+                    "meta_entries": 2,
+                    "param_entries": 2,
+                    "param_cnt_entries": 1,
+                    "param_fp_entries": 1,
+                },
+            )
+            self.assertEqual(_fmt_cache_state(_inspect_cache(cache_path)), "2f/1t/2p")
+            self.assertEqual(
+                _fmt_cache_state({"exists": True, "file_entries": 2, "test_entries": 1}),
+                "2f/1t",
             )
 
     def test_parse_fast_run_telemetry_static_dynamic_and_crash(self) -> None:

@@ -197,20 +197,37 @@ def _extract_count_dict(fragment: str) -> dict[str, int] | None:
 def _inspect_cache(cache_file: Path | None) -> dict[str, Any] | None:
     if cache_file is None:
         return None
+    empty = {
+        "file_entries": 0,
+        "test_entries": 0,
+        "meta_entries": 0,
+        "param_entries": 0,
+        "param_cnt_entries": 0,
+        "param_fp_entries": 0,
+    }
     if not cache_file.is_file():
-        return {"exists": False, "file_entries": 0, "test_entries": 0, "meta_entries": 0}
+        return {"exists": False, **empty}
     try:
         data = json.loads(cache_file.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {"exists": True, "parse_error": True, "file_entries": 0, "test_entries": 0, "meta_entries": 0}
+        return {"exists": True, "parse_error": True, **empty}
     if not isinstance(data, dict):
-        return {"exists": True, "parse_error": True, "file_entries": 0, "test_entries": 0, "meta_entries": 0}
+        return {"exists": True, "parse_error": True, **empty}
     meta_entries = 0
+    param_entries = 0
+    param_cnt_entries = 0
+    param_fp_entries = 0
     file_entries = 0
     test_entries = 0
     for key in data:
         if key.startswith("__meta__/"):
             meta_entries += 1
+        elif key.startswith("__param__/"):
+            param_entries += 1
+        elif key.startswith("__param_cnt__/"):
+            param_cnt_entries += 1
+        elif key.startswith("__param_fp__/"):
+            param_fp_entries += 1
         elif "::" in key:
             test_entries += 1
         else:
@@ -220,6 +237,9 @@ def _inspect_cache(cache_file: Path | None) -> dict[str, Any] | None:
         "file_entries": file_entries,
         "test_entries": test_entries,
         "meta_entries": meta_entries,
+        "param_entries": param_entries,
+        "param_cnt_entries": param_cnt_entries,
+        "param_fp_entries": param_fp_entries,
     }
 
 
