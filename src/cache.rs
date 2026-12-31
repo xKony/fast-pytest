@@ -1,7 +1,7 @@
 mod import_costs;
 mod junit;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -39,6 +39,11 @@ pub const IMPORT_COST_PREFIX: &str = "__meta__/import_cost/";
 /// Reserved cache key prefix for slow parametrized test instance durations (seconds),
 /// stored as `__param__/<file>::<test>[<param>]` so base-node exact matching stays untouched.
 pub const PARAM_DURATION_PREFIX: &str = "__param__/";
+
+/// Reserved cache key prefix storing the complete expected parameter instance count for
+/// each cached parametrized base node (`__param_cnt__/<file>::<test>` -> N) so partial
+/// shard observations never leave an expandable subset behind (#193).
+pub const PARAM_COUNT_PREFIX: &str = "__param_cnt__/";
 
 /// Reserved cache key prefix storing a deterministic 32-bit FNV-1a content fingerprint for
 /// files that have cached `__param__/` entries so stale parameter IDs are never dispatched.
@@ -120,47 +125,189 @@ pub fn param_file_fingerprint_matches(
     (cached_fp - content_fingerprint_f64(current_bytes)).abs() < 0.5
 }
 
-/// Merge observed slow parametrized node durations into `cache` under [`PARAM_DURATION_PREFIX`],
-/// pruning stale parameter keys for updated files and recording each file's content fingerprint.
+/// Extract the parametrized base node ID (e.g. `tests/test_p.py::test_slow`) from an
+/// exact parametrized node ID (`tests/test_p.py::test_slow[arg]`). Returns `None` if
+/// `param_id` does not contain a `::` separator followed by `[`.
+pub fn param_base_node(param_id: &str) -> Option<&str> {
+    let sep_idx = param_id.find("::")?;
+    let rest = &param_id[sep_idx + 2..];
+    let bracket_idx = rest.find('[')?;
+    let base = &param_id[..sep_idx + 2 + bracket_idx];
+    (!rest[..bracket_idx].trim().is_empty()).then_some(base)
+}
+
+/// Return the recorded expected parameter instance count for `base_node` when present
+/// and valid (`>= 2` exact integer).
+pub fn cached_param_count_for_base(cache: &TimingCache, base_node: &str) -> Option<usize> {
+    let key = format!("{PARAM_COUNT_PREFIX}{base_node}");
+    let &val = cache.get(&key)?;
+    if !val.is_finite() || val < 2.0 {
+        return None;
+    }
+    let rounded = val.round();
+    ((val - rounded).abs() < 0.01).then_some(rounded as usize)
+}
+
+fn remove_param_base_entries(cache: &mut TimingCache, base_node: &str) {
+    let prefix = format!("{PARAM_DURATION_PREFIX}{base_node}[");
+    let to_remove: Vec<String> = cache
+        .range::<str, _>((
+            std::ops::Bound::Included(prefix.as_str()),
+            std::ops::Bound::Unbounded,
+        ))
+        .take_while(|(k, _)| k.starts_with(prefix.as_str()))
+        .map(|(k, _)| k.clone())
+        .collect();
+    for key in to_remove {
+        cache.remove(&key);
+    }
+    cache.remove(&format!("{PARAM_COUNT_PREFIX}{base_node}"));
+}
+
+fn cached_param_bases_for_file(cache: &TimingCache, file_key: &str) -> BTreeSet<String> {
+    let mut bases = BTreeSet::new();
+    let dur_prefix = format!("{PARAM_DURATION_PREFIX}{file_key}::");
+    for (k, _) in cache
+        .range::<str, _>((
+            std::ops::Bound::Included(dur_prefix.as_str()),
+            std::ops::Bound::Unbounded,
+        ))
+        .take_while(|(k, _)| k.starts_with(dur_prefix.as_str()))
+    {
+        if let Some(base) = k
+            .strip_prefix(PARAM_DURATION_PREFIX)
+            .and_then(param_base_node)
+        {
+            bases.insert(base.to_string());
+        }
+    }
+    let cnt_prefix = format!("{PARAM_COUNT_PREFIX}{file_key}::");
+    for (k, _) in cache
+        .range::<str, _>((
+            std::ops::Bound::Included(cnt_prefix.as_str()),
+            std::ops::Bound::Unbounded,
+        ))
+        .take_while(|(k, _)| k.starts_with(cnt_prefix.as_str()))
+    {
+        if let Some(base) = k.strip_prefix(PARAM_COUNT_PREFIX) {
+            bases.insert(base.to_string());
+        }
+    }
+    bases
+}
+
+/// Merge observed parametrized node durations into `cache` under [`PARAM_DURATION_PREFIX`].
+///
+/// Invariants (#193):
+/// - Any base node in `invalidated_param_bases` (runtime param-set mismatch) is cleared so
+///   the next run executes it unsplit and re-measures a complete set.
+/// - A base node in `split_param_bases` is never pruned on a partial/incomplete observation;
+///   existing entries are EMA-updated only when the aggregated observations match the full
+///   cached parameter set and expected count.
+/// - Unsplit base nodes in `updated_file_keys` reflect complete observations, so stale
+///   sibling keys are pruned and `__param_cnt__/` is updated to match.
 pub fn merge_param_timings(
     cache: &mut TimingCache,
     root: &Path,
     updated_file_keys: &HashSet<&str>,
+    split_param_bases: &HashSet<&str>,
+    invalidated_param_bases: &BTreeSet<String>,
     param_durations: &BTreeMap<String, f64>,
 ) {
-    if !updated_file_keys.is_empty() {
-        let mut stale_keys: Vec<String> = Vec::new();
-        for &file_key in updated_file_keys {
-            let prefix = format!("{PARAM_DURATION_PREFIX}{file_key}::");
-            stale_keys.extend(
-                cache
-                    .range::<str, _>((
-                        std::ops::Bound::Included(prefix.as_str()),
-                        std::ops::Bound::Unbounded,
-                    ))
-                    .take_while(|(k, _)| k.starts_with(prefix.as_str()))
-                    .filter(|(k, _)| {
-                        k.strip_prefix(PARAM_DURATION_PREFIX)
-                            .is_none_or(|id| !param_durations.contains_key(id))
-                    })
-                    .map(|(k, _)| k.clone()),
-            );
-        }
-        for stale in stale_keys {
-            cache.remove(&stale);
-        }
+    let mut touched_files: HashSet<&str> = updated_file_keys.iter().copied().collect();
+    for base in invalidated_param_bases {
+        remove_param_base_entries(cache, base);
+        touched_files.insert(target_file_key(base));
     }
 
-    let mut files_with_params: HashSet<&str> = HashSet::new();
+    let mut observed_by_base: BTreeMap<&str, Vec<(&str, f64)>> = BTreeMap::new();
     for (param_id, &secs) in param_durations {
         if secs.is_finite() && secs >= 0.0 {
-            let key = format!("{PARAM_DURATION_PREFIX}{param_id}");
-            insert_ema(cache, &key, secs);
-            files_with_params.insert(target_file_key(param_id));
+            if let Some(base) = param_base_node(param_id) {
+                observed_by_base
+                    .entry(base)
+                    .or_default()
+                    .push((param_id.as_str(), secs));
+            }
         }
     }
 
-    for file_key in &files_with_params {
+    for &file_key in updated_file_keys {
+        let existing_bases = cached_param_bases_for_file(cache, file_key);
+        for base in existing_bases {
+            let base_ref = base.as_str();
+            if invalidated_param_bases.contains(base_ref) {
+                continue;
+            }
+            if split_param_bases.contains(base_ref) {
+                let Some(observed) = observed_by_base.get(base_ref) else {
+                    // Partial or missing observation for a split base node: keep existing cache.
+                    continue;
+                };
+                let existing_ids: HashSet<&str> = cached_param_durations_for_base(cache, base_ref)
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect();
+                let expected_count = cached_param_count_for_base(cache, base_ref);
+                let is_complete = expected_count == Some(existing_ids.len())
+                    && observed.len() == existing_ids.len()
+                    && observed.iter().all(|(id, _)| existing_ids.contains(id));
+                if is_complete {
+                    for &(param_id, secs) in observed {
+                        let key = format!("{PARAM_DURATION_PREFIX}{param_id}");
+                        insert_ema(cache, &key, secs);
+                    }
+                }
+            } else {
+                // Unsplit base node ran completely in this run.
+                let observed = observed_by_base.get(base_ref);
+                if let Some(entries) = observed.filter(|e| e.len() >= 2) {
+                    let keep_ids: HashSet<&str> = entries.iter().map(|(id, _)| *id).collect();
+                    let prefix = format!("{PARAM_DURATION_PREFIX}{base_ref}[");
+                    let stale: Vec<String> = cache
+                        .range::<str, _>((
+                            std::ops::Bound::Included(prefix.as_str()),
+                            std::ops::Bound::Unbounded,
+                        ))
+                        .take_while(|(k, _)| k.starts_with(prefix.as_str()))
+                        .filter(|(k, _)| {
+                            k.strip_prefix(PARAM_DURATION_PREFIX)
+                                .is_none_or(|id| !keep_ids.contains(id))
+                        })
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    for key in stale {
+                        cache.remove(&key);
+                    }
+                } else {
+                    remove_param_base_entries(cache, base_ref);
+                }
+            }
+        }
+    }
+
+    let mut files_with_new_params: HashSet<&str> = HashSet::new();
+    for (base_ref, entries) in &observed_by_base {
+        if invalidated_param_bases.contains(*base_ref) || split_param_bases.contains(*base_ref) {
+            continue;
+        }
+        if entries.len() < 2 {
+            continue;
+        }
+        for &(param_id, secs) in entries {
+            let key = format!("{PARAM_DURATION_PREFIX}{param_id}");
+            insert_ema(cache, &key, secs);
+        }
+        cache.insert(
+            format!("{PARAM_COUNT_PREFIX}{base_ref}"),
+            entries.len() as f64,
+        );
+        let file_key = target_file_key(base_ref);
+        files_with_new_params.insert(file_key);
+        touched_files.insert(file_key);
+    }
+
+    for file_key in files_with_new_params {
         if let Ok(bytes) = fs::read(root.join(file_key)) {
             cache.insert(
                 format!("{PARAM_FILE_FP_PREFIX}{file_key}"),
@@ -169,9 +316,9 @@ pub fn merge_param_timings(
         }
     }
 
-    // Drop fingerprints for updated files that no longer have any cached param timings.
-    for &file_key in updated_file_keys {
-        if !files_with_params.contains(file_key) {
+    // Drop fingerprints for touched files that no longer have any cached param timings.
+    for file_key in touched_files {
+        if !has_cached_param_durations_for_file(cache, file_key) {
             cache.remove(&format!("{PARAM_FILE_FP_PREFIX}{file_key}"));
         }
     }
@@ -760,16 +907,29 @@ mod tests {
 
         let mut cache = TimingCache::new();
         let updated: HashSet<&str> = ["tests/test_param.py"].into_iter().collect();
+        let empty_split = HashSet::new();
+        let empty_invalidated = BTreeSet::new();
         let params = BTreeMap::from([
             ("tests/test_param.py::test_slow[0]".to_string(), 0.5),
             ("tests/test_param.py::test_slow[1]".to_string(), 0.7),
         ]);
-        merge_param_timings(&mut cache, tmp.path(), &updated, &params);
+        merge_param_timings(
+            &mut cache,
+            tmp.path(),
+            &updated,
+            &empty_split,
+            &empty_invalidated,
+            &params,
+        );
 
         assert!(has_cached_param_durations_for_file(
             &cache,
             "tests/test_param.py"
         ));
+        assert_eq!(
+            cached_param_count_for_base(&cache, "tests/test_param.py::test_slow"),
+            Some(2)
+        );
         assert!(param_file_fingerprint_matches(
             &cache,
             "tests/test_param.py",
@@ -784,16 +944,103 @@ mod tests {
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded[0].0, "tests/test_param.py::test_slow[0]");
 
-        // Updating the file with no slow params prunes both params and fingerprint.
-        merge_param_timings(&mut cache, tmp.path(), &updated, &BTreeMap::new());
+        // Updating the unsplit file with no slow params prunes params, count, and fingerprint.
+        merge_param_timings(
+            &mut cache,
+            tmp.path(),
+            &updated,
+            &empty_split,
+            &empty_invalidated,
+            &BTreeMap::new(),
+        );
         assert!(!has_cached_param_durations_for_file(
             &cache,
             "tests/test_param.py"
         ));
+        assert_eq!(
+            cached_param_count_for_base(&cache, "tests/test_param.py::test_slow"),
+            None
+        );
         assert!(!param_file_fingerprint_matches(
             &cache,
             "tests/test_param.py",
             initial_src
+        ));
+    }
+
+    #[test]
+    fn merge_param_timings_should_not_prune_split_base_on_partial_observation() {
+        let tmp = crate::process::TempDir::create().expect("create temp dir");
+        let file_path = tmp.path().join("tests").join("test_param.py");
+        fs::create_dir_all(file_path.parent().unwrap()).unwrap();
+        let src = b"def test_slow(x): pass\n";
+        fs::write(&file_path, src).unwrap();
+
+        let mut cache = TimingCache::new();
+        let updated: HashSet<&str> = ["tests/test_param.py"].into_iter().collect();
+        let empty_split = HashSet::new();
+        let empty_invalidated = BTreeSet::new();
+        let full_params = BTreeMap::from([
+            ("tests/test_param.py::test_slow[0]".to_string(), 0.5),
+            ("tests/test_param.py::test_slow[1]".to_string(), 0.7),
+            ("tests/test_param.py::test_slow[2]".to_string(), 0.9),
+        ]);
+        merge_param_timings(
+            &mut cache,
+            tmp.path(),
+            &updated,
+            &empty_split,
+            &empty_invalidated,
+            &full_params,
+        );
+
+        let split_bases: HashSet<&str> = ["tests/test_param.py::test_slow"].into_iter().collect();
+        let partial = BTreeMap::from([("tests/test_param.py::test_slow[0]".to_string(), 0.8)]);
+        merge_param_timings(
+            &mut cache,
+            tmp.path(),
+            &updated,
+            &split_bases,
+            &empty_invalidated,
+            &partial,
+        );
+
+        assert_eq!(
+            cached_param_durations_for_base(&cache, "tests/test_param.py::test_slow").len(),
+            3
+        );
+        assert_eq!(
+            cached_param_count_for_base(&cache, "tests/test_param.py::test_slow"),
+            Some(3)
+        );
+        // Incomplete observation must not overwrite duration either.
+        let d0 = cached_param_durations_for_base(&cache, "tests/test_param.py::test_slow")[0].1;
+        assert!((d0 - 0.5).abs() < 1e-6);
+
+        // Runtime invalidation removes the base node cleanly so next run runs unsplit.
+        let invalidated: BTreeSet<String> = ["tests/test_param.py::test_slow".to_string()]
+            .into_iter()
+            .collect();
+        merge_param_timings(
+            &mut cache,
+            tmp.path(),
+            &updated,
+            &split_bases,
+            &invalidated,
+            &partial,
+        );
+        assert!(!has_cached_param_durations_for_file(
+            &cache,
+            "tests/test_param.py"
+        ));
+        assert_eq!(
+            cached_param_count_for_base(&cache, "tests/test_param.py::test_slow"),
+            None
+        );
+        assert!(!param_file_fingerprint_matches(
+            &cache,
+            "tests/test_param.py",
+            src
         ));
     }
 }

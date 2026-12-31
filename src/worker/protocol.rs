@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -136,6 +136,7 @@ pub(crate) struct TimingPayload {
     pub file_durations: BTreeMap<String, f64>,
     pub test_durations: BTreeMap<String, f64>,
     pub param_durations: BTreeMap<String, f64>,
+    pub invalidated_param_bases: BTreeSet<String>,
 }
 
 fn normalize_worker_newlines(content: String) -> String {
@@ -169,6 +170,7 @@ pub(super) struct DonePayload {
     pub(super) file_durations: BTreeMap<String, f64>,
     pub(super) test_durations: BTreeMap<String, f64>,
     pub(super) param_durations: BTreeMap<String, f64>,
+    pub(super) invalidated_param_bases: BTreeSet<String>,
 }
 
 fn split_next_token(s: &str) -> (&str, &str) {
@@ -225,6 +227,7 @@ pub(super) fn parse_done_line(line: &str) -> Option<DonePayload> {
         file_durations: timing.file_durations,
         test_durations: timing.test_durations,
         param_durations: timing.param_durations,
+        invalidated_param_bases: timing.invalidated_param_bases,
     })
 }
 
@@ -265,6 +268,9 @@ pub(crate) fn parse_timing_payload_json(json: &str) -> Option<TimingPayload> {
             }
             "p" => {
                 out.param_durations = parser.parse_f64_map()?;
+            }
+            "pi" => {
+                out.invalidated_param_bases = parser.parse_string_array()?.into_iter().collect();
             }
             "collect" => {
                 if let Ok(secs) = parser.parse_number_token().parse::<f64>() {

@@ -1,11 +1,12 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
 use crate::cache::{
-    cached_import_costs, cached_param_durations_for_base, cached_test_durations_for_file,
-    has_cached_param_durations_for_file, param_file_fingerprint_matches, TimingCache,
+    cached_import_costs, cached_param_count_for_base, cached_param_durations_for_base,
+    cached_test_durations_for_file, has_cached_param_durations_for_file,
+    param_file_fingerprint_matches, TimingCache,
 };
 use crate::discovery::TestFile;
 
@@ -196,6 +197,9 @@ pub struct ExecutionPlan {
     /// True when parallel work units used cold (uncached) duration estimates, enabling
     /// online calibration inside `WorkQueue` as early batches complete.
     pub has_cold_estimates: bool,
+    /// Map of split parametrized base node -> sorted expected parameter node IDs used by
+    /// workers to detect external/dynamic param-set drift without dropping tests (#193).
+    pub expected_param_sets: BTreeMap<String, Vec<String>>,
 }
 
 impl ExecutionPlan {
@@ -226,6 +230,7 @@ struct SplitUnit<'a> {
 struct SplitCandidate<'a> {
     slowest_node: f64,
     units: Vec<SplitUnit<'a>>,
+    expanded_params: Vec<(&'a str, Vec<&'a str>)>,
 }
 
 struct FileProfile<'a> {
@@ -356,6 +361,7 @@ fn build_plan_internal<'a>(
             split_files: 0,
             split_test_count: 0,
             has_cold_estimates: false,
+            expected_param_sets: BTreeMap::new(),
         };
     }
 
@@ -371,6 +377,7 @@ fn build_plan_internal<'a>(
     let mut work_units: Vec<WorkUnit> = Vec::with_capacity(parallel_tests.len());
     let mut split_files = 0usize;
     let mut split_test_count = 0usize;
+    let mut expected_param_sets: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for (test, est) in parallel_tests {
         let shared_imports: Arc<[String]> = test.affinity_imports.iter().cloned().collect();
@@ -384,6 +391,12 @@ fn build_plan_internal<'a>(
             };
             if let Some(split) = split_opt {
                 split_files += 1;
+                for (base_node, param_ids) in split.expanded_params {
+                    expected_param_sets.insert(
+                        base_node.to_string(),
+                        param_ids.into_iter().map(str::to_owned).collect(),
+                    );
+                }
                 for unit in split.units {
                     split_test_count += 1 + unit.grouped_targets.len();
                     work_units.push(WorkUnit {
@@ -460,6 +473,7 @@ fn build_plan_internal<'a>(
         split_files,
         split_test_count,
         has_cold_estimates,
+        expected_param_sets,
     }
 }
 
@@ -516,11 +530,13 @@ fn verified_split_candidate<'a>(
                 .ok()
                 .is_some_and(|bytes| param_file_fingerprint_matches(cache, &test.key, &bytes))
     });
-    let (units, raw_durations) = build_split_units(test, &nodes, cache, allow_param_split)?;
+    let (units, raw_durations, expanded_params) =
+        build_split_units(test, &nodes, cache, allow_param_split)?;
     let slowest_node = worth_splitting_slowest_node(est, &raw_durations)?;
     Some(SplitCandidate {
         slowest_node,
         units,
+        expanded_params,
     })
 }
 
@@ -581,36 +597,46 @@ fn expand_slow_param_node<'a>(
     allow_param_split: bool,
     units: &mut Vec<SplitUnit<'a>>,
     raw_durations: &mut Vec<f64>,
+    expanded_params: &mut Vec<(&'a str, Vec<&'a str>)>,
 ) -> bool {
     if !allow_param_split {
         return false;
     }
+    let Some(expected_count) = cached_param_count_for_base(cache, node_id) else {
+        return false;
+    };
     let param_entries = cached_param_durations_for_base(cache, node_id);
-    if param_entries.len() < 2 {
+    if param_entries.len() < 2 || param_entries.len() != expected_count {
         return false;
     }
     let param_raw: Vec<f64> = param_entries.iter().map(|&(_, d)| d.max(0.0)).collect();
     if worth_splitting_slowest_node(node_secs.max(param_raw.iter().sum()), &param_raw).is_none() {
         return false;
     }
+    let mut param_ids = Vec::with_capacity(param_entries.len());
     for (param_id, param_secs) in param_entries {
         let raw = param_secs.max(0.0);
         raw_durations.push(raw);
+        param_ids.push(param_id);
         units.push(SplitUnit {
             target: param_id,
             grouped_targets: Vec::new(),
             estimated_secs: raw.max(0.01),
         });
     }
+    expanded_params.push((node_id, param_ids));
     true
 }
+
+type BuiltSplitUnits<'a> = (Vec<SplitUnit<'a>>, Vec<f64>, Vec<(&'a str, Vec<&'a str>)>);
 
 fn build_split_units<'a>(
     test: &'a TestFile,
     nodes: &[(&'a str, f64)],
     cache: &'a TimingCache,
     allow_param_split: bool,
-) -> Option<(Vec<SplitUnit<'a>>, Vec<f64>)> {
+) -> Option<BuiltSplitUnits<'a>> {
+    let mut expanded_params = Vec::new();
     if test.fixture_groups.is_empty() {
         let mut units = Vec::with_capacity(nodes.len());
         let mut raw_durations = Vec::with_capacity(nodes.len());
@@ -622,6 +648,7 @@ fn build_split_units<'a>(
                 allow_param_split,
                 &mut units,
                 &mut raw_durations,
+                &mut expanded_params,
             ) {
                 continue;
             }
@@ -633,7 +660,7 @@ fn build_split_units<'a>(
                 estimated_secs: raw.max(0.01),
             });
         }
-        return Some((units, raw_durations));
+        return Some((units, raw_durations, expanded_params));
     }
 
     let durations_by_node: HashMap<&'a str, f64> = nodes
@@ -679,6 +706,7 @@ fn build_split_units<'a>(
             allow_param_split,
             &mut units,
             &mut raw_durations,
+            &mut expanded_params,
         ) {
             continue;
         }
@@ -694,7 +722,7 @@ fn build_split_units<'a>(
     if units.len() < 2 {
         return None;
     }
-    Some((units, raw_durations))
+    Some((units, raw_durations, expanded_params))
 }
 
 /// Return verified `(node_id, duration_secs)` pairs for `test` if it is split-safe,

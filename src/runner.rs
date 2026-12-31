@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -228,6 +228,8 @@ pub struct ShardResult {
     pub file_durations: BTreeMap<String, f64>,
     pub test_durations: BTreeMap<String, f64>,
     pub param_durations: BTreeMap<String, f64>,
+    /// Parametrized base nodes invalidated at runtime by param-set drift detection (#193).
+    pub invalidated_param_bases: BTreeSet<String>,
     /// Dynamic worker spawn + `import pytest` startup times (seconds, up to `READY`).
     pub worker_startups: Vec<f64>,
     /// Static shard non-test overhead times (seconds, `chunk_elapsed - testcase_sum`).
@@ -247,6 +249,8 @@ pub struct RunSummary {
     pub updated_timings: TimingCache,
     pub updated_test_timings: TimingCache,
     pub updated_param_timings: TimingCache,
+    /// Parametrized base nodes invalidated at runtime by param-set drift detection (#193).
+    pub invalidated_param_bases: BTreeSet<String>,
     /// Dynamic worker spawn + `import pytest` startup samples (seconds).
     pub worker_startups: Vec<f64>,
     /// Static shard non-test overhead samples (seconds).
@@ -271,5 +275,6 @@ pub(crate) struct RunContext<'a> {
     pub(super) static_plugin: Option<StaticPlugin<'a>>,
     pub affinity_by_file: Option<&'a std::collections::HashMap<&'a str, &'a [String]>>,
     pub serial_affinity_imports: Option<&'a [String]>,
+    pub param_guards_path: Option<&'a Path>,
     pub progress: Option<&'a ProgressReporter>,
 }

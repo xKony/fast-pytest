@@ -374,6 +374,7 @@ fn run() -> Result<ExitCode, String> {
         && (!summary.updated_timings.is_empty()
             || !summary.updated_test_timings.is_empty()
             || !summary.updated_param_timings.is_empty()
+            || !summary.invalidated_param_bases.is_empty()
             || !summary.worker_startups.is_empty()
             || !summary.startup_overheads.is_empty()
             || !summary.collection_samples.is_empty())
@@ -394,11 +395,21 @@ fn run() -> Result<ExitCode, String> {
                     .map(|k| target_file_key(k)),
             )
             .collect();
-        if !summary.updated_param_timings.is_empty() || !updated_file_keys.is_empty() {
+        let split_param_bases: std::collections::HashSet<&str> = plan
+            .expected_param_sets
+            .keys()
+            .map(String::as_str)
+            .collect();
+        if !summary.updated_param_timings.is_empty()
+            || !summary.invalidated_param_bases.is_empty()
+            || !updated_file_keys.is_empty()
+        {
             merge_param_timings(
                 &mut timing_cache,
                 &opts.root,
                 &updated_file_keys,
+                &split_param_bases,
+                &summary.invalidated_param_bases,
                 &summary.updated_param_timings,
             );
         }

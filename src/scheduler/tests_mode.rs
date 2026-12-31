@@ -67,6 +67,7 @@ fn plan_with_loads(loads: &[f64], unit_count: usize) -> ExecutionPlan {
         split_files: 0,
         split_test_count: 0,
         has_cold_estimates: false,
+        expected_param_sets: std::collections::BTreeMap::new(),
     }
 }
 
@@ -173,6 +174,7 @@ fn resolve_scheduler_mode_should_ignore_single_file_fixture_imports_on_cold_run(
         split_files: 0,
         split_test_count: 0,
         has_cold_estimates: true,
+        expected_param_sets: std::collections::BTreeMap::new(),
     };
 
     let sel = resolve_scheduler_mode(SchedulerMode::Auto, &tests, &TimingCache::new(), &plan, 2);
@@ -234,6 +236,7 @@ fn resolve_scheduler_mode_should_pick_dynamic_on_cold_disjoint_import_clusters()
         split_files: 0,
         split_test_count: 0,
         has_cold_estimates: true,
+        expected_param_sets: std::collections::BTreeMap::new(),
     };
 
     let sel = resolve_scheduler_mode(SchedulerMode::Auto, &tests, &TimingCache::new(), &plan, 3);
@@ -376,6 +379,7 @@ fn resolve_scheduler_mode_should_include_import_overhead_in_balance_check() {
         split_files: 0,
         split_test_count: 0,
         has_cold_estimates: false,
+        expected_param_sets: std::collections::BTreeMap::new(),
     };
 
     let sel = resolve_scheduler_mode(SchedulerMode::Auto, &tests, &cache, &plan, 2);
@@ -444,6 +448,7 @@ fn resolve_scheduler_mode_should_pick_dynamic_when_heavy_import_mix_is_skewed_wi
         split_files: 0,
         split_test_count: 0,
         has_cold_estimates: false,
+        expected_param_sets: std::collections::BTreeMap::new(),
     };
 
     let sel = resolve_scheduler_mode(SchedulerMode::Auto, &tests, &cache, &plan, 2);

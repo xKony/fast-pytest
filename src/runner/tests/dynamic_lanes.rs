@@ -109,6 +109,7 @@ def main(args):
         split_files: 0,
         split_test_count: 0,
         has_cold_estimates: false,
+        expected_param_sets: std::collections::BTreeMap::new(),
     };
     let config = RunConfig {
         root: tmp.path().to_path_buf(),
@@ -248,6 +249,7 @@ def main(args):
         split_files: 0,
         split_test_count: 0,
         has_cold_estimates: false,
+        expected_param_sets: std::collections::BTreeMap::new(),
     };
     let config = RunConfig {
         root: tmp.path().to_path_buf(),
@@ -343,6 +345,7 @@ def main(args):
         split_files: 0,
         split_test_count: 0,
         has_cold_estimates: false,
+        expected_param_sets: std::collections::BTreeMap::new(),
     };
     let config = RunConfig {
         root: tmp.path().to_path_buf(),
@@ -482,6 +485,7 @@ def main(args, plugins=None):
         split_files: 0,
         split_test_count: 0,
         has_cold_estimates: false,
+        expected_param_sets: std::collections::BTreeMap::new(),
     };
     let config = RunConfig {
         root: tmp.path().to_path_buf(),
@@ -641,6 +645,7 @@ def main(args, plugins=None):
         split_files: 0,
         split_test_count: 0,
         has_cold_estimates: false,
+        expected_param_sets: std::collections::BTreeMap::new(),
     };
     let config = RunConfig {
         root: tmp.path().to_path_buf(),

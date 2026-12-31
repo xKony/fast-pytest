@@ -2483,6 +2483,7 @@ collect_ignore_glob = ["test_glob_*.py"]
         run_collinear_import_cost_regression(binary, pytest_override, tmp_dir)
         run_fixture_aware_splitting_regression(binary, pytest_override, tmp_dir)
         run_thread_pool_caps_regression(binary, pytest_override, tmp_dir)
+        run_param_split_completeness_regression(binary, pytest_override, tmp_dir)
 
         print("All E2E tests passed!")
     finally:
@@ -3715,6 +3716,153 @@ def run_thread_pool_caps_regression(
     assert "PASSED (2 passed)" in res_single.stdout, (res_single.stdout, res_single.stderr)
     for snap in read_dumps():
         assert all(snap[k] is None for k in vars_list), snap
+
+
+def run_param_split_completeness_regression(
+    binary: Path, pytest_override: str, tmp_dir: Path
+) -> None:
+    """Issue #193: param-level splitting must never drop parametrized test instances
+    across repeated warm runs, when cache is missing a sibling entry, or when an
+    external source changes the collected parameter set without editing the file.
+    """
+    repo = tmp_dir / "param-split-completeness-repo"
+    write_file(
+        repo / "tests" / "test_serving.py",
+        "import os, time\n"
+        "import pytest\n\n"
+        "ALL_PARAMS = ['http', 'https', 'unix socket', 'reloader', 'extra']\n"
+        "COUNT = int(os.environ.get('FAST_PYTEST_TEST_PARAM_COUNT', '4'))\n\n"
+        "@pytest.mark.parametrize('mode', ALL_PARAMS[:COUNT])\n"
+        "def test_server(mode):\n"
+        "    time.sleep(0.18)\n"
+        "    assert mode in ALL_PARAMS\n\n"
+        "def test_small():\n"
+        "    assert True\n",
+    )
+
+    base_env = os.environ.copy()
+    base_env["FAST_PYTEST_TEST_PARAM_COUNT"] = "4"
+
+    for scheduler in ("--static", "--dynamic"):
+        cache_path = repo / f"cache-{scheduler.lstrip('-')}.json"
+        if cache_path.exists():
+            cache_path.unlink()
+
+        # (a) Cold + 3 warm runs with 4 workers splitting single params into individual shards.
+        for run_idx in range(4):
+            res = run_cmd(
+                [
+                    str(binary),
+                    scheduler,
+                    "-j",
+                    "4",
+                    "--cache-file",
+                    str(cache_path),
+                    "--pytest",
+                    pytest_override,
+                ],
+                repo,
+                env=base_env,
+            )
+            assert "PASSED (5 passed)" in res.stdout, (
+                scheduler,
+                run_idx,
+                res.stdout,
+                res.stderr,
+            )
+            cache = json.loads(cache_path.read_text(encoding="utf-8"))
+            param_keys = sorted(
+                k for k in cache if k.startswith("__param__/tests/test_serving.py::test_server[")
+            )
+            assert len(param_keys) == 4, (scheduler, run_idx, param_keys)
+            assert cache.get("__param_cnt__/tests/test_serving.py::test_server") == 4.0, (
+                scheduler,
+                run_idx,
+                cache,
+            )
+
+        # (b) Removing 1 sibling __param__/ entry must fall back safely without dropping it.
+        cache = json.loads(cache_path.read_text(encoding="utf-8"))
+        cache.pop("__param__/tests/test_serving.py::test_server[unix socket]", None)
+        cache_path.write_text(json.dumps(cache), encoding="utf-8")
+        res_missing = run_cmd(
+            [
+                str(binary),
+                scheduler,
+                "-j",
+                "4",
+                "--cache-file",
+                str(cache_path),
+                "--pytest",
+                pytest_override,
+            ],
+            repo,
+            env=base_env,
+        )
+        assert "PASSED (5 passed)" in res_missing.stdout, (
+            scheduler,
+            res_missing.stdout,
+            res_missing.stderr,
+        )
+        cache_after = json.loads(cache_path.read_text(encoding="utf-8"))
+        assert (
+            len(
+                [
+                    k
+                    for k in cache_after
+                    if k.startswith("__param__/tests/test_serving.py::test_server[")
+                ]
+            )
+            == 4
+        ), (scheduler, cache_after)
+
+        # (c) External param-count drift (4 -> 5) without touching test file bytes must run
+        # all 5 instances without dropping 'extra' and invalidate the stale param cache.
+        env_five = base_env.copy()
+        env_five["FAST_PYTEST_TEST_PARAM_COUNT"] = "5"
+        res_drift = run_cmd(
+            [
+                str(binary),
+                scheduler,
+                "-j",
+                "4",
+                "--cache-file",
+                str(cache_path),
+                "--pytest",
+                pytest_override,
+            ],
+            repo,
+            env=env_five,
+        )
+        assert "PASSED (6 passed)" in res_drift.stdout, (
+            scheduler,
+            res_drift.stdout,
+            res_drift.stderr,
+        )
+        res_after_drift = run_cmd(
+            [
+                str(binary),
+                scheduler,
+                "-j",
+                "4",
+                "--cache-file",
+                str(cache_path),
+                "--pytest",
+                pytest_override,
+            ],
+            repo,
+            env=env_five,
+        )
+        assert "PASSED (6 passed)" in res_after_drift.stdout, (
+            scheduler,
+            res_after_drift.stdout,
+            res_after_drift.stderr,
+        )
+        cache_five = json.loads(cache_path.read_text(encoding="utf-8"))
+        assert cache_five.get("__param_cnt__/tests/test_serving.py::test_server") == 5.0, (
+            scheduler,
+            cache_five,
+        )
 
 
 if __name__ == "__main__":

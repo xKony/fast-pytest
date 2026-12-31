@@ -186,6 +186,7 @@ fn run_accumulator_should_skip_timings_for_aborted_shards_but_keep_counts_and_re
         file_durations: BTreeMap::from([("tests/test_a.py".to_string(), 0.5)]),
         test_durations: BTreeMap::from([("tests/test_a.py::test_1".to_string(), 0.5)]),
         param_durations: BTreeMap::new(),
+        invalidated_param_bases: std::collections::BTreeSet::new(),
         worker_startups: vec![0.15],
         startup_overheads: vec![0.1],
         collection_samples: Vec::new(),
@@ -207,6 +208,7 @@ fn run_accumulator_should_skip_timings_for_aborted_shards_but_keep_counts_and_re
         file_durations: BTreeMap::from([("tests/test_b.py".to_string(), 0.4)]),
         test_durations: BTreeMap::from([("tests/test_b.py::test_2".to_string(), 0.4)]),
         param_durations: BTreeMap::new(),
+        invalidated_param_bases: std::collections::BTreeSet::new(),
         worker_startups: vec![0.25],
         startup_overheads: vec![0.2],
         collection_samples: vec![CollectionSample {
@@ -250,6 +252,7 @@ fn make_plan(parallel_workers: usize, unit_count: usize) -> ExecutionPlan {
         split_files: 0,
         split_test_count: 0,
         has_cold_estimates: false,
+        expected_param_sets: std::collections::BTreeMap::new(),
     }
 }
 
@@ -317,6 +320,7 @@ fn should_abort_on_lane_result_should_handle_errors_and_fail_fast() {
         file_durations: BTreeMap::new(),
         test_durations: BTreeMap::new(),
         param_durations: BTreeMap::new(),
+        invalidated_param_bases: std::collections::BTreeSet::new(),
         worker_startups: Vec::new(),
         startup_overheads: Vec::new(),
         collection_samples: Vec::new(),

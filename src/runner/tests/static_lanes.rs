@@ -41,6 +41,7 @@ fn run_plan_should_stream_shards_and_capture_timings_only_for_passing_shards() {
         split_files: 0,
         split_test_count: 0,
         has_cold_estimates: false,
+        expected_param_sets: std::collections::BTreeMap::new(),
     };
     let config = RunConfig {
         root: tmp.path().to_path_buf(),
@@ -110,6 +111,7 @@ fn run_shard_process_should_split_chunks_and_retain_completed_exit1_timings_with
         static_plugin: None,
         affinity_by_file: None,
         serial_affinity_imports: None,
+        param_guards_path: None,
         progress: None,
     };
 
@@ -174,6 +176,7 @@ fn run_shard_process_should_skip_junitxml_injection_when_user_supplies_it() {
         static_plugin: None,
         affinity_by_file: None,
         serial_affinity_imports: None,
+        param_guards_path: None,
         progress: None,
     };
 
@@ -209,6 +212,7 @@ fn run_plan_should_abort_when_cancelled() {
         split_files: 0,
         split_test_count: 0,
         has_cold_estimates: false,
+        expected_param_sets: std::collections::BTreeMap::new(),
     };
     let config = RunConfig {
         root: tmp.path().to_path_buf(),
@@ -266,6 +270,7 @@ fn run_plan_should_merge_junit_xml_and_skip_serial_lane_on_fail_fast() {
         split_files: 0,
         split_test_count: 0,
         has_cold_estimates: false,
+        expected_param_sets: std::collections::BTreeMap::new(),
     };
     let config = RunConfig {
         root: tmp.path().to_path_buf(),
@@ -389,6 +394,7 @@ def main(args, plugins=None):
         split_files: 0,
         split_test_count: 0,
         has_cold_estimates: false,
+        expected_param_sets: std::collections::BTreeMap::new(),
     };
     let config = RunConfig {
         root: tmp.path().to_path_buf(),
@@ -492,6 +498,7 @@ def main(args):
         split_files: 0,
         split_test_count: 0,
         has_cold_estimates: false,
+        expected_param_sets: std::collections::BTreeMap::new(),
     };
     let config = RunConfig {
         root: tmp.path().to_path_buf(),
@@ -569,6 +576,7 @@ def main(args, plugins=None):
         split_files: 0,
         split_test_count: 0,
         has_cold_estimates: false,
+        expected_param_sets: std::collections::BTreeMap::new(),
     };
     let config = RunConfig {
         root: tmp.path().to_path_buf(),
@@ -633,6 +641,7 @@ def main(args, plugins=None):
         split_files: 0,
         split_test_count: 0,
         has_cold_estimates: false,
+        expected_param_sets: std::collections::BTreeMap::new(),
     };
     let config = RunConfig {
         root: tmp.path().to_path_buf(),

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -180,6 +180,7 @@ impl WarmWorker {
             file_durations: exec.file_durations,
             test_durations: exec.test_durations,
             param_durations: exec.param_durations,
+            invalidated_param_bases: exec.invalidated_param_bases,
             worker_startups: Vec::new(),
             startup_overheads: Vec::new(),
             collection_samples,
@@ -313,6 +314,7 @@ impl WarmWorker {
         let mut file_durations = BTreeMap::new();
         let mut test_durations = BTreeMap::new();
         let mut param_durations = BTreeMap::new();
+        let invalidated_param_bases = done.invalidated_param_bases;
         if batch_complete && outcome != RunOutcome::NoTests && config.record_timings {
             record_filtered_durations(
                 targets,
@@ -344,6 +346,7 @@ impl WarmWorker {
             file_durations,
             test_durations,
             param_durations,
+            invalidated_param_bases,
             junit_xmls,
         }))
     }
@@ -373,6 +376,7 @@ struct BatchExecResult {
     file_durations: BTreeMap<String, f64>,
     test_durations: BTreeMap<String, f64>,
     param_durations: BTreeMap<String, f64>,
+    invalidated_param_bases: BTreeSet<String>,
     junit_xmls: Vec<String>,
 }
 
@@ -389,6 +393,7 @@ fn empty_aborted_shard_result(label: String) -> ShardResult {
         file_durations: BTreeMap::new(),
         test_durations: BTreeMap::new(),
         param_durations: BTreeMap::new(),
+        invalidated_param_bases: BTreeSet::new(),
         worker_startups: Vec::new(),
         startup_overheads: Vec::new(),
         collection_samples: Vec::new(),
@@ -452,6 +457,12 @@ pub(super) fn spawn_warm_worker(
                 if let Some(addopts) = &config.pytest_addopts_env {
                     initial_env.push(("PYTEST_ADDOPTS".to_string(), addopts.clone()));
                 }
+                if let Some(guards_path) = ctx.param_guards_path {
+                    initial_env.push((
+                        "FAST_PYTEST_PARAM_GUARDS".to_string(),
+                        guards_path.to_string_lossy().into_owned(),
+                    ));
+                }
                 let child = match stream.try_clone() {
                     Ok(ctrl) => WorkerChild::Pooled(ctrl),
                     Err(_) => {
@@ -501,6 +512,9 @@ pub(super) fn spawn_warm_worker(
         cmd.env("PYTEST_ADDOPTS", addopts);
     }
     apply_explicit_files_env(&mut cmd, &config.explicit_files);
+    if let Some(guards_path) = ctx.param_guards_path {
+        cmd.env("FAST_PYTEST_PARAM_GUARDS", guards_path);
+    }
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -780,6 +794,7 @@ pub(crate) fn run_static_bucket_warm(
             file_durations: exec.file_durations,
             test_durations: exec.test_durations,
             param_durations: exec.param_durations,
+            invalidated_param_bases: exec.invalidated_param_bases,
             worker_startups,
             startup_overheads: Vec::new(),
             collection_samples,

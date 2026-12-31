@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -126,6 +126,7 @@ pub(super) fn run_shard_process(
     let mut file_durations = BTreeMap::new();
     let mut test_durations = BTreeMap::new();
     let mut param_durations = BTreeMap::new();
+    let mut invalidated_param_bases = BTreeSet::new();
     let mut startup_overheads = Vec::new();
     let mut collection_samples = Vec::new();
     let mut junit_xmls = Vec::new();
@@ -173,6 +174,9 @@ pub(super) fn run_shard_process(
                 cmd.arg("--");
                 cmd.args(&plugin.python_cmd.extra_pytest_args);
                 apply_explicit_files_env(&mut cmd, &config.explicit_files);
+                if let Some(guards_path) = ctx.param_guards_path {
+                    cmd.env("FAST_PYTEST_PARAM_GUARDS", guards_path);
+                }
                 (cmd, plugin.python_cmd.program.as_path())
             } else {
                 let mut cmd = Command::new(&config.pytest_cmd.program);
@@ -257,6 +261,7 @@ pub(super) fn run_shard_process(
                 total_counts.merge(&parse_pytest_summary_counts(&chunk_stdout));
             }
             used_plugin_timings = true;
+            invalidated_param_bases.extend(payload.invalidated_param_bases);
             if config.record_timings && chunk_complete && chunk_outcome != RunOutcome::NoTests {
                 let mut chunk_files_dur = BTreeMap::new();
                 let mut chunk_tests_dur = BTreeMap::new();
@@ -383,6 +388,7 @@ pub(super) fn run_shard_process(
         file_durations,
         test_durations,
         param_durations,
+        invalidated_param_bases,
         worker_startups: Vec::new(),
         startup_overheads,
         collection_samples,

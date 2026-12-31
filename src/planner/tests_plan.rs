@@ -612,7 +612,9 @@ fn build_plan_should_cold_split_single_file_across_workers_and_preserve_fixture_
 
 #[test]
 fn build_plan_should_expand_slow_parametrized_node_when_fingerprint_matches() {
-    use crate::cache::{content_fingerprint_f64, PARAM_DURATION_PREFIX, PARAM_FILE_FP_PREFIX};
+    use crate::cache::{
+        content_fingerprint_f64, PARAM_COUNT_PREFIX, PARAM_DURATION_PREFIX, PARAM_FILE_FP_PREFIX,
+    };
     use crate::planner::{choose_workers_and_build_plan, JobsSource};
 
     let tmp = crate::process::TempDir::create().expect("create temp dir");
@@ -633,6 +635,10 @@ fn build_plan_should_expand_slow_parametrized_node_when_fingerprint_matches() {
         );
     }
     cache.insert(
+        format!("{PARAM_COUNT_PREFIX}tests/test_p.py::test_slow"),
+        4.0,
+    );
+    cache.insert(
         format!("{PARAM_FILE_FP_PREFIX}tests/test_p.py"),
         content_fingerprint_f64(src),
     );
@@ -652,6 +658,30 @@ fn build_plan_should_expand_slow_parametrized_node_when_fingerprint_matches() {
         .work_units
         .iter()
         .any(|u| u.target == "tests/test_p.py::test_slow[1]"));
+    assert_eq!(
+        plan.expected_param_sets
+            .get("tests/test_p.py::test_slow")
+            .map(Vec::len),
+        Some(4)
+    );
+
+    // Missing one sibling param entry must refuse param expansion and fall back cleanly (#193).
+    let mut incomplete_cache = cache.clone();
+    incomplete_cache.remove(&format!(
+        "{PARAM_DURATION_PREFIX}tests/test_p.py::test_slow[4]"
+    ));
+    let (_, incomplete_fallback) = choose_workers_and_build_plan(
+        std::slice::from_ref(&test),
+        &incomplete_cache,
+        Some((4, JobsSource::Cli)),
+        4,
+        cfg!(windows),
+        SplitOptions::default(),
+        Some(tmp.path()),
+    );
+    assert_eq!(incomplete_fallback.split_files, 0);
+    assert_eq!(incomplete_fallback.work_units.len(), 1);
+    assert!(incomplete_fallback.expected_param_sets.is_empty());
 
     // Changing the source invalidates the fingerprint; unexpanded (4.0s vs 0.1s) is below
     // the 20% split-saving floor so the planner falls back cleanly to the whole file.
@@ -667,4 +697,5 @@ fn build_plan_should_expand_slow_parametrized_node_when_fingerprint_matches() {
     );
     assert_eq!(fallback.split_files, 0);
     assert_eq!(fallback.work_units.len(), 1);
+    assert!(fallback.expected_param_sets.is_empty());
 }

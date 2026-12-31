@@ -44,12 +44,46 @@ def _norm_target_key(target: str) -> str:
     return norm
 
 
-def _collapse_nodeid_args(args):
-    """Collapse 2+ explicit `file.py::...` nodeids from the same file into one file arg
-    plus an O(1) collection filter so pytest collects and imports each file once instead
-    of re-resolving the same module N times."""
+def _param_base_of(nkey: str):
+    sep_idx = nkey.find("::")
+    if sep_idx < 0:
+        return None
+    bracket_idx = nkey.find("[", sep_idx + 2)
+    if bracket_idx < 0:
+        return None
+    base = nkey[:bracket_idx]
+    return base if base[sep_idx + 2 :].strip() else None
+
+
+def _collect_explicit_param_bases(args) -> set:
+    bases = set()
+    skip_next = False
+    after_double_dash = False
+    for arg in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if not after_double_dash and arg == "--":
+            after_double_dash = True
+            continue
+        if not after_double_dash and arg.startswith("-"):
+            if "=" not in arg and arg in _VALUE_FLAGS:
+                skip_next = True
+            continue
+        if "::" in arg and "[" in arg:
+            base = _param_base_of(_norm_target_key(arg))
+            if base is not None:
+                bases.add(base)
+    return bases
+
+
+def _collapse_nodeid_args(args, param_guard_bases=None):
+    """Collapse 2+ explicit `file.py::...` nodeids from the same file (or any single
+    param-split nodeid guarded for drift detection) into one file arg plus an O(1)
+    collection filter so pytest collects and imports each file once."""
     if not args:
         return args, None
+    guard_bases = param_guard_bases or ()
     whole_files = set()
     nodeid_groups = {}
     target_indices = []
@@ -78,7 +112,14 @@ def _collapse_nodeid_args(args):
     collapsible = {
         fkey
         for fkey, entries in nodeid_groups.items()
-        if len(entries) >= 2 and fkey not in whole_files
+        if fkey not in whole_files
+        and (
+            len(entries) >= 2
+            or (
+                guard_bases
+                and any(_param_base_of(nkey) in guard_bases for _, _, nkey in entries)
+            )
+        )
     }
     if not collapsible:
         return args, None
@@ -283,6 +324,36 @@ def _load_explicit_targets() -> set:
     if not isinstance(values, list):
         return set()
     return {_path_key(v) for v in values if isinstance(v, str)}
+
+
+_PARAM_GUARDS_CACHE = (None, {})
+
+
+def _load_param_guards() -> dict:
+    global _PARAM_GUARDS_CACHE
+    path = os.environ.get("FAST_PYTEST_PARAM_GUARDS") or None
+    if path == _PARAM_GUARDS_CACHE[0]:
+        return _PARAM_GUARDS_CACHE[1]
+    if not path:
+        _PARAM_GUARDS_CACHE = (None, {})
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except Exception:
+        _PARAM_GUARDS_CACHE = (path, {})
+        return {}
+    if not isinstance(raw, dict):
+        _PARAM_GUARDS_CACHE = (path, {})
+        return {}
+    guards = {}
+    for base, ids in raw.items():
+        if isinstance(base, str) and isinstance(ids, list) and len(ids) >= 2:
+            norm_ids = [_norm_target_key(i) for i in ids if isinstance(i, str)]
+            if len(norm_ids) >= 2:
+                guards[_norm_target_key(base)] = (norm_ids[0], frozenset(norm_ids))
+    _PARAM_GUARDS_CACHE = (path, guards)
+    return guards
 
 
 def _filter_ignored_args_list(session, raw_args, explicit_files) -> list:
@@ -576,6 +647,9 @@ class _TimingPlugin:
         self.file_durations = {}
         self.test_durations = {}
         self._param_by_base = {}
+        self._param_guards = {}
+        self._param_invalidated = set()
+        self._explicit_param_bases = set()
         self._collect_start = None
         self.collection_secs = 0.0
         self._mod_collect_t0 = {}
@@ -778,7 +852,10 @@ class _TimingPlugin:
             filtered_args = _filter_ignored_args_list(
                 session, raw_args, self._explicit_files
             )
-            collect_args, nodeid_filter = _collapse_nodeid_args(filtered_args)
+            param_guards = _load_param_guards()
+            self._param_guards = param_guards
+            self._explicit_param_bases = _collect_explicit_param_bases(filtered_args)
+            collect_args, nodeid_filter = _collapse_nodeid_args(filtered_args, param_guards)
             self._shard_nodeid_filter = nodeid_filter
             session.items = []
             self._collect_start = time.monotonic()
@@ -850,7 +927,35 @@ class _TimingPlugin:
     def pytest_collection_modifyitems(self, session, config, items) -> None:
         if self._shard_nodeid_filter is not None:
             filt = self._shard_nodeid_filter
-            items[:] = [it for it in items if _item_matches_nodeid_filter(it.nodeid, filt)]
+            extra_allowed = set()
+            if self._param_guards:
+                exact_nodeids = filt[1]
+                active_bases = {
+                    base
+                    for nid in exact_nodeids
+                    if (base := _param_base_of(nid)) in self._param_guards
+                }
+                if active_bases:
+                    actual_by_base = {base: set() for base in active_bases}
+                    for item in items:
+                        _, base_node, param_node = self._split_report_nodeid(item.nodeid)
+                        if param_node is not None and base_node in actual_by_base:
+                            actual_by_base[base_node].add(param_node)
+                    for base_node, actual_ids in actual_by_base.items():
+                        owner_id, expected_ids = self._param_guards[base_node]
+                        if actual_ids != expected_ids:
+                            self._param_invalidated.add(base_node)
+                            if owner_id in exact_nodeids:
+                                extra_allowed.update(actual_ids - expected_ids)
+            if extra_allowed:
+                items[:] = [
+                    it
+                    for it in items
+                    if _item_matches_nodeid_filter(it.nodeid, filt)
+                    or self._split_report_nodeid(it.nodeid)[2] in extra_allowed
+                ]
+            else:
+                items[:] = [it for it in items if _item_matches_nodeid_filter(it.nodeid, filt)]
         if self.record_timings and len(items) > 200:
             counts = self._mod_item_counts
             for item in items:
@@ -979,6 +1084,12 @@ class _TimingPlugin:
         slow_params = {}
         if self._param_by_base:
             for base_node, instances in self._param_by_base.items():
+                if base_node in self._explicit_param_bases:
+                    # Emit all observed instances when a parametrized base node was split
+                    # across shards so Rust aggregates the complete set without dropping
+                    # single-instance shards (#193).
+                    slow_params.update(instances)
+                    continue
                 if len(instances) < 2:
                     continue
                 total_dur = self.test_durations.get(base_node, 0.0)
@@ -992,6 +1103,8 @@ class _TimingPlugin:
         }
         if slow_params:
             payload["p"] = slow_params
+        if self._param_invalidated:
+            payload["pi"] = sorted(self._param_invalidated)
         return payload
 
 
@@ -1032,10 +1145,11 @@ def _invoke_pytest(
     stream=None,
 ):
     _ensure_plugin_hooks(pytest_mod)
+    param_guards = _load_param_guards()
     nodeid_filter = None
     run_args = args
-    if stream is None and getattr(pytest_mod, "hookimpl", None) is not None:
-        run_args, nodeid_filter = _collapse_nodeid_args(args)
+    if getattr(pytest_mod, "hookimpl", None) is not None:
+        run_args, nodeid_filter = _collapse_nodeid_args(args, param_guards)
     plugin = _TimingPlugin(
         record_timings=record_timings,
         progress_out=progress_out,
@@ -1043,6 +1157,8 @@ def _invoke_pytest(
         stream=stream,
     )
     plugin._shard_nodeid_filter = nodeid_filter
+    plugin._param_guards = param_guards
+    plugin._explicit_param_bases = _collect_explicit_param_bases(args)
     plugin_used = True
     exit_code = 1
     try:

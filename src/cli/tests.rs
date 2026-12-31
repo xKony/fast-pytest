@@ -513,6 +513,7 @@ fn make_sample_plan() -> ExecutionPlan {
         split_files: 0,
         split_test_count: 0,
         has_cold_estimates: false,
+        expected_param_sets: std::collections::BTreeMap::new(),
     }
 }
 

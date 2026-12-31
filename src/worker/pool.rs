@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -265,6 +265,7 @@ fn run_persistent_worker(
     let mut file_durations = BTreeMap::new();
     let mut test_durations = BTreeMap::new();
     let mut param_durations = BTreeMap::new();
+    let mut invalidated_param_bases = BTreeSet::new();
     let mut collection_samples = Vec::new();
     let mut junit_xmls = Vec::new();
     let mut coverage_files = Vec::new();
@@ -533,6 +534,7 @@ fn run_persistent_worker(
             TestCounts::default()
         };
         total_counts.merge(&batch_counts);
+        invalidated_param_bases.extend(done.invalidated_param_bases);
         if let Some(p) = ctx.progress {
             p.worker_finish_task(
                 &worker_label,
@@ -688,6 +690,7 @@ fn run_persistent_worker(
             file_durations,
             test_durations,
             param_durations,
+            invalidated_param_bases,
             worker_startups,
             startup_overheads: Vec::new(),
             collection_samples,
