@@ -8,7 +8,7 @@ use super::{
     discover_changed_tests as run_discover_changed_tests, module_precedence, select_affected_tests,
     ChangedDiscoveryOptions, FileInterner,
 };
-use crate::discovery::TestFile;
+use crate::discovery::{discover_test_files_with_overrides, TestFile};
 use crate::pytest_config::PytestOverrides;
 
 fn discover_changed_tests(
@@ -581,6 +581,69 @@ fn discover_changed_tests_should_respect_conftest_collect_ignore_from_phase1() {
     let tests = discover_changed_tests(&repo_root, &[], &[], None, &cache).unwrap();
     let keys: Vec<String> = tests.into_iter().map(|t| t.key).collect();
     assert_eq!(keys, vec!["tests/suite/test_kept.py".to_string()]);
+}
+
+fn assert_changed_selection(root: &Path, paths: &[PathBuf], expected: &[&str]) {
+    let all =
+        discover_test_files_with_overrides(root, paths, &[], None, &PytestOverrides::default())
+            .unwrap();
+    let cache = root.join(".fast-pytest-cache.json");
+    let changed = discover_changed_tests(root, paths, &[], None, &cache).unwrap();
+    let keys: Vec<_> = changed.iter().map(|test| test.key.as_str()).collect();
+    assert_eq!(keys, expected, "paths: {paths:?}");
+    for key in keys {
+        assert!(
+            all.iter().any(|test| test.key == key),
+            "{key} not discovered"
+        );
+    }
+}
+
+#[test]
+fn discover_changed_tests_should_only_bypass_directory_ignores_for_explicit_paths() {
+    let repo = crate::process::TempDir::create().expect("create temp repo");
+    let root = repo.path();
+    init_test_repo(root);
+    fs::write(
+        root.join("pytest.ini"),
+        "[pytest]\ntestpaths = ignored skip_me kept\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("conftest.py"),
+        "collect_ignore = ['ignored']\ncollect_ignore_glob = ['skip_??']\n",
+    )
+    .unwrap();
+    run_test_git(root, &["add", "."]);
+    run_test_git(root, &["commit", "-q", "-m", "init"]);
+
+    for dir in ["ignored", "skip_me", "kept"] {
+        fs::create_dir(root.join(dir)).unwrap();
+        fs::write(root.join(dir).join("test_a.py"), "def test_a(): pass\n").unwrap();
+    }
+    assert_changed_selection(root, &[], &["kept/test_a.py"]);
+    assert_changed_selection(root, &["ignored".into()], &["ignored/test_a.py"]);
+    assert_changed_selection(root, &["skip_me".into()], &["skip_me/test_a.py"]);
+    assert_changed_selection(root, &["skip_me/test_a.py".into()], &["skip_me/test_a.py"]);
+}
+
+#[test]
+fn discover_changed_tests_should_only_collect_conftest_as_an_explicit_file() {
+    let repo = crate::process::TempDir::create().expect("create temp repo");
+    let root = repo.path();
+    init_test_repo(root);
+    fs::write(root.join("pytest.ini"), "[pytest]\npython_files = *.py\n").unwrap();
+    fs::create_dir(root.join("tests")).unwrap();
+    fs::write(root.join("tests/test_a.py"), "def test_a(): pass\n").unwrap();
+    fs::write(root.join("test_other.py"), "def test_other(): pass\n").unwrap();
+    run_test_git(root, &["add", "."]);
+    run_test_git(root, &["commit", "-q", "-m", "init"]);
+
+    fs::write(root.join("tests/conftest.py"), "# new fixture file\n").unwrap();
+    let conftest = "tests/conftest.py";
+    assert_changed_selection(root, &[conftest.into()], &[conftest]);
+    assert_changed_selection(root, &[], &["tests/test_a.py"]);
+    assert_changed_selection(root, &["tests".into()], &["tests/test_a.py"]);
 }
 
 #[test]
