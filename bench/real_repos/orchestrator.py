@@ -220,7 +220,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
         changed_file = args.changed_file if args.changed_file is not None else entry.get("changed_file")
         jobs = args.jobs if args.jobs is not None else int(entry.get("jobs", 4))
         high_jobs = args.high_jobs if args.high_jobs is not None else entry.get("high_jobs")
-        timeout_secs = args.timeout if args.timeout is not None else float(entry.get("timeout", 600.0))
+        manifest_timeout = float(entry.get("timeout", 600.0))
+        if args.timeout is not None and args.timeout < manifest_timeout:
+            print(
+                f"warning: --timeout {args.timeout:g}s overrides higher manifest timeout "
+                f"{manifest_timeout:g}s for {spec.slug}",
+                file=sys.stderr,
+            )
+        timeout_secs = args.timeout if args.timeout is not None else manifest_timeout
         skip_seq = args.skip_seq or bool(entry.get("skip_seq", False))
 
         cfg = RunConfig(

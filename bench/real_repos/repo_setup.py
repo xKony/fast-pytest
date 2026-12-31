@@ -399,6 +399,13 @@ def ensure_venv(
             req_paths = [Path(r) if os.path.isabs(r) else repo_dir / r for r in requirements]
         else:
             req_paths = _detect_requirement_files(repo_dir)
+            plain_req = repo_dir / "requirements.txt"
+            if plain_req.is_file() and plain_req not in req_paths and not pip_packages:
+                print(
+                    f"warning: skipping root requirements.txt in {repo_dir.name}; "
+                    "pass --requirements requirements.txt or --pip-package if tests require it",
+                    file=sys.stderr,
+                )
 
         chosen_extras = extras if extras is not None else _detect_pyproject_extras(repo_dir)
         chosen_dep_groups = (

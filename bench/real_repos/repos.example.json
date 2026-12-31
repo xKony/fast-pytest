@@ -31,11 +31,25 @@
       "repo": "encode/httpx",
       "profile": "serial-patterns-network",
       "jobs": 4,
+      "extras": [
+        "brotli",
+        "cli",
+        "http2",
+        "socks",
+        "zstd"
+      ],
+      "pip_packages": [
+        "chardet",
+        "cryptography",
+        "trio",
+        "trustme",
+        "uvicorn"
+      ],
       "serial_patterns": [
         "tests/client/*",
         "tests/test_timeouts.py"
       ],
-      "notes": "Exercises --serial-pattern lane splitting alongside parallel test files"
+      "notes": "Exercises --serial-pattern lane splitting alongside parallel test files; explicit extras + test deps from root requirements.txt (skips docs/lint tooling)"
     },
     {
       "repo": "pallets/werkzeug",
@@ -55,7 +69,11 @@
       "jobs": 4,
       "high_jobs": 8,
       "timeout": 900,
-      "notes": "Heavy tmp_path/virtualenv/subprocess fixtures with pytest-mock and devpi-process (run --dry-run-only first)"
+      "extras": [
+        "testing",
+        "completion"
+      ],
+      "notes": "Heavy tmp_path/virtualenv/subprocess fixtures with pytest-mock, devpi-process, and argcomplete (run --dry-run-only first)"
     },
     {
       "repo": "encode/uvicorn",
