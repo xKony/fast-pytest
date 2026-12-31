@@ -1,3 +1,5 @@
+- Build for coding with AI agents: prefer tight, self-verifying feedback loops, clear invariants, explicit/machine-readable diagnostics, and concise pointer-based docs so agents can investigate, implement, and verify changes reliably.
+- Target diverse test suites (small/large, fast/slow, fixture-heavy, serial/marker, plugin-heavy) as the bar for every performance or compatibility change. Require general mechanisms that preserve per-test parity and improve or hold speed across suite shapes; state any trade-offs explicitly instead of optimizing or patching for a single repo.
 - Use the `rust-best-practices` skill when writing, reviewing, or refactoring Rust code.
 - Work on branch `dev` (open PRs from `dev` to `main`). Use Conventional Commits (`feat`, `fix`, `perf`, `style`, `docs`, `chore`) referencing the issue number.
 - Before committing, run the full CI-equivalent verification (matching `.github/workflows/ci.yml`):
