@@ -65,7 +65,10 @@ pub(crate) fn for_each_logical_code_line_with_all_strings(
         while i < len {
             if let Some(q) = in_triple {
                 if bytes[i] == b'\\' {
-                    let end = (i + 2).min(len);
+                    let end = raw_line[i + 1..]
+                        .chars()
+                        .next()
+                        .map_or(i + 1, |c| i + 1 + c.len_utf8());
                     triple_content.push_str(&raw_line[i..end]);
                     i = end;
                     continue;
@@ -235,6 +238,24 @@ def f(): pass
                 ("x =".to_string(), "hello".to_string()),
                 ("@pytest.fixture(scope =".to_string(), "module".to_string()),
             ]
+        );
+    }
+
+    #[test]
+    fn triple_quoted_string_with_multibyte_utf8_escape_should_not_panic() {
+        let src = "doc = \"\"\"\\é\"\"\"\npath = r\"\"\"C:\\über\\file\"\"\"\nimport ok\n";
+        let mut lines = Vec::new();
+        let mut triples = Vec::new();
+        for_each_logical_code_line_with_all_strings(
+            src,
+            |line| lines.push(line.to_string()),
+            |_, _| {},
+            |_, content| triples.push(content.to_string()),
+        );
+        assert!(lines.contains(&"import ok".to_string()));
+        assert_eq!(
+            triples,
+            vec!["\\é".to_string(), "C:\\über\\file".to_string()]
         );
     }
 }

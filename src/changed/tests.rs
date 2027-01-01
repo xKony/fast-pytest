@@ -1056,3 +1056,104 @@ fn explained_changed_selection_should_report_transitive_root_conftest_full_run()
         .iter()
         .all(|s| s.reason == ChangedReason::FullRunTrigger));
 }
+
+#[test]
+fn explained_changed_selection_should_report_transitive_nested_and_data_seeded_conftest() {
+    // Issue #208: transitive nested `*/conftest.py`, direct data-seeded root `conftest.py`,
+    // and transitive `data -> module -> root conftest.py` must report accurate provenance.
+    let repo = crate::process::TempDir::create().expect("create temp repo");
+    let root = repo.path().to_path_buf();
+    init_test_repo(&root);
+    fs::create_dir_all(root.join("src/pkg")).unwrap();
+    fs::create_dir_all(root.join("tests/sub")).unwrap();
+    fs::create_dir_all(root.join("data")).unwrap();
+    fs::write(root.join("src/pkg/__init__.py"), "").unwrap();
+    fs::write(root.join("src/pkg/fixtures.py"), "VALUE = 1\n").unwrap();
+    fs::write(
+        root.join("tests/sub/conftest.py"),
+        "from pkg.fixtures import VALUE\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/sub/test_fixture.py"),
+        "def test_fixture():\n    pass\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_other.py"),
+        "def test_other():\n    pass\n",
+    )
+    .unwrap();
+    fs::write(root.join("data/book.xlsx"), "0").unwrap();
+    run_test_git(&root, &["add", "."]);
+    run_test_git(&root, &["commit", "-q", "-m", "init"]);
+
+    // 1. Transitive nested conftest: src/pkg/fixtures.py -> tests/sub/conftest.py
+    fs::write(root.join("src/pkg/fixtures.py"), "VALUE = 2\n").unwrap();
+    let cache = root.join(".fast-pytest-cache.json");
+    let discovery = discover_changed_tests_explained(&root, &cache);
+    let sel = discovery
+        .selection
+        .iter()
+        .find(|s| s.test_key == "tests/sub/test_fixture.py")
+        .expect("nested conftest test selected");
+    assert_eq!(sel.reason, ChangedReason::Conftest);
+    assert_eq!(
+        sel.chain,
+        vec!["src/pkg/fixtures.py", "tests/sub/conftest.py"]
+    );
+    assert!(!discovery
+        .selection
+        .iter()
+        .any(|s| s.test_key == "tests/test_other.py"));
+
+    // 2. Direct data-seeded root conftest.py: data/book.xlsx -> conftest.py
+    run_test_git(&root, &["checkout", "--", "src/pkg/fixtures.py"]);
+    fs::write(root.join("conftest.py"), "# loads data/book.xlsx\n").unwrap();
+    run_test_git(&root, &["add", "conftest.py"]);
+    run_test_git(&root, &["commit", "-q", "-m", "add root conftest"]);
+    fs::write(root.join("data/book.xlsx"), "1").unwrap();
+    let direct_data = discover_changed_tests_explained(&root, &cache);
+    assert_eq!(direct_data.full_run_trigger.as_deref(), Some("conftest.py"));
+    assert_eq!(
+        direct_data.full_run_chain,
+        vec!["data/book.xlsx", "conftest.py"]
+    );
+    assert_eq!(direct_data.selection.len(), direct_data.tests.len());
+    assert!(direct_data
+        .selection
+        .iter()
+        .all(|s| s.reason == ChangedReason::FullRunTrigger));
+
+    // 3. Transitive data -> module -> root conftest.py
+    fs::write(
+        root.join("src/pkg/fixtures.py"),
+        "# loads data/book.xlsx\nVALUE = 1\n",
+    )
+    .unwrap();
+    fs::write(root.join("conftest.py"), "from pkg.fixtures import VALUE\n").unwrap();
+    run_test_git(
+        &root,
+        &[
+            "add",
+            "src/pkg/fixtures.py",
+            "conftest.py",
+            "data/book.xlsx",
+        ],
+    );
+    run_test_git(
+        &root,
+        &["commit", "-q", "-m", "transitive data root conftest"],
+    );
+    fs::write(root.join("data/book.xlsx"), "2").unwrap();
+    let trans_data = discover_changed_tests_explained(&root, &cache);
+    assert_eq!(trans_data.full_run_trigger.as_deref(), Some("conftest.py"));
+    assert_eq!(
+        trans_data.full_run_chain,
+        vec!["data/book.xlsx", "src/pkg/fixtures.py", "conftest.py"]
+    );
+    assert!(trans_data
+        .selection
+        .iter()
+        .all(|s| s.reason == ChangedReason::FullRunTrigger));
+}

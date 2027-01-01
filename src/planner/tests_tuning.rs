@@ -538,3 +538,45 @@ fn planner_auto_tuning_should_not_panic_when_max_workers_is_one() {
     .0;
     assert_eq!(single_unit_multi_core.jobs, 1);
 }
+
+#[test]
+fn import_cost_tuning_should_rebuild_units_when_split_coalescing_cap_changes() {
+    // Issue #206: 1 splittable file with 20 units (10.0s total) + 1 small file (0.1s).
+    // At p=2..4, 20 > p*4 coalesces to 2 chunks (3 total units); at p>=5, 20 <= p*4
+    // expands to 21 total units. Evaluator must rebuild units_p when the chunk cap changes.
+    let mut big = make_test("tests/test_big.py", &["pkg"], "tests", false);
+    big.split_safe = true;
+    for i in 0..20 {
+        big.test_nodes
+            .insert(format!("tests/test_big.py::test_{i:02}"));
+    }
+    let small = make_test("tests/test_small.py", &[], "tests", false);
+    let tests = vec![big, small];
+
+    let mut cache = TimingCache::new();
+    cache.insert("tests/test_big.py".to_string(), 10.0);
+    for i in 0..20 {
+        cache.insert(format!("tests/test_big.py::test_{i:02}"), 0.5);
+    }
+    cache.insert("tests/test_small.py".to_string(), 0.1);
+    cache.insert(WORKER_STARTUP_KEY.to_string(), 0.15);
+    cache.insert(BASE_COLLECTION_KEY.to_string(), 0.02);
+    cache.insert(format!("{IMPORT_COST_PREFIX}pkg"), 0.05);
+
+    let (selection, plan) = super::choose_workers_and_build_plan(
+        &tests,
+        &cache,
+        None,
+        8,
+        false,
+        SplitOptions::default(),
+        None,
+    );
+    assert!(
+        selection.jobs >= 5,
+        "expected import-cost auto-tuner to consider p >= 5 after coalescing lifts, got {:?}",
+        selection
+    );
+    assert_eq!(plan.parallel_buckets.len(), selection.jobs);
+    assert_eq!(plan.work_units.len(), 21);
+}

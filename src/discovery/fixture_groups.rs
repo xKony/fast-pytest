@@ -47,6 +47,7 @@ struct TestDef {
 struct FixtureAliases {
     pytest_names: BTreeSet<String>,
     fixture_names: BTreeSet<String>,
+    unsafe_alias: bool,
 }
 
 impl FixtureAliases {
@@ -57,24 +58,35 @@ impl FixtureAliases {
             if let Some(rest) = part.strip_prefix("import ") {
                 for item in rest.split(',') {
                     let mut tokens = item.split_whitespace();
-                    if tokens.next() == Some("pytest") {
-                        let alias = match tokens.next() {
-                            Some("as") => tokens.next(),
-                            _ => None,
-                        };
-                        self.pytest_names
-                            .insert(alias.unwrap_or("pytest").to_string());
+                    match tokens.next() {
+                        Some("pytest") => {
+                            let alias = match tokens.next() {
+                                Some("as") => tokens.next(),
+                                _ => None,
+                            };
+                            self.pytest_names
+                                .insert(alias.unwrap_or("pytest").to_string());
+                        }
+                        Some("_pytest.fixtures") => {
+                            self.unsafe_alias = true;
+                        }
+                        _ => {}
                     }
                 }
             } else if let Some(rest) = part.strip_prefix("from ") {
                 if let Some((module, names)) = rest.split_once(" import ") {
-                    if module.trim() == "pytest" {
+                    let module = module.trim();
+                    if module == "pytest" || module == "_pytest.fixtures" {
                         let names = names.trim().trim_start_matches('(').trim_end_matches(')');
                         for item in names.split(',') {
                             let mut tokens = item.split_whitespace();
                             let Some(name) = tokens.next() else {
                                 continue;
                             };
+                            if name == "*" {
+                                self.unsafe_alias = true;
+                                continue;
+                            }
                             let alias = match tokens.next() {
                                 Some("as") => tokens.next(),
                                 _ => None,
@@ -84,13 +96,15 @@ impl FixtureAliases {
                                     self.fixture_names
                                         .insert(alias.unwrap_or("fixture").to_string());
                                 }
-                                "pytest" => {
+                                "pytest" if module == "pytest" => {
                                     self.pytest_names
                                         .insert(alias.unwrap_or("pytest").to_string());
                                 }
                                 _ => {}
                             }
                         }
+                    } else if module == "_pytest" && contains_ident(names, "fixtures") {
+                        self.unsafe_alias = true;
                     }
                 }
             }
@@ -108,18 +122,24 @@ impl FixtureAliases {
         false
     }
 
-    fn has_non_decorator_fixture_call(&self, code_only: &str) -> bool {
-        if contains_call_token(code_only, "pytest.fixture(") {
-            return true;
-        }
-        for name in &self.pytest_names {
-            if contains_call_token(code_only, &format!("{name}.fixture(")) {
+    fn has_non_decorator_fixture_ref(&self, code_only: &str) -> bool {
+        for part in code_only.split(';') {
+            let part = part.trim();
+            if part.starts_with("import ") || part.starts_with("from ") {
+                continue;
+            }
+            if contains_ident(part, "pytest.fixture") {
                 return true;
             }
-        }
-        for name in &self.fixture_names {
-            if contains_call_token(code_only, &format!("{name}(")) {
-                return true;
+            for name in &self.pytest_names {
+                if contains_ident(part, &format!("{name}.fixture")) {
+                    return true;
+                }
+            }
+            for name in &self.fixture_names {
+                if contains_ident(part, name) {
+                    return true;
+                }
             }
         }
         false
@@ -193,7 +213,10 @@ pub(super) fn analyze_scoped_fixture_groups(
             } else if is_usefixtures_callee(callee) {
                 let args = args_opt?;
                 parse_usefixtures_args(args, &mut pending_usefixtures)?;
-            } else if has_non_function_scope_string(trimmed) {
+            } else if has_non_function_scope_string(trimmed)
+                || aliases.has_non_decorator_fixture_ref(&code_only)
+                || contains_ident(&code_only, "usefixtures")
+            {
                 return None;
             }
             continue;
@@ -212,7 +235,7 @@ pub(super) fn analyze_scoped_fixture_groups(
                 return None;
             }
             if has_non_function_scope_string(trimmed)
-                || aliases.has_non_decorator_fixture_call(&code_only)
+                || aliases.has_non_decorator_fixture_ref(&code_only)
                 || contains_ident(&code_only, "usefixtures")
             {
                 return None;
@@ -228,6 +251,9 @@ pub(super) fn analyze_scoped_fixture_groups(
                 }
             }
             aliases.observe_statement(&code_only);
+            if aliases.unsafe_alias {
+                return None;
+            }
             continue;
         }
 
@@ -1347,6 +1373,57 @@ def test_b(db): pass
 "#;
         assert!(
             !analyze_python_source(positional_module_all_shared, "tests/g.py", false).split_safe
+        );
+
+        // Issue #209: pytest.param(..., marks=pytest.mark.usefixtures("db"))
+        let param_usefixtures = r#"
+import pytest
+
+@pytest.fixture(scope="module")
+def db(): return 1
+
+@pytest.mark.parametrize("x", [pytest.param(1, marks=pytest.mark.usefixtures("db"))])
+def test_a(x): pass
+
+def test_b(db): pass
+def test_c(): pass
+"#;
+        assert!(!analyze_python_source(param_usefixtures, "tests/h.py", false).split_safe);
+
+        // Issue #209: uncalled fixture alias with positional scope
+        let uncalled_alias = r#"
+import pytest
+
+my_fix = pytest.fixture
+
+@my_fix("module")
+def db(): return 1
+
+def test_a(db): pass
+def test_b(db): pass
+def test_c(): pass
+"#;
+        assert!(!analyze_python_source(uncalled_alias, "tests/i.py", false).split_safe);
+
+        // Issue #209: _pytest.fixtures import with positional module scope
+        let internal_fixtures_import = r#"
+from _pytest.fixtures import fixture as my_fix
+
+@my_fix("module")
+def db(): return 1
+
+def test_a(db): pass
+def test_b(db): pass
+def test_c(): pass
+"#;
+        let analysis = analyze_python_source(internal_fixtures_import, "tests/j.py", false);
+        assert!(analysis.split_safe);
+        assert_eq!(
+            analysis.fixture_groups,
+            vec![vec![
+                "tests/j.py::test_a".to_string(),
+                "tests/j.py::test_b".to_string(),
+            ]]
         );
     }
 }

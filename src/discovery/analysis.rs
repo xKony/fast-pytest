@@ -60,7 +60,7 @@ fn analyze_python_source_inner(
         source.contains("qtbot") || source.contains("qapp") || source.contains("qtmodeltester");
     let check_param_range = source.contains("parametrize") && source.contains("range(");
     let maybe_positional_scoped_fixture = !serial_pattern_matched
-        && source.contains("fixture(")
+        && source.contains("fixture")
         && (source.contains("\"module\"")
             || source.contains("'module'")
             || source.contains("\"class\"")
@@ -195,7 +195,7 @@ pub(crate) fn line_uses_pytest_qt_fixture(line: &str) -> bool {
         match b {
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => {
-                depth -= 1;
+                depth = depth.saturating_sub(1);
                 if depth == 0 && b == b')' {
                     close_idx = Some(idx);
                     break;
@@ -1110,5 +1110,13 @@ def test_two():
             extract_parametrize_range_sum("@pytest.mark.parametrize('a', range(n))"),
             0
         );
+    }
+
+    #[test]
+    fn line_uses_pytest_qt_fixture_should_handle_malformed_closers_and_defaults() {
+        assert!(!line_uses_pytest_qt_fixture("def f(]):"));
+        assert!(!line_uses_pytest_qt_fixture("def f(}):"));
+        assert!(line_uses_pytest_qt_fixture("def test_w(qtbot=None):"));
+        assert!(line_uses_pytest_qt_fixture("async def test_q(qapp):"));
     }
 }

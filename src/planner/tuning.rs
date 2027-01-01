@@ -392,18 +392,24 @@ impl<'a> ImportCostEvaluator<'a> {
         &self,
         p: usize,
         units_p: &mut Vec<InternedUnit<'a>>,
-        last_split_count: &mut usize,
+        last_split_sig: &mut Option<Vec<(usize, usize)>>,
         scratch: &mut PackScratch,
     ) -> Option<(f64, f64)> {
         let cutoff = split_cutoff_secs(self.total_est, p, self.split_threshold);
-        // `cutoff` decreases monotonically with `p`, so the set of split files only grows
-        // and `split_count` uniquely identifies when `units_p` must be rebuilt and re-sorted.
-        let split_count = self
+        // Split membership depends on `cutoff` AND chunk coalescing depends on
+        // `split_chunk_cap(units.len(), p)`, so key the cached `units_p` on the exact
+        // `(profile_idx, max_chunks)` signature for `p` (#206).
+        let split_sig: Vec<(usize, usize)> = self
             .splittable_indices
             .iter()
-            .filter(|&&idx| self.profiles[idx].est > cutoff)
-            .count();
-        if split_count != *last_split_count {
+            .filter_map(|&idx| {
+                let profile = &self.profiles[idx];
+                let split = profile.split.as_ref()?;
+                (profile.est > cutoff)
+                    .then_some((idx, super::split_chunk_cap(split.units.len(), p)))
+            })
+            .collect();
+        if last_split_sig.as_deref() != Some(split_sig.as_slice()) {
             units_p.clear();
             for (idx, profile) in self.profiles.iter().enumerate() {
                 let base = self.base_units[idx];
@@ -428,7 +434,7 @@ impl<'a> ImportCostEvaluator<'a> {
                 units_p.push(base);
             }
             sort_interned_units_lpt(units_p);
-            *last_split_count = split_count;
+            *last_split_sig = Some(split_sig);
         }
         if units_p.len() < p {
             return None;
@@ -537,7 +543,7 @@ fn tune_with_import_cost_model(
         false,
     );
     let mut units_p: Vec<InternedUnit<'_>> = Vec::with_capacity(max_work_units);
-    let mut last_split_count = usize::MAX;
+    let mut last_split_sig: Option<Vec<(usize, usize)>> = None;
 
     // Coarse-to-fine candidate worker search: for large core counts evaluating every
     // `p` in `2..=max_workers` is O(U * P^2 * I). Start with the mathematical
@@ -552,8 +558,7 @@ fn tune_with_import_cost_model(
     );
     let mut evaluated: BTreeMap<usize, (f64, f64)> = BTreeMap::new();
     for &p in &coarse_candidates {
-        if let Some(result) =
-            evaluator.evaluate(p, &mut units_p, &mut last_split_count, &mut scratch)
+        if let Some(result) = evaluator.evaluate(p, &mut units_p, &mut last_split_sig, &mut scratch)
         {
             evaluated.insert(p, result);
         }
@@ -592,7 +597,7 @@ fn tune_with_import_cost_model(
                 continue;
             }
             if let Some(result) =
-                evaluator.evaluate(p, &mut units_p, &mut last_split_count, &mut scratch)
+                evaluator.evaluate(p, &mut units_p, &mut last_split_sig, &mut scratch)
             {
                 evaluated.insert(p, result);
             }

@@ -631,17 +631,18 @@ fn should_record_timings_for_sources(
     config_addopts_is_default: bool,
     invocation_sources: &[&[String]],
 ) -> bool {
+    // Never mutate or clear the fingerprinted default timing cache when `-o addopts=...`
+    // or `-c <file>` overrides the project's default config (#207).
+    if !config_addopts_is_default {
+        return false;
+    }
     if invocation_sources
         .iter()
         .any(|args| has_partial_run_flags(args))
     {
         return false;
     }
-    if config_addopts_is_default {
-        !has_non_cacheable_config_flags(effective_addopts)
-    } else {
-        !has_partial_run_flags(effective_addopts)
-    }
+    !has_non_cacheable_config_flags(effective_addopts)
 }
 
 fn find_venv_pytest(venv_dir: &Path) -> Option<PathBuf> {
@@ -916,6 +917,14 @@ mod tests {
         // Explicit `-o addopts="-m not stress"` or `-c custom.ini` -> non-default -> not cacheable.
         assert!(!should_record_timings_for_sources(
             &config_marker,
+            false,
+            &[empty.as_slice()]
+        ));
+        // Explicit `-o addopts=-q` or `-c unfiltered.ini` (no selection flags) must also
+        // refuse mutating the default fingerprinted cache (#207).
+        let quiet_only = to_vec(&["-q"]);
+        assert!(!should_record_timings_for_sources(
+            &quiet_only,
             false,
             &[empty.as_slice()]
         ));

@@ -10,7 +10,7 @@ use crate::cache::write_file_atomic;
 use crate::discovery::ConftestMetadata;
 use crate::json::{push_json_string, FlatJsonParser};
 
-const CHANGED_GRAPH_CACHE_VERSION: u32 = 3;
+const CHANGED_GRAPH_CACHE_VERSION: u32 = 4;
 
 /// Sidecar cache path derived from the timing cache file so `--changed` can reuse
 /// parsed per-file import/test metadata across invocations without external crates.
@@ -518,12 +518,19 @@ mod tests {
         assert_eq!(conftest.collect_ignore, vec!["ignored.py".to_string()]);
         assert_eq!(conftest.collect_ignore_glob, vec!["*_skip.py".to_string()]);
 
+        let bad_extra_field = format!(
+            "{{\"version\":{CHANGED_GRAPH_CACHE_VERSION},\"files\":{{\"a.py\":{{\"size\":1,\"mtime_ns\":2,\"imports\":[],\"test\":null,\"conftest\":{{\"blocks_splitting\":true,\"collect_ignore\":[],\"collect_ignore_glob\":[],\"extra\":1}}}}}}}}"
+        );
+        let bad_trailing = format!(
+            "{{\"version\":{CHANGED_GRAPH_CACHE_VERSION},\"files\":{{\"a.py\":{{\"size\":1,\"mtime_ns\":2,\"imports\":[\"x\"],\"test\":null}}}}}} trailing"
+        );
         for bad in [
             "",
             "{",
+            "{\"version\":3,\"files\":{}}",
             "{\"version\":999,\"files\":{}}",
-            "{\"version\":1,\"files\":{\"a.py\":{\"size\":1,\"mtime_ns\":2,\"imports\":[],\"test\":null,\"conftest\":{\"blocks_splitting\":true,\"collect_ignore\":[],\"collect_ignore_glob\":[],\"extra\":1}}}}",
-            "{\"version\":1,\"files\":{\"a.py\":{\"size\":1,\"mtime_ns\":2,\"imports\":[\"x\"],\"test\":null}}} trailing",
+            bad_extra_field.as_str(),
+            bad_trailing.as_str(),
         ] {
             assert!(
                 parse_changed_graph_cache(bad).is_none(),

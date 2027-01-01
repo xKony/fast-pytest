@@ -835,16 +835,19 @@ fn explain_selection(inputs: SelectionInputs<'_>) -> (Vec<ChangedSelection>, Vec
 
     let mut parents: HashMap<usize, ProvenanceParent> = HashMap::new();
     let mut queue: VecDeque<usize> = VecDeque::new();
+    let mut reached_conftests: Vec<(String, usize)> = Vec::new();
 
     // Import-graph traversal mirrors `select_affected_tests` exactly, recording the first
     // (shortest) BFS predecessor that reaches each file.
     for changed in changed_files {
         if let Some(&id) = interner.key_to_id.get(changed) {
-            parents.entry(id).or_insert(ProvenanceParent {
-                parent: None,
-                reason: ChangedReason::Direct,
-            });
-            queue.push_back(id);
+            if let std::collections::hash_map::Entry::Vacant(slot) = parents.entry(id) {
+                slot.insert(ProvenanceParent {
+                    parent: None,
+                    reason: ChangedReason::Direct,
+                });
+                queue.push_back(id);
+            }
         }
     }
     for &id in extra_affected_ids {
@@ -865,6 +868,9 @@ fn explain_selection(inputs: SelectionInputs<'_>) -> (Vec<ChangedSelection>, Vec
         let file_key = interner.key(file_id);
         if file_key == "conftest.py" {
             continue;
+        }
+        if let Some(dir) = file_key.strip_suffix("/conftest.py") {
+            reached_conftests.push((format!("{dir}/"), file_id));
         }
         let Some(module_path) = ModulePath::from_file_key(file_key) else {
             continue;
@@ -904,12 +910,18 @@ fn explain_selection(inputs: SelectionInputs<'_>) -> (Vec<ChangedSelection>, Vec
         }
     }
 
-    let root_conftest_chain: Option<Vec<String>> = parents
-        .iter()
-        .filter(|(id, info)| interner.key(**id) == "conftest.py" && info.parent.is_some())
-        .map(|(&id, _)| trace_chain(id, interner, &parents))
-        .next();
-    if let Some(chain) = root_conftest_chain {
+    if let Some(&root_conftest_id) = interner
+        .key_to_id
+        .get("conftest.py")
+        .filter(|id| parents.contains_key(id))
+    {
+        let (chain, _) = trace_chain_with_data(
+            root_conftest_id,
+            interner,
+            &parents,
+            changed_files,
+            data_seed_info,
+        );
         let selection = selected_ids
             .iter()
             .map(|&id| ChangedSelection {
@@ -925,21 +937,26 @@ fn explain_selection(inputs: SelectionInputs<'_>) -> (Vec<ChangedSelection>, Vec
     for &test_id in selected_ids {
         let test_key = interner.key(test_id).to_string();
         if !parents.contains_key(&test_id) {
-            // An ancestor conftest change selected this test by directory prefix.
-            let mut best: Option<String> = None;
-            for changed in changed_files {
-                if let Some(dir) = changed.strip_suffix("/conftest.py") {
-                    if test_key.starts_with(&format!("{dir}/")) {
-                        best = Some(changed.clone());
-                        break;
-                    }
-                }
-            }
-            if let Some(conftest) = best {
+            // An ancestor `*/conftest.py` (directly changed, transitively imported, or
+            // data-seeded) selected this test by directory prefix (#208). Prefer the
+            // nearest matching ancestor (longest prefix), breaking ties alphabetically.
+            let best_conftest = reached_conftests
+                .iter()
+                .filter(|(prefix, _)| test_key.starts_with(prefix))
+                .max_by(|(p_a, _), (p_b, _)| p_a.len().cmp(&p_b.len()).then_with(|| p_b.cmp(p_a)))
+                .map(|&(_, id)| id);
+            if let Some(conftest_id) = best_conftest {
+                let (chain, _) = trace_chain_with_data(
+                    conftest_id,
+                    interner,
+                    &parents,
+                    changed_files,
+                    data_seed_info,
+                );
                 selection.push(ChangedSelection {
                     test_key,
                     reason: ChangedReason::Conftest,
-                    chain: vec![conftest],
+                    chain,
                 });
                 continue;
             }
@@ -949,18 +966,10 @@ fn explain_selection(inputs: SelectionInputs<'_>) -> (Vec<ChangedSelection>, Vec
         } else {
             ChangedReason::Direct
         };
-        let mut chain = trace_chain(test_id, interner, &parents);
-        if let Some(root_id) = chain
-            .first()
-            .and_then(|root| interner.key_to_id.get(root).copied())
-        {
-            let root_is_direct_change = changed_files.contains(interner.key(root_id));
-            if !root_is_direct_change {
-                if let Some((data_reason, data_file)) = data_seed_info.get(&root_id) {
-                    chain.insert(0, data_file.clone());
-                    reason = data_reason.clone();
-                }
-            }
+        let (chain, data_reason) =
+            trace_chain_with_data(test_id, interner, &parents, changed_files, data_seed_info);
+        if let Some(dr) = data_reason {
+            reason = dr;
         }
         selection.push(ChangedSelection {
             test_key,
@@ -969,6 +978,32 @@ fn explain_selection(inputs: SelectionInputs<'_>) -> (Vec<ChangedSelection>, Vec
         });
     }
     (selection, Vec::new())
+}
+
+/// Trace BFS predecessors from `id` back to its change root and prepend any changed data
+/// file that seeded that root.
+fn trace_chain_with_data(
+    id: usize,
+    interner: &FileInterner,
+    parents: &HashMap<usize, ProvenanceParent>,
+    changed_files: &BTreeSet<String>,
+    data_seed_info: &HashMap<usize, (ChangedReason, String)>,
+) -> (Vec<String>, Option<ChangedReason>) {
+    let mut chain = trace_chain(id, interner, parents);
+    let mut data_reason = None;
+    if let Some(root_id) = chain
+        .first()
+        .and_then(|root| interner.key_to_id.get(root).copied())
+    {
+        let root_is_direct_change = changed_files.contains(interner.key(root_id));
+        if !root_is_direct_change {
+            if let Some((dr, data_file)) = data_seed_info.get(&root_id) {
+                chain.insert(0, data_file.clone());
+                data_reason = Some(dr.clone());
+            }
+        }
+    }
+    (chain, data_reason)
 }
 
 /// Walk recorded BFS predecessors from `id` back to its change root, returning the chain
