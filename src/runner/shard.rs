@@ -80,42 +80,6 @@ pub(super) fn run_shard_process(
     };
     let summary_base_path = ctx.temp_dir.join(format!("summary-{shard_id}.json"));
 
-    let base_len = if let Some(plugin) = static_plugin {
-        plugin.python_cmd.program.as_os_str().len()
-            + plugin
-                .python_cmd
-                .prefix_args
-                .iter()
-                .map(|a| a.len() + 3)
-                .sum::<usize>()
-            + plugin.script_path.as_os_str().len()
-            + 3
-            + 12 // "--oneshot"
-            + summary_base_path.as_os_str().len()
-            + 16 // room for "-chunk-N"
-            + if config.record_timings { 0 } else { 15 } // "--no-timings"
-            + 5 // "--"
-            + plugin
-                .python_cmd
-                .extra_pytest_args
-                .iter()
-                .map(|a| a.len() + 3)
-                .sum::<usize>()
-    } else {
-        config.pytest_cmd.program.as_os_str().len()
-            + config
-                .pytest_cmd
-                .args
-                .iter()
-                .map(|a| a.len() + 3)
-                .sum::<usize>()
-    } + config.extra_args.iter().map(|a| a.len() + 3).sum::<usize>()
-        + if inject_junit {
-            junit_path.as_os_str().len() + 24
-        } else {
-            0
-        };
-
     let chunks = if static_plugin.is_some() {
         // Static `--oneshot` workers read targets from a JSON `--args-file`, avoiding
         // MAX_CMDLINE_LEN chunking so every shard runs in a single Python/pytest process (#196).
@@ -125,6 +89,19 @@ pub(super) fn run_shard_process(
             vec![files]
         }
     } else {
+        let base_len = config.pytest_cmd.program.as_os_str().len()
+            + config
+                .pytest_cmd
+                .args
+                .iter()
+                .map(|a| a.len() + 3)
+                .sum::<usize>()
+            + config.extra_args.iter().map(|a| a.len() + 3).sum::<usize>()
+            + if inject_junit {
+                junit_path.as_os_str().len() + 24
+            } else {
+                0
+            };
         chunk_for_cmdline(files, base_len, ctx.max_cmdline_len, String::len)
     };
     let multi_chunk = chunks.len() > 1;
@@ -233,12 +210,12 @@ pub(super) fn run_shard_process(
             cmd.env("PYTEST_ADDOPTS", addopts);
         }
 
-        if config.coverage.is_some() {
-            let cov_file = ctx
-                .temp_dir
-                .join(format!("coverage-{shard_id}-{chunk_idx}"));
-            cmd.env("COVERAGE_FILE", &cov_file);
-            coverage_files.push(cov_file);
+        let chunk_cov_file = config.coverage.as_ref().map(|_| {
+            ctx.temp_dir
+                .join(format!("coverage-{shard_id}-{chunk_idx}"))
+        });
+        if let Some(ref cov_file) = chunk_cov_file {
+            cmd.env("COVERAGE_FILE", cov_file);
         }
 
         if let Some(p) = ctx.progress {
@@ -260,6 +237,9 @@ pub(super) fn run_shard_process(
             aborted = true;
             break;
         };
+        if let Some(cov_file) = chunk_cov_file {
+            coverage_files.push(cov_file);
+        }
         let chunk_elapsed = chunk_start.elapsed().as_secs_f64();
 
         let exit_code = status.code().unwrap_or(1);

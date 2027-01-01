@@ -54,13 +54,23 @@ pub fn has_fail_fast_flag(extra_args: &[String]) -> bool {
 
 /// Returns true if pytest `extra_args` pass `--continue-on-collection-errors`.
 pub fn has_continue_on_collection_errors_flag(extra_args: &[String]) -> bool {
-    for arg in extra_args {
+    let mut iter = extra_args.iter();
+    while let Some(arg) = iter.next() {
         let s = arg.as_str();
-        if s == "--" {
-            break;
-        }
-        if s == "--continue-on-collection-errors" {
-            return true;
+        match s {
+            "--" => break,
+            "--continue-on-collection-errors" => return true,
+            "--override-ini" | "--maxfail" | "--rootdir" | "--confcutdir" | "--junitxml"
+            | "--junit-xml" | "--basetemp" | "--deselect" | "--ignore" | "--ignore-glob"
+            | "--color" | "--tb" | "--import-mode" | "--cov" | "--cov-report" | "--cov-config"
+            | "--cov-fail-under" => {
+                iter.next();
+            }
+            _ => {
+                if scan_pytest_short_flags(s).consumes_next {
+                    iter.next();
+                }
+            }
         }
     }
     false
@@ -349,6 +359,18 @@ mod tests {
         ])));
         assert!(!has_continue_on_collection_errors_flag(&to_vec(&[
             "--",
+            "--continue-on-collection-errors"
+        ])));
+        assert!(!has_continue_on_collection_errors_flag(&to_vec(&[
+            "-k",
+            "--continue-on-collection-errors"
+        ])));
+        assert!(!has_continue_on_collection_errors_flag(&to_vec(&[
+            "-o",
+            "key=--continue-on-collection-errors"
+        ])));
+        assert!(!has_continue_on_collection_errors_flag(&to_vec(&[
+            "--override-ini",
             "--continue-on-collection-errors"
         ])));
         assert!(!has_continue_on_collection_errors_flag(&to_vec(&["-x"])));

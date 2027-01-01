@@ -279,17 +279,12 @@ fn run() -> Result<ExitCode, String> {
         .map(split_ini_args)
         .unwrap_or_default();
     let cmd_pytest_args = pytest_cmd_extra_args(&pytest_cmd);
-    let mut combined_cli_args = Vec::with_capacity(
-        env_addopts_args.len() + cmd_pytest_args.len() + opts.extra_pytest_args.len(),
-    );
-    combined_cli_args.extend(env_addopts_args.iter().cloned());
-    combined_cli_args.extend(cmd_pytest_args.iter().cloned());
-    combined_cli_args.extend(opts.extra_pytest_args.iter().cloned());
-    let combined_overrides = PytestOverrides::from_cli_args(&combined_cli_args);
-    let (effective_cfg, selected_root_config) = load_pytest_config_with_overrides_and_source(
+    let (combined_overrides, effective_cfg, selected_root_config) = resolve_effective_pytest_config(
         &opts.root,
         opts.cached_pyproject.as_deref(),
-        &combined_overrides,
+        &env_addopts_args,
+        &cmd_pytest_args,
+        &opts.extra_pytest_args,
     );
     let effective_addopts = effective_cfg.addopts;
 
@@ -346,19 +341,16 @@ fn run() -> Result<ExitCode, String> {
         shard_extra_args.push("--cov-report=".to_string());
     }
 
-    let extra_flag_sources = collect_extra_pytest_flag_sources(
-        &opts.root,
-        opts.cached_pyproject.as_deref(),
-        &opts.extra_pytest_args,
-        &pytest_cmd,
-        env_addopts_raw.as_deref(),
-    );
-    let fail_fast = flag_sources_match(&extra_flag_sources, &shard_extra_args, has_fail_fast_flag);
-    let continue_on_collection_errors = flag_sources_match(
-        &extra_flag_sources,
-        &shard_extra_args,
-        has_continue_on_collection_errors_flag,
-    );
+    let extra_flag_sources = [
+        effective_addopts.as_slice(),
+        env_addopts_args.as_slice(),
+        cmd_pytest_args.as_slice(),
+        opts.extra_pytest_args.as_slice(),
+        shard_extra_args.as_slice(),
+    ];
+    let fail_fast = flag_sources_match(&extra_flag_sources, has_fail_fast_flag);
+    let continue_on_collection_errors =
+        flag_sources_match(&extra_flag_sources, has_continue_on_collection_errors_flag);
     let config_addopts_is_default =
         combined_overrides.addopts.is_none() && combined_overrides.config_file.is_none();
     let record_timings = opts.use_cache
@@ -589,35 +581,26 @@ fn last_pytest_long_option_value(sources: &[&[String]], long_name: &str) -> Opti
     value
 }
 
-fn collect_extra_pytest_flag_sources(
+fn resolve_effective_pytest_config(
     root: &Path,
     cached_pyproject: Option<&str>,
+    env_addopts_args: &[String],
+    cmd_pytest_args: &[String],
     forwarded: &[String],
-    pytest_cmd: &PytestCmd,
-    env_addopts: Option<&str>,
-) -> Vec<Vec<String>> {
-    let mut sources = vec![forwarded.to_vec()];
-    let cmd_args = pytest_cmd_extra_args(pytest_cmd);
-    if !cmd_args.is_empty() {
-        sources.push(cmd_args);
-    }
-    let overrides = PytestOverrides::from_cli_args(forwarded);
-    let cfg = load_pytest_config_with_overrides(root, cached_pyproject, &overrides);
-    if !cfg.addopts.is_empty() {
-        sources.push(cfg.addopts);
-    }
-    if let Some(raw) = env_addopts.map(str::trim).filter(|s| !s.is_empty()) {
-        sources.push(split_ini_args(raw));
-    }
-    sources
+) -> (PytestOverrides, pytest_config::PytestConfig, Option<String>) {
+    let mut combined_cli_args =
+        Vec::with_capacity(env_addopts_args.len() + cmd_pytest_args.len() + forwarded.len());
+    combined_cli_args.extend(env_addopts_args.iter().cloned());
+    combined_cli_args.extend(cmd_pytest_args.iter().cloned());
+    combined_cli_args.extend(forwarded.iter().cloned());
+    let combined_overrides = PytestOverrides::from_cli_args(&combined_cli_args);
+    let (effective_cfg, selected_root_config) =
+        load_pytest_config_with_overrides_and_source(root, cached_pyproject, &combined_overrides);
+    (combined_overrides, effective_cfg, selected_root_config)
 }
 
-fn flag_sources_match(
-    sources: &[Vec<String>],
-    shard_extra_args: &[String],
-    predicate: fn(&[String]) -> bool,
-) -> bool {
-    sources.iter().any(|args| predicate(args)) || predicate(shard_extra_args)
+fn flag_sources_match(sources: &[&[String]], predicate: fn(&[String]) -> bool) -> bool {
+    sources.iter().any(|args| predicate(args))
 }
 
 /// Decide whether timing cache writes should be enabled for this invocation (#181).
@@ -750,7 +733,7 @@ mod tests {
     }
 
     #[test]
-    fn collect_extra_pytest_flag_sources_should_include_pytest_cmd_addopts_and_env() {
+    fn resolve_effective_pytest_config_should_include_pytest_cmd_addopts_and_env() {
         let tmp = make_temp_dir();
         let root = tmp.path();
         fs::write(
@@ -768,27 +751,24 @@ mod tests {
                 "--markers".to_string(),
             ],
         );
+        let env_args = split_ini_args("-m smoke --lf");
+        let cmd_args = pytest_cmd_extra_args(&pytest_cmd);
 
-        let sources = collect_extra_pytest_flag_sources(
-            root,
-            None,
-            &forwarded,
-            &pytest_cmd,
-            Some("-m smoke --lf"),
+        let (_, cfg, _) =
+            resolve_effective_pytest_config(root, None, &env_args, &cmd_args, &forwarded);
+        let sources = [
+            cfg.addopts.as_slice(),
+            env_args.as_slice(),
+            cmd_args.as_slice(),
+            forwarded.as_slice(),
+        ];
+
+        assert_eq!(
+            cfg.addopts,
+            vec!["-k".to_string(), "from_config".to_string()]
         );
-
-        assert!(sources.iter().any(|s| s == &forwarded));
-        assert!(sources
-            .iter()
-            .any(|s| s == &vec!["-x".to_string(), "--markers".to_string()]));
-        assert!(sources
-            .iter()
-            .any(|s| s == &vec!["-k".to_string(), "from_config".to_string()]));
-        assert!(sources
-            .iter()
-            .any(|s| s == &vec!["-m".to_string(), "smoke".to_string(), "--lf".to_string()]));
-        assert!(flag_sources_match(&sources, &[], has_partial_run_flags));
-        assert!(flag_sources_match(&sources, &[], has_fail_fast_flag));
+        assert!(flag_sources_match(&sources, has_partial_run_flags));
+        assert!(flag_sources_match(&sources, has_fail_fast_flag));
     }
 
     #[test]
@@ -876,22 +856,47 @@ mod tests {
     }
 
     #[test]
-    fn collect_extra_pytest_flag_sources_should_compose_forwarded_cli_overrides() {
+    fn resolve_effective_pytest_config_should_compose_env_cmd_and_forwarded_overrides() {
         let tmp = make_temp_dir();
         let root = tmp.path();
         fs::write(root.join("pytest.ini"), "[pytest]\naddopts = -q\n").unwrap();
-        let forwarded = vec!["-o".to_string(), "addopts=--cache-show -q".to_string()];
-        let pytest_cmd = PytestCmd::new("pytest", Vec::new());
+        fs::write(
+            root.join("alt.ini"),
+            "[pytest]\naddopts = -x --continue-on-collection-errors\n",
+        )
+        .unwrap();
 
-        let sources = collect_extra_pytest_flag_sources(root, None, &forwarded, &pytest_cmd, None);
+        let forwarded = vec!["-o".to_string(), "addopts=--cache-show -q".to_string()];
+        let (_, cfg, _) = resolve_effective_pytest_config(root, None, &[], &[], &forwarded);
+        let sources = [cfg.addopts.as_slice(), forwarded.as_slice()];
         assert!(
-            flag_sources_match(&sources, &[], has_partial_run_flags),
-            "forwarded -o addopts override should mark run as partial: {sources:?}"
+            flag_sources_match(&sources, has_partial_run_flags),
+            "forwarded -o addopts override should mark run as partial: {:?}",
+            cfg.addopts
         );
-        let empty_cmd = PytestCmd::new("pytest", vec!["--cache-show=*".to_string()]);
-        let sources = collect_extra_pytest_flag_sources(root, None, &[], &empty_cmd, None);
-        assert!(flag_sources_match(&sources, &[], has_partial_run_flags));
-        assert!(!flag_sources_match(&sources, &[], has_fail_fast_flag));
+
+        // `-c alt.ini` via PYTEST_ADDOPTS must expose `-x` and `--continue-on-collection-errors`.
+        let env_alt = split_ini_args("-c alt.ini");
+        let (_, cfg_env, _) = resolve_effective_pytest_config(root, None, &env_alt, &[], &[]);
+        let env_sources = [cfg_env.addopts.as_slice(), env_alt.as_slice()];
+        assert!(flag_sources_match(&env_sources, has_fail_fast_flag));
+        assert!(flag_sources_match(
+            &env_sources,
+            has_continue_on_collection_errors_flag
+        ));
+
+        // `-o addopts=...` via embedded pytest_cmd must also be respected.
+        let cmd_override = vec![
+            "-o".to_string(),
+            "addopts=--continue-on-collection-errors".to_string(),
+        ];
+        let (_, cfg_cmd, _) = resolve_effective_pytest_config(root, None, &[], &cmd_override, &[]);
+        let cmd_sources = [cfg_cmd.addopts.as_slice(), cmd_override.as_slice()];
+        assert!(flag_sources_match(
+            &cmd_sources,
+            has_continue_on_collection_errors_flag
+        ));
+        assert!(!flag_sources_match(&cmd_sources, has_fail_fast_flag));
     }
 
     #[test]

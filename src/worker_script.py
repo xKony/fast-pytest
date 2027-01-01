@@ -1099,10 +1099,40 @@ class _TimingPlugin:
                     if (base := _param_base_of(nid)) in self._param_guards
                 }
                 if active_bases:
+                    mark_expr = None
+                    mark_matcher_cls = None
+                    kw_expr = None
+                    kw_matcher_cls = None
+                    opt = getattr(config, "option", None)
+                    raw_markexpr = (getattr(opt, "markexpr", "") or "") if opt is not None else ""
+                    raw_keyword = (getattr(opt, "keyword", "") or "") if opt is not None else ""
+                    if raw_markexpr or raw_keyword:
+                        try:
+                            from _pytest.mark import KeywordMatcher, MarkMatcher
+                            from _pytest.mark.expression import Expression
+
+                            if raw_markexpr:
+                                mark_expr = Expression.compile(raw_markexpr)
+                                mark_matcher_cls = MarkMatcher
+                            if raw_keyword:
+                                kw_expr = Expression.compile(raw_keyword)
+                                kw_matcher_cls = KeywordMatcher
+                        except Exception:
+                            mark_expr = None
+                            kw_expr = None
+
                     actual_by_base = {base: set() for base in active_bases}
                     for item in items:
                         _, base_node, param_node = self._split_report_nodeid(item.nodeid)
                         if param_node is not None and base_node in actual_by_base:
+                            if mark_expr is not None and not mark_expr.evaluate(
+                                mark_matcher_cls.from_markers(item.iter_markers())
+                            ):
+                                continue
+                            if kw_expr is not None and not kw_expr.evaluate(
+                                kw_matcher_cls.from_item(item)
+                            ):
+                                continue
                             actual_by_base[base_node].add(param_node)
                     for base_node, actual_ids in actual_by_base.items():
                         owner_id, expected_ids = self._param_guards[base_node]

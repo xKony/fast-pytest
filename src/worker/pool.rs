@@ -341,7 +341,7 @@ fn run_persistent_worker(
                     &out_path,
                     &err_path,
                     cancel,
-                    abort,
+                    &std::sync::atomic::AtomicBool::new(false),
                 ) {
                     if let Some(ref out_str) = fin_out {
                         append_output(&mut combined_stdout, out_str);
@@ -398,7 +398,7 @@ fn run_persistent_worker(
         let current_seq = batch_seq;
         batch_seq += 1;
 
-        let (unit_junit_path, req_line) = if use_stream && stream_started {
+        let (unit_junit_path, unit_cov_file, req_line) = if use_stream && stream_started {
             let line = encode_run_batch_request(
                 &batch_targets,
                 &out_path,
@@ -406,7 +406,7 @@ fn run_persistent_worker(
                 config.record_timings,
                 &[],
             );
-            (None, line)
+            (None, None, line)
         } else if use_stream {
             let mut pytest_args = Vec::with_capacity(
                 python_cmd.extra_pytest_args.len()
@@ -435,7 +435,7 @@ fn run_persistent_worker(
                 std::mem::take(&mut sync_env_once),
             );
             stream_started = true;
-            (None, line)
+            (None, None, line)
         } else {
             let unit_junit_path = inject_junit
                 .then(|| temp_dir.join(format!("junit-w{worker_id}-u{current_seq}.xml")));
@@ -453,9 +453,6 @@ fn run_persistent_worker(
                 .coverage
                 .as_ref()
                 .map(|_| temp_dir.join(format!("coverage-w{worker_id}-u{current_seq}")));
-            if let Some(cov_file) = &batch_cov_file {
-                coverage_files.push(cov_file.clone());
-            }
             pytest_args.extend(config.extra_args.iter().cloned());
             pytest_args.extend(batch_targets.iter().cloned());
             let env_owned = initial_env_opt.take().unwrap_or_default();
@@ -472,7 +469,7 @@ fn run_persistent_worker(
                 &env_refs,
                 std::mem::take(&mut sync_env_once),
             );
-            (unit_junit_path, line)
+            (unit_junit_path, batch_cov_file, line)
         };
 
         if let Some(p) = ctx.progress {
@@ -537,6 +534,9 @@ fn run_persistent_worker(
 
         if done.stream_ended {
             stream_started = false;
+        }
+        if let Some(cov_file) = unit_cov_file {
+            coverage_files.push(cov_file);
         }
         completed_units += batch_unit_count;
         let unit_outcome = RunOutcome::from_pytest_exit(done.exit_code);

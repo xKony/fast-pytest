@@ -2509,6 +2509,9 @@ collect_ignore_glob = ["test_glob_*.py"]
         run_windows_std_handle_and_worker_error_regression(
             binary, pytest_override, tmp_dir
         )
+        run_param_drift_with_addopts_mark_regression(
+            binary, pytest_override, tmp_dir
+        )
 
         print("All E2E tests passed!")
     finally:
@@ -4486,6 +4489,98 @@ def run_windows_std_handle_and_worker_error_regression(
     )
     # Healthy worker-1 must execute the remaining queued units cleanly.
     assert "[PASS] worker-1" in res_retire.stdout, combined
+
+
+def run_param_drift_with_addopts_mark_regression(
+    binary: Path,
+    pytest_override: str,
+    tmp_dir: Path,
+) -> None:
+    """Issue #218: fingerprinted default addopts = '-m \"not slow\"' with per-param
+    marks must not cause tryfirst param-drift invalidation on warm split runs."""
+    print("Param-drift check with fingerprinted addopts -m regression (#218)...")
+    repo = tmp_dir / "param-drift-addopts-mark-repo"
+    write_file(
+        repo / "pytest.ini",
+        '[pytest]\nmarkers =\n    slow: slow tests\naddopts = -m "not slow"\n',
+    )
+    write_file(
+        repo / "tests" / "test_params_marked.py",
+        "import time\n"
+        "import pytest\n\n"
+        "@pytest.mark.parametrize(\n"
+        "    'name',\n"
+        "    [\n"
+        "        'p0',\n"
+        "        'p1',\n"
+        "        'p2',\n"
+        "        pytest.param('p3_slow', marks=pytest.mark.slow),\n"
+        "    ],\n"
+        ")\n"
+        "def test_work(name):\n"
+        "    time.sleep(0.20)\n"
+        "    assert name != 'p3_slow'\n\n"
+        "def test_tiny():\n"
+        "    assert True\n",
+    )
+    cache_path = repo / ".timing-cache.json"
+
+    # Run 1 (cold): records 3 non-slow param durations + __param_cnt__ = 3.
+    res1 = run_cmd(
+        [
+            str(binary),
+            "--static",
+            "-j",
+            "3",
+            "--cache-file",
+            str(cache_path),
+            "--pytest",
+            pytest_override,
+        ],
+        repo,
+    )
+    assert "PASSED (4 passed, 1 deselected)" in res1.stdout, (res1.stdout, res1.stderr)
+    cache1 = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert cache1.get("__param_cnt__/tests/test_params_marked.py::test_work") == 3.0, cache1
+
+    # Run 2 (warm split): param-drift check must ignore the deselected 'p3_slow' param
+    # and preserve all 3 cached param entries instead of invalidating them.
+    res2 = run_cmd(
+        [
+            str(binary),
+            "--static",
+            "-j",
+            "3",
+            "--cache-file",
+            str(cache_path),
+            "--pytest",
+            pytest_override,
+        ],
+        repo,
+    )
+    assert "PASSED (4 passed" in res2.stdout, (res2.stdout, res2.stderr)
+    cache2 = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert cache2.get("__param_cnt__/tests/test_params_marked.py::test_work") == 3.0, cache2
+    param_keys = [
+        k for k in cache2 if k.startswith("__param__/tests/test_params_marked.py::test_work[")
+    ]
+    assert len(param_keys) == 3, (param_keys, cache2)
+
+    dry3 = run_cmd(
+        [
+            str(binary),
+            "--static",
+            "-j",
+            "3",
+            "--dry-run",
+            "--cache-file",
+            str(cache_path),
+            "--pytest",
+            pytest_override,
+        ],
+        repo,
+    )
+    assert "test_work[p0]" in dry3.stdout, dry3.stdout
 
 
 if __name__ == "__main__":

@@ -127,7 +127,7 @@ impl WarmWorker {
                 &self.out_path,
                 &self.err_path,
                 ctx.cancel,
-                ctx.abort,
+                &std::sync::atomic::AtomicBool::new(false),
             ) {
                 if let Some(ref out_str) = fin_out {
                     append_output(&mut exec.stdout, out_str);
