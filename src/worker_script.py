@@ -567,6 +567,60 @@ def _flush_streams(persistent_out, persistent_err) -> None:
             pass
 
 
+_WIN32_STD_HANDLES = {0: 0xFFFFFFF6, 1: 0xFFFFFFF5, 2: 0xFFFFFFF4}
+
+
+def _sync_win32_std_handles_after_dup2() -> None:
+    """Keep Win32's PEB standard handles in sync with CRT fds 0/1/2 on Windows.
+
+    Under PEP 773 Python Install Manager (`pymanager`) launchers on Windows, UCRT's
+    `_dup2` closes the previous OS handle for fd 0/1/2 without calling `SetStdHandle`,
+    leaving `GetStdHandle(STD_OUTPUT_HANDLE)` pointing at a closed handle and causing
+    Win32 API callers (such as `colorama` during pytest startup or tests running under
+    `FDCapture`) to raise `OSError(22, 'Windows Error 0xc0000008')`
+    (`STATUS_INVALID_HANDLE`).
+    """
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        import msvcrt
+
+        kernel32 = ctypes.WinDLL("kernel32")
+        get_std_handle = kernel32.GetStdHandle
+        get_std_handle.argtypes = [ctypes.c_uint32]
+        get_std_handle.restype = ctypes.c_void_p
+        set_std_handle = kernel32.SetStdHandle
+        set_std_handle.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+        set_std_handle.restype = ctypes.c_int
+        get_osfhandle = msvcrt.get_osfhandle
+
+        if get_std_handle(0xFFFFFFF5) == get_osfhandle(1):
+            return
+
+        for fd, std_id in _WIN32_STD_HANDLES.items():
+            try:
+                set_std_handle(std_id, get_osfhandle(fd))
+            except OSError:
+                pass
+
+        orig_dup2 = os.dup2
+
+        def _synced_dup2(fd, fd2, inheritable=True):
+            ret = orig_dup2(fd, fd2, inheritable)
+            std_id = _WIN32_STD_HANDLES.get(fd2)
+            if std_id is not None:
+                try:
+                    set_std_handle(std_id, get_osfhandle(fd2))
+                except OSError:
+                    pass
+            return ret
+
+        os.dup2 = _synced_dup2
+    except Exception:
+        pass
+
+
 def _stat_fd_size(fd: int) -> int:
     try:
         return os.lseek(fd, 0, os.SEEK_END)
@@ -609,7 +663,7 @@ class _StreamController:
         self.cached_err_fd = cached_err_fd
         self.batch_t0 = batch_t0
         self.seen_dirs = {}
-        self.emitted_initial_done = False
+        self.pending_batch = True
         self.skip_initial_collect = False
         self.end_cmd = ""
         self.total_collected = 0
@@ -650,13 +704,29 @@ class _StreamController:
         _rebind_closed_log_handlers(self.persistent_err)
         return _stat_fd_size(self.cached_out_fd), _stat_fd_size(self.cached_err_fd)
 
-    def emit_done(self, exit_code: int, plugin) -> None:
-        self.emitted_initial_done = True
+    def emit_done(
+        self,
+        exit_code: int,
+        plugin,
+        stream_ended: bool = False,
+        worker_error: bool = False,
+    ) -> None:
+        self.pending_batch = False
         out_bytes, err_bytes = self.deactivate_outputs()
         elapsed = time.monotonic() - self.batch_t0
+        payload_obj = None
         if plugin is not None and plugin.entered:
+            payload_obj = plugin.to_payload()
+        if stream_ended or worker_error:
+            if payload_obj is None:
+                payload_obj = {}
+            if stream_ended:
+                payload_obj["se"] = 1
+            if worker_error:
+                payload_obj["werr"] = 1
+        if payload_obj is not None:
             payload = json.dumps(
-                plugin.to_payload(),
+                payload_obj,
                 separators=(",", ":"),
                 ensure_ascii=False,
             )
@@ -847,6 +917,7 @@ class _TimingPlugin:
         prev_testsfailed = getattr(session, "testsfailed", 0)
         batch_collected = len(session.items)
         batch_error_code = None
+        batch_worker_error = False
 
         while True:
             cont_on_err = bool(
@@ -874,6 +945,7 @@ class _TimingPlugin:
                         f"fast-pytest worker exception: {exc!r}\n"
                     )
                     batch_error_code = 1
+                    batch_worker_error = True
 
             stream.total_collected += batch_collected
             batch_failed_delta = getattr(session, "testsfailed", 0) - prev_testsfailed
@@ -892,7 +964,7 @@ class _TimingPlugin:
             else:
                 exit_code = 0
 
-            stream.emit_done(exit_code, self)
+            stream.emit_done(exit_code, self, worker_error=batch_worker_error)
 
             req = stream.read_next_command()
             if req is None:
@@ -906,6 +978,9 @@ class _TimingPlugin:
                 break
             if cmd != "run_batch":
                 continue
+
+            stream.pending_batch = True
+            batch_worker_error = False
 
             env_overrides = req.get("env")
             if isinstance(env_overrides, dict):
@@ -1256,6 +1331,7 @@ def _invoke_pytest(
     plugin._has_explicit_nodeids = _has_explicit_nodeid_args(args)
     plugin_used = True
     exit_code = 1
+    worker_error = False
     try:
         try:
             rc = pytest_mod.main(run_args, plugins=[plugin])
@@ -1277,7 +1353,8 @@ def _invoke_pytest(
         target_err = err_stream if err_stream is not None else sys.stderr
         target_err.write(f"fast-pytest worker exception: {exc!r}\n")
         exit_code = 1
-    return exit_code, (plugin if (plugin_used and plugin.entered) else None)
+        worker_error = True
+    return exit_code, (plugin if (plugin_used and plugin.entered) else None), worker_error
 
 
 def _open_or_reset_fd(path: str, cached_path, cached_fd: int):
@@ -1304,6 +1381,7 @@ def _main() -> None:
     saved_stderr_fd = os.dup(2)
     os.dup2(devnull_fd, 0)
     os.dup2(devnull_fd, 1)
+    _sync_win32_std_handles_after_dup2()
 
     # Keep sys.stdin/stdout/stderr bound to persistent wrappers around OS fds 0/1/2
     # (closefd=False) so modules that cache stream references at import time (such as
@@ -1400,7 +1478,7 @@ def _main() -> None:
                 proto_out.write("SESSION_DONE 0 0 0\n")
                 proto_out.flush()
                 break
-            if cmd not in ("run", "stream_start", "run_batch"):
+            if cmd not in ("run", "stream_start"):
                 continue
 
             args = req["args"]
@@ -1443,9 +1521,10 @@ def _main() -> None:
                 )
                 exit_code = 1
                 active_plugin = None
+                worker_error = False
                 try:
                     stream.activate_outputs(out_path, err_path)
-                    exit_code, active_plugin = _invoke_pytest(
+                    exit_code, active_plugin, worker_error = _invoke_pytest(
                         pytest,
                         args,
                         record_timings,
@@ -1461,8 +1540,13 @@ def _main() -> None:
                     cached_err_fd = stream.cached_err_fd
                     persistent_out = stream.persistent_out
                     persistent_err = stream.persistent_err
-                if not stream.emitted_initial_done:
-                    stream.emit_done(exit_code, active_plugin)
+                if stream.pending_batch:
+                    stream.emit_done(
+                        exit_code,
+                        active_plugin,
+                        stream_ended=True,
+                        worker_error=worker_error,
+                    )
                 if stream.end_cmd in ("shutdown", "finish", "eof"):
                     stream.emit_session_done(exit_code)
                     break
@@ -1487,6 +1571,7 @@ def _main() -> None:
             t0 = time.monotonic()
             exit_code = 1
             active_plugin = None
+            worker_error = False
             try:
                 os.dup2(cached_out_fd, 1)
                 os.dup2(cached_err_fd, 2)
@@ -1494,7 +1579,7 @@ def _main() -> None:
                 sys.__stdout__ = persistent_out
                 sys.stderr = persistent_err
                 sys.__stderr__ = persistent_err
-                exit_code, active_plugin = _invoke_pytest(
+                exit_code, active_plugin, worker_error = _invoke_pytest(
                     pytest,
                     args,
                     record_timings,
@@ -1525,9 +1610,14 @@ def _main() -> None:
                 err_bytes = os.lseek(cached_err_fd, 0, os.SEEK_END)
             except OSError:
                 err_bytes = -1
-            if active_plugin is not None:
+            payload_obj = active_plugin.to_payload() if active_plugin is not None else None
+            if worker_error:
+                if payload_obj is None:
+                    payload_obj = {}
+                payload_obj["werr"] = 1
+            if payload_obj is not None:
                 payload = json.dumps(
-                    active_plugin.to_payload(),
+                    payload_obj,
                     separators=(",", ":"),
                     ensure_ascii=False,
                 )
@@ -1577,7 +1667,7 @@ def _run_oneshot(argv) -> int:
 
     import pytest
 
-    exit_code, active_plugin = _invoke_pytest(
+    exit_code, active_plugin, _ = _invoke_pytest(
         pytest, args, record_timings, explicit_files=explicit_files
     )
     if active_plugin is not None:

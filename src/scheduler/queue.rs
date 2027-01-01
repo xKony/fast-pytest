@@ -477,8 +477,7 @@ impl WorkQueue {
     }
 
     /// Number of units still waiting to be dispatched.
-    #[cfg(test)]
-    pub(super) const fn remaining(&self) -> usize {
+    pub(crate) const fn remaining(&self) -> usize {
         self.pending.len()
     }
 

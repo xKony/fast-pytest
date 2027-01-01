@@ -2506,6 +2506,9 @@ collect_ignore_glob = ["test_glob_*.py"]
         run_collection_error_abort_regression(binary, pytest_override, tmp_dir)
         run_subdir_rootdir_collapse_regression(binary, pytest_override, tmp_dir)
         run_negated_mark_fast_skip_regression(binary, pytest_override, tmp_dir)
+        run_windows_std_handle_and_worker_error_regression(
+            binary, pytest_override, tmp_dir
+        )
 
         print("All E2E tests passed!")
     finally:
@@ -4356,6 +4359,133 @@ def run_negated_mark_fast_skip_regression(
         res_gen.stdout,
         res_gen.stderr,
     )
+
+
+def run_windows_std_handle_and_worker_error_regression(
+    binary: Path,
+    pytest_override: str,
+    tmp_dir: Path,
+) -> None:
+    """Issue #238: dynamic streaming workers must keep Win32 standard handles in sync
+    across multi-batch os.dup2 redirects (preventing STATUS_INVALID_HANDLE / 0xc0000008
+    in colorama on Windows Python 3.15 pymanager launchers), and a worker that hits an
+    unhandled worker exception must retire instead of claiming and failing further batches.
+    """
+    print("Windows std-handle sync & worker-error retirement regression (#238)...")
+
+    # 1. Multi-batch dynamic streaming execution with Win32 std handle / colorama checks.
+    repo = tmp_dir / "win-std-handle-repo"
+    for idx in range(12):
+        write_file(
+            repo / "tests" / f"test_batch_{idx:02d}.py",
+            "import os\n\n"
+            f"def test_ok_{idx}():\n"
+            "    if os.name == 'nt':\n"
+            "        import ctypes\n"
+            "        k32 = ctypes.WinDLL('kernel32')\n"
+            "        k32.GetStdHandle.argtypes = [ctypes.c_uint32]\n"
+            "        k32.GetStdHandle.restype = ctypes.c_void_p\n"
+            "        k32.GetHandleInformation.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]\n"
+            "        k32.GetHandleInformation.restype = ctypes.c_int\n"
+            "        flags = ctypes.c_uint32()\n"
+            "        for std_id in (0xFFFFFFF5, 0xFFFFFFF4):\n"
+            "            h = k32.GetStdHandle(std_id)\n"
+            "            assert h and k32.GetHandleInformation(h, ctypes.byref(flags))\n"
+            "        try:\n"
+            "            import colorama.win32 as cwin32\n"
+            "            cwin32.GetConsoleScreenBufferInfo()\n"
+            "        except ImportError:\n"
+            "            pass\n"
+            "    assert True\n\n"
+            f"def test_second_{idx}():\n"
+            "    print('batch output', " + str(idx) + ")\n"
+            "    assert 1 + 1 == 2\n",
+        )
+    res_dyn = run_cmd(
+        [
+            str(binary),
+            "--dynamic",
+            "-j",
+            "2",
+            "--no-cache",
+            "--pytest",
+            pytest_override,
+            "--",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+        ],
+        repo,
+    )
+    assert "PASSED (24 passed)" in res_dyn.stdout, (res_dyn.stdout, res_dyn.stderr)
+    assert "fast-pytest worker exception" not in (res_dyn.stdout + res_dyn.stderr)
+
+    # On Windows, also verify auto-detected `pytest` (which may use PEP 773 pymanager's
+    # bin/python.exe launcher where UCRT _dup2 does not call SetStdHandle).
+    if os.name == "nt" and shutil.which("pytest"):
+        res_auto = run_cmd(
+            [
+                str(binary),
+                "--dynamic",
+                "-j",
+                "2",
+                "--no-cache",
+                "--",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+            ],
+            repo,
+        )
+        assert "PASSED (24 passed)" in res_auto.stdout, (res_auto.stdout, res_auto.stderr)
+        assert "fast-pytest worker exception" not in (res_auto.stdout + res_auto.stderr)
+
+    # 2. A worker that raises an unhandled exception inside pytest_runtest_protocol must
+    # retire immediately rather than claiming and failing all remaining queued batches.
+    retire_repo = tmp_dir / "worker-error-retire-repo"
+    write_file(
+        retire_repo / "conftest.py",
+        "import os\n"
+        "import pytest\n\n"
+        "@pytest.hookimpl(tryfirst=True)\n"
+        "def pytest_runtest_protocol(item, nextitem):\n"
+        "    if os.environ.get('PYTEST_SHARD_ID') == '0':\n"
+        "        raise RuntimeError('injected worker-0 fatal exception')\n"
+        "    return None\n",
+    )
+    for idx in range(10):
+        write_file(
+            retire_repo / "tests" / f"test_work_{idx:02d}.py",
+            "import time\n\n"
+            f"def test_unit_{idx}():\n"
+            "    time.sleep(0.05)\n"
+            "    assert True\n",
+        )
+    res_retire = run_cmd(
+        [
+            str(binary),
+            "--dynamic",
+            "-j",
+            "2",
+            "--no-cache",
+            "--pytest",
+            pytest_override,
+            "--",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+        ],
+        retire_repo,
+        check=False,
+    )
+    combined = res_retire.stdout + "\n" + res_retire.stderr
+    assert res_retire.returncode != 0, combined
+    assert combined.count("injected worker-0 fatal exception") == 1, (
+        "broken worker-0 must retire after its first unhandled exception instead of "
+        "draining and failing further batches:\n" + combined
+    )
+    # Healthy worker-1 must execute the remaining queued units cleanly.
+    assert "[PASS] worker-1" in res_retire.stdout, combined
 
 
 if __name__ == "__main__":

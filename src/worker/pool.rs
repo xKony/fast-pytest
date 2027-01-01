@@ -194,6 +194,16 @@ where
         if let Some(worker) = serial_worker.take() {
             worker.shutdown();
         }
+    } else {
+        let remaining = queue.lock().map(|g| g.remaining()).unwrap_or(0);
+        if remaining > 0 {
+            if let Some(worker) = serial_worker.take() {
+                worker.shutdown();
+            }
+            return Err(format!(
+                "{remaining} work unit(s) were not executed because all dynamic workers exited with errors"
+            ));
+        }
     }
 
     Ok(DynamicPoolOutcome {
@@ -280,6 +290,7 @@ fn run_persistent_worker(
     let mut completed_units = 0usize;
     let mut batch_seq = 0usize;
     let mut aborted = false;
+    let mut worker_errored = false;
     let mut has_collection_error = false;
     let mut serial_worker: Option<WarmWorker> = None;
 
@@ -524,6 +535,9 @@ fn run_persistent_worker(
             ));
         };
 
+        if done.stream_ended {
+            stream_started = false;
+        }
         completed_units += batch_unit_count;
         let unit_outcome = RunOutcome::from_pytest_exit(done.exit_code);
         let unit_collection_error = done.exit_code == 2;
@@ -610,13 +624,19 @@ fn run_persistent_worker(
             }
         }
 
-        if should_abort_for_outcome(
+        let should_abort = should_abort_for_outcome(
             unit_outcome,
             unit_collection_error,
             config.fail_fast,
             config.continue_on_collection_errors,
-        ) {
-            abort.store(true, Ordering::SeqCst);
+        );
+        if should_abort || done.worker_error {
+            if should_abort {
+                abort.store(true, Ordering::SeqCst);
+            }
+            if done.worker_error {
+                worker_errored = true;
+            }
             if stream_started {
                 if let Ok(Some((fin_out, fin_err))) = finish_stream_session(
                     &mut stdin,
@@ -681,11 +701,13 @@ fn run_persistent_worker(
         param_durations.clear();
         collection_samples.clear();
     }
-    let worker_startups = if !aborted && failed_files.is_empty() && outcome != RunOutcome::NoTests {
-        vec![startup_secs]
-    } else {
-        Vec::new()
-    };
+    let worker_startups =
+        if !aborted && !worker_errored && failed_files.is_empty() && outcome != RunOutcome::NoTests
+        {
+            vec![startup_secs]
+        } else {
+            Vec::new()
+        };
     let unit_word = if completed_units == 1 {
         "unit"
     } else {
@@ -707,7 +729,7 @@ fn run_persistent_worker(
             counts: total_counts,
             aborted,
             collection_error: has_collection_error,
-            incomplete_timings: aborted || has_collection_error,
+            incomplete_timings: aborted || has_collection_error || worker_errored,
             file_durations,
             test_durations,
             param_durations,

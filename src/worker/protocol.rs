@@ -137,6 +137,8 @@ pub(crate) struct TimingPayload {
     pub test_durations: BTreeMap<String, f64>,
     pub param_durations: BTreeMap<String, f64>,
     pub invalidated_param_bases: BTreeSet<String>,
+    pub stream_ended: bool,
+    pub worker_error: bool,
 }
 
 fn normalize_worker_newlines(content: String) -> String {
@@ -171,6 +173,8 @@ pub(super) struct DonePayload {
     pub(super) test_durations: BTreeMap<String, f64>,
     pub(super) param_durations: BTreeMap<String, f64>,
     pub(super) invalidated_param_bases: BTreeSet<String>,
+    pub(super) stream_ended: bool,
+    pub(super) worker_error: bool,
 }
 
 fn split_next_token(s: &str) -> (&str, &str) {
@@ -228,6 +232,8 @@ pub(super) fn parse_done_line(line: &str) -> Option<DonePayload> {
         test_durations: timing.test_durations,
         param_durations: timing.param_durations,
         invalidated_param_bases: timing.invalidated_param_bases,
+        stream_ended: timing.stream_ended,
+        worker_error: timing.worker_error,
     })
 }
 
@@ -278,6 +284,12 @@ pub(crate) fn parse_timing_payload_json(json: &str) -> Option<TimingPayload> {
                         out.collection_secs = secs;
                     }
                 }
+            }
+            "se" => {
+                out.stream_ended = parser.parse_number_token() == "1";
+            }
+            "werr" => {
+                out.worker_error = parser.parse_number_token() == "1";
             }
             _ => return None,
         }
@@ -633,5 +645,23 @@ mod tests {
 
         assert!(parse_prog_line("DONE 0 0.5\n").is_none());
         assert!(parse_prog_line("PROG bad 0 0 0 x\n").is_none());
+    }
+
+    #[test]
+    fn parse_done_line_should_parse_stream_ended_and_worker_error_flags() {
+        let fatal_no_counts = parse_done_line(r#"DONE 1 0.120000 0 64 {"se":1,"werr":1}"#)
+            .expect("DONE with se and werr");
+        assert_eq!(fatal_no_counts.exit_code, 1);
+        assert!(fatal_no_counts.counts.is_none());
+        assert!(fatal_no_counts.stream_ended);
+        assert!(fatal_no_counts.worker_error);
+
+        let mid_stream_err = parse_done_line(
+            r#"DONE 1 0.250000 0 64 {"c":{"passed":1,"failed":0,"errors":0,"skipped":0,"xfailed":0,"xpassed":0,"deselected":0,"rerun":0,"subtests_passed":0},"f":{},"t":{},"collect":0.01,"werr":1}"#,
+        )
+        .expect("DONE with counts and werr");
+        assert!(mid_stream_err.counts.is_some());
+        assert!(!mid_stream_err.stream_ended);
+        assert!(mid_stream_err.worker_error);
     }
 }

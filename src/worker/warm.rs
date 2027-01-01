@@ -296,6 +296,9 @@ impl WarmWorker {
             ));
         };
 
+        if done.stream_ended {
+            self.in_stream_session = false;
+        }
         let outcome = RunOutcome::from_pytest_exit(done.exit_code);
         let mut combined_stdout = String::new();
         let mut combined_stderr = String::new();
