@@ -79,6 +79,25 @@ def _param_base_of(nkey: str):
     return base if base[sep_idx + 2 :].strip() else None
 
 
+def _has_explicit_nodeid_args(args) -> bool:
+    skip_next = False
+    after_double_dash = False
+    for arg in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if not after_double_dash and arg == "--":
+            after_double_dash = True
+            continue
+        if not after_double_dash and arg.startswith("-"):
+            if "=" not in arg and arg in _VALUE_FLAGS:
+                skip_next = True
+            continue
+        if "::" in arg:
+            return True
+    return False
+
+
 def _collect_explicit_param_bases(args) -> set:
     bases = set()
     skip_next = False
@@ -184,12 +203,17 @@ def _collapse_nodeid_args(args, param_guard_bases=None):
     return new_args, (passthrough_files, exact_nodeids, base_nodeids)
 
 
-def _item_matches_nodeid_filter(nodeid: str, nodeid_filter) -> bool:
+def _item_matches_nodeid_filter(nodeid: str, nodeid_filter, normalize_file=None) -> bool:
     whole_files, exact_nodeids, base_nodeids = nodeid_filter
-    nkey = _norm_target_key(nodeid)
+    if normalize_file is not None:
+        raw_file, sep, rest = nodeid.partition("::")
+        file_key = _norm_target_key(normalize_file(raw_file))
+        nkey = _norm_target_key(f"{file_key}::{rest}") if sep else file_key
+    else:
+        nkey = _norm_target_key(nodeid)
+        file_key, sep, _ = nkey.partition("::")
     if nkey in exact_nodeids:
         return True
-    file_key, sep, rest = nkey.partition("::")
     if file_key in whole_files:
         return True
     if not sep:
@@ -251,6 +275,28 @@ def _iter_marks(obj):
     if isinstance(marks, (list, tuple)):
         return marks
     return (marks,)
+
+
+def _has_custom_collection_hooks(collector, timing_plugin) -> bool:
+    """Return True when any non-built-in plugin or conftest implements hooks that can
+    dynamically generate tests or alter markers/deselection."""
+    config = getattr(collector, "config", None)
+    pm = getattr(config, "pluginmanager", None) if config is not None else None
+    hook = getattr(pm, "hook", None) if pm is not None else None
+    if hook is None:
+        return True
+    for hname in ("pytest_generate_tests", "pytest_collection_modifyitems"):
+        h = getattr(hook, hname, None)
+        if h is None:
+            continue
+        for impl in h.get_hookimpls():
+            plugin = impl.plugin
+            if plugin is timing_plugin:
+                continue
+            mod = getattr(plugin, "__module__", None) or getattr(plugin, "__name__", "")
+            if not str(mod).startswith("_pytest."):
+                return True
+    return False
 
 
 def _static_parametrize_deselect_count(collector, obj, negated_marks: frozenset) -> int:
@@ -689,6 +735,7 @@ class _TimingPlugin:
         self._collectonly = False
         self._negated_marks = frozenset()
         self._shard_nodeid_filter = None
+        self._has_explicit_nodeids = False
 
     def _reset_batch_state(self, record_timings: bool) -> None:
         self.record_timings = record_timings
@@ -698,6 +745,7 @@ class _TimingPlugin:
         self._collectonly = saved_collectonly
         self._negated_marks = saved_negated
         self._shard_nodeid_filter = None
+        self._has_explicit_nodeids = False
 
     def pytest_configure(self, config) -> None:
         self.entered = True
@@ -711,8 +759,11 @@ class _TimingPlugin:
         opt = getattr(config, "option", None)
         self._collectonly = bool(getattr(opt, "collectonly", False)) if opt is not None else False
         markexpr = (getattr(opt, "markexpr", "") or "") if opt is not None else ""
+        has_deselect = bool(getattr(opt, "deselect", None)) if opt is not None else False
         self._negated_marks = (
-            frozenset() if self._collectonly else _parse_negated_markexpr(markexpr)
+            frozenset()
+            if (self._collectonly or has_deselect)
+            else _parse_negated_markexpr(markexpr)
         )
         if self._negated_marks and opt is not None and getattr(opt, "strict_markers", False):
             # Let pytest validate unknown markers via normal collection.
@@ -880,6 +931,7 @@ class _TimingPlugin:
             param_guards = _load_param_guards()
             self._param_guards = param_guards
             self._explicit_param_bases = _collect_explicit_param_bases(filtered_args)
+            self._has_explicit_nodeids = _has_explicit_nodeid_args(filtered_args)
             collect_args, nodeid_filter = _collapse_nodeid_args(filtered_args, param_guards)
             self._shard_nodeid_filter = nodeid_filter
             session.items = []
@@ -940,13 +992,24 @@ class _TimingPlugin:
             nid = collector.nodeid
             if nid not in self._mod_first_item_ts:
                 self._mod_first_item_ts[nid] = time.monotonic()
-        if self._negated_marks and name.startswith("test"):
+        if (
+            self._negated_marks
+            and self._shard_nodeid_filter is None
+            and not self._has_explicit_nodeids
+        ):
             skipped_count = _static_parametrize_deselect_count(
                 collector, obj, self._negated_marks
             )
             if skipped_count > 0:
-                self.counts["deselected"] += skipped_count
-                return []
+                istestfn = getattr(collector, "istestfunction", None)
+                is_test = (
+                    bool(istestfn(obj, name))
+                    if callable(istestfn)
+                    else name.startswith("test")
+                )
+                if is_test and not _has_custom_collection_hooks(collector, self):
+                    self.counts["deselected"] += skipped_count
+                    return []
         return None
 
     def pytest_collection_modifyitems(self, session, config, items) -> None:
@@ -976,11 +1039,19 @@ class _TimingPlugin:
                 items[:] = [
                     it
                     for it in items
-                    if _item_matches_nodeid_filter(it.nodeid, filt)
+                    if _item_matches_nodeid_filter(
+                        it.nodeid, filt, self._normalize_file_key
+                    )
                     or self._split_report_nodeid(it.nodeid)[2] in extra_allowed
                 ]
             else:
-                items[:] = [it for it in items if _item_matches_nodeid_filter(it.nodeid, filt)]
+                items[:] = [
+                    it
+                    for it in items
+                    if _item_matches_nodeid_filter(
+                        it.nodeid, filt, self._normalize_file_key
+                    )
+                ]
         if self.record_timings and len(items) > 200:
             counts = self._mod_item_counts
             for item in items:
@@ -1182,6 +1253,7 @@ def _invoke_pytest(
     plugin._shard_nodeid_filter = nodeid_filter
     plugin._param_guards = param_guards
     plugin._explicit_param_bases = _collect_explicit_param_bases(args)
+    plugin._has_explicit_nodeids = _has_explicit_nodeid_args(args)
     plugin_used = True
     exit_code = 1
     try:

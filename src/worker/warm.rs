@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -426,13 +427,25 @@ fn set_env_entry(env_entries: &mut Vec<(String, String)>, key: &str, value: Stri
 
 /// Build the full caller environment snapshot sent to a pooled standby worker so
 /// set, overridden, and unset env vars match direct spawning (#184).
-fn build_pooled_worker_env(
+///
+/// Returns `None` when any caller environment key or value is not valid Unicode so the
+/// caller falls back to direct spawning without panicking or dropping variables (#205).
+fn build_pooled_worker_env_from_iter<I>(
+    vars: I,
     worker_id: usize,
     worker_count: usize,
     config: &crate::runner::RunConfig,
     param_guards_path: Option<&Path>,
-) -> Vec<(String, String)> {
-    let mut env_entries: Vec<(String, String)> = std::env::vars().collect();
+) -> Option<Vec<(String, String)>>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
+    let mut env_entries: Vec<(String, String)> = Vec::new();
+    for (k, v) in vars {
+        let key = k.into_string().ok()?;
+        let val = v.into_string().ok()?;
+        env_entries.push((key, val));
+    }
     set_env_entry(&mut env_entries, "PYTEST_SHARD_ID", worker_id.to_string());
     set_env_entry(
         &mut env_entries,
@@ -458,7 +471,22 @@ fn build_pooled_worker_env(
             guards_path.to_string_lossy().into_owned(),
         );
     }
-    env_entries
+    Some(env_entries)
+}
+
+fn build_pooled_worker_env(
+    worker_id: usize,
+    worker_count: usize,
+    config: &crate::runner::RunConfig,
+    param_guards_path: Option<&Path>,
+) -> Option<Vec<(String, String)>> {
+    build_pooled_worker_env_from_iter(
+        std::env::vars_os(),
+        worker_id,
+        worker_count,
+        config,
+        param_guards_path,
+    )
 }
 
 pub(super) fn spawn_warm_worker(
@@ -477,60 +505,64 @@ pub(super) fn spawn_warm_worker(
     let err_path = ctx.temp_dir.join(format!("err-{file_prefix}.txt"));
 
     if config.use_pool && config.explicit_files.is_empty() {
-        let pool_start = Instant::now();
-        if let Some(stream) =
-            pool_daemon::acquire_standby_worker(&config.root, python_cmd, worker_count)
+        if let Some(initial_env) =
+            build_pooled_worker_env(worker_id, worker_count, config, ctx.param_guards_path)
         {
-            if let Ok(read_stream) = stream.try_clone() {
-                let (line_tx, line_rx) = mpsc::channel::<std::io::Result<String>>();
-                let _stdout_reader = thread::spawn(move || {
-                    let mut reader = BufReader::new(read_stream);
-                    loop {
-                        let mut line = String::new();
-                        match reader.read_line(&mut line) {
-                            Ok(0) => break,
-                            Ok(_) => {
-                                if line_tx.send(Ok(line)).is_err() {
+            let pool_start = Instant::now();
+            if let Some(stream) =
+                pool_daemon::acquire_standby_worker(&config.root, python_cmd, worker_count)
+            {
+                if let Ok(read_stream) = stream.try_clone() {
+                    let (line_tx, line_rx) = mpsc::channel::<std::io::Result<String>>();
+                    let _stdout_reader = thread::spawn(move || {
+                        let mut reader = BufReader::new(read_stream);
+                        loop {
+                            let mut line = String::new();
+                            match reader.read_line(&mut line) {
+                                Ok(0) => break,
+                                Ok(_) => {
+                                    if line_tx.send(Ok(line)).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = line_tx.send(Err(e));
                                     break;
                                 }
                             }
-                            Err(e) => {
-                                let _ = line_tx.send(Err(e));
-                                break;
-                            }
                         }
+                    });
+                    let child = match stream.try_clone() {
+                        Ok(ctrl) => WorkerChild::Pooled(ctrl),
+                        Err(_) => {
+                            return Err(format!(
+                                "failed to clone pooled socket for {worker_label}"
+                            ));
+                        }
+                    };
+                    if let Some(p) = ctx.progress {
+                        p.worker_ready();
                     }
-                });
-                let initial_env =
-                    build_pooled_worker_env(worker_id, worker_count, config, ctx.param_guards_path);
-                let child = match stream.try_clone() {
-                    Ok(ctrl) => WorkerChild::Pooled(ctrl),
-                    Err(_) => {
-                        return Err(format!("failed to clone pooled socket for {worker_label}"));
-                    }
-                };
-                if let Some(p) = ctx.progress {
-                    p.worker_ready();
+                    return Ok(Some((
+                        Box::new(WarmWorker {
+                            worker_id,
+                            child,
+                            stdin: Box::new(stream),
+                            line_rx,
+                            stderr_handle: None,
+                            out_path,
+                            err_path,
+                            extra_pytest_args: python_cmd.extra_pytest_args.clone(),
+                            warmed_imports: HashSet::new(),
+                            in_stream_session: false,
+                            stream_junit_path: None,
+                            stream_cov_file: None,
+                            initial_env,
+                            sync_env: true,
+                        }),
+                        pool_start.elapsed().as_secs_f64(),
+                    )));
                 }
-                return Ok(Some((
-                    Box::new(WarmWorker {
-                        worker_id,
-                        child,
-                        stdin: Box::new(stream),
-                        line_rx,
-                        stderr_handle: None,
-                        out_path,
-                        err_path,
-                        extra_pytest_args: python_cmd.extra_pytest_args.clone(),
-                        warmed_imports: HashSet::new(),
-                        in_stream_session: false,
-                        stream_junit_path: None,
-                        stream_cov_file: None,
-                        initial_env,
-                        sync_env: true,
-                    }),
-                    pool_start.elapsed().as_secs_f64(),
-                )));
             }
         }
     }
@@ -869,5 +901,46 @@ mod tests {
         set_env_entry(&mut entries, "BAZ", "added".to_string());
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[2], ("BAZ".to_string(), "added".to_string()));
+    }
+
+    #[test]
+    fn build_pooled_worker_env_should_return_none_on_non_unicode_env() {
+        let cfg = crate::runner::RunConfig {
+            root: PathBuf::from("."),
+            pytest_cmd: crate::runner::PytestCmd::new("pytest", Vec::new()),
+            extra_args: Vec::new(),
+            record_timings: false,
+            junit_output: None,
+            coverage: None,
+            fail_fast: false,
+            continue_on_collection_errors: false,
+            scheduler: crate::scheduler::SchedulerMode::Dynamic,
+            explicit_files: Vec::new(),
+            pytest_addopts_env: None,
+            threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
+            use_pool: true,
+        };
+        let valid = vec![(OsString::from("GOOD"), OsString::from("value"))];
+        let built = build_pooled_worker_env_from_iter(valid, 0, 2, &cfg, None);
+        assert!(built.is_some());
+
+        #[cfg(windows)]
+        let bad_val = {
+            use std::os::windows::ffi::OsStringExt;
+            OsString::from_wide(&[0xD800])
+        };
+        #[cfg(unix)]
+        let bad_val = {
+            use std::os::unix::ffi::OsStringExt;
+            OsString::from_vec(vec![0xff])
+        };
+        #[cfg(any(windows, unix))]
+        {
+            let invalid = vec![(OsString::from("BAD"), bad_val)];
+            assert!(
+                build_pooled_worker_env_from_iter(invalid, 0, 2, &cfg, None).is_none(),
+                "non-Unicode env value must fall back to direct spawn instead of panicking"
+            );
+        }
     }
 }

@@ -2504,6 +2504,8 @@ collect_ignore_glob = ["test_glob_*.py"]
         run_param_cache_bloat_regression()
         run_pool_env_parity_regression(binary, pytest_override, tmp_dir)
         run_collection_error_abort_regression(binary, pytest_override, tmp_dir)
+        run_subdir_rootdir_collapse_regression(binary, pytest_override, tmp_dir)
+        run_negated_mark_fast_skip_regression(binary, pytest_override, tmp_dir)
 
         print("All E2E tests passed!")
     finally:
@@ -3944,60 +3946,137 @@ def run_param_cache_bloat_regression() -> None:
 def run_pool_env_parity_regression(
     binary: Path, pytest_override: str, tmp_dir: Path
 ) -> None:
-    """Issue #184: --pool standby workers must reflect arbitrary per-run caller
-    environment variables (set, overridden, and unset) instead of keeping stale
-    daemon-startup values.
+    """Issues #184 & #214: --pool standby workers must reflect arbitrary per-run
+    caller environment variables (set, overridden, and unset) instead of keeping
+    stale daemon-startup values, in both static-fallback (-j 1) and streaming
+    dynamic (-j 2, sync_env_once) modes, with verified standby pool acquisition.
     """
+    print("Pool standby worker env parity regression (#184, #214)...")
     repo = tmp_dir / "pool-env-repo"
-    write_file(
-        repo / "tests" / "test_pool_env.py",
-        "import json, os\n"
-        "from pathlib import Path\n\n"
-        "def test_env_snapshot():\n"
-        "    data = {\n"
-        "        'changed': os.environ.get('FP_POOL_CHANGED'),\n"
-        "        'added': os.environ.get('FP_POOL_ADDED'),\n"
-        "        'unset_me': os.environ.get('FP_POOL_UNSET_ME'),\n"
-        "    }\n"
-        "    out = Path(__file__).resolve().parent.parent / 'pool_env.json'\n"
-        "    out.write_text(json.dumps(data), encoding='utf-8')\n"
-        "    assert True\n",
-    )
-    snap_path = repo / "pool_env.json"
+    for suffix in ("a", "b", "c"):
+        write_file(
+            repo / "tests" / f"test_pool_env_{suffix}.py",
+            "import json, os\n"
+            "from pathlib import Path\n\n"
+            f"def test_env_snapshot_{suffix}():\n"
+            "    data = {\n"
+            "        'ppid': os.getppid(),\n"
+            "        'changed': os.environ.get('FP_POOL_CHANGED'),\n"
+            "        'added': os.environ.get('FP_POOL_ADDED'),\n"
+            "        'unset_me': os.environ.get('FP_POOL_UNSET_ME'),\n"
+            "    }\n"
+            f"    out = Path(__file__).resolve().parent.parent / 'pool_env_{suffix}.json'\n"
+            "    out.write_text(json.dumps(data), encoding='utf-8')\n"
+            "    assert True\n",
+        )
+    snap_a = repo / "pool_env_a.json"
+    snap_b = repo / "pool_env_b.json"
+    snap_c = repo / "pool_env_c.json"
+
+    def run_with_pid(cmd: list[str], env: dict[str, str]) -> tuple[int, str, str, int]:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=repo,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        stdout, stderr = proc.communicate(timeout=60)
+        return proc.returncode, stdout, stderr, proc.pid
 
     try:
-        # Run 1 starts the background pool daemon with initial env values.
+        # Run 1 starts the background pool daemon (target_workers=2) with initial env values.
         env1 = os.environ.copy()
         env1["FP_POOL_CHANGED"] = "first"
         env1["FP_POOL_UNSET_ME"] = "daemon_only"
         env1.pop("FP_POOL_ADDED", None)
-        res1 = run_cmd(
-            [str(binary), "--pool", "--dynamic", "-j", "1", "--no-cache", "--pytest", pytest_override],
-            repo,
-            env=env1,
+        rc1, out1, err1, _ = run_with_pid(
+            [str(binary), "--pool", "--dynamic", "-j", "2", "--no-cache", "--pytest", pytest_override],
+            env1,
         )
-        assert "PASSED (1 passed)" in res1.stdout, (res1.stdout, res1.stderr)
+        assert rc1 == 0 and "PASSED (3 passed)" in out1, (rc1, out1, err1)
 
-        # Give the detached pool daemon a moment to spawn its standby worker.
-        time.sleep(1.5)
-
-        # Run 2 hits the standby worker with modified, added, and unset env vars.
+        # Run 2 (-j 1, static warm fallback): retry until we actually acquire a standby
+        # worker from the daemon (ppid != fast-pytest CLI pid) so the check cannot pass
+        # vacuously via direct-spawn fallback.
         env2 = os.environ.copy()
         env2["FP_POOL_CHANGED"] = "second"
         env2["FP_POOL_ADDED"] = "present"
         env2.pop("FP_POOL_UNSET_ME", None)
-        res2 = run_cmd(
-            [str(binary), "--pool", "--dynamic", "-j", "1", "--no-cache", "--pytest", pytest_override],
-            repo,
-            env=env2,
+        deadline = time.monotonic() + 15.0
+        hit_static_pool = False
+        daemon_pid = None
+        while time.monotonic() < deadline:
+            time.sleep(0.4)
+            rc2, out2, err2, cli_pid2 = run_with_pid(
+                [
+                    str(binary),
+                    "--pool",
+                    "--static",
+                    "-j",
+                    "1",
+                    "--no-cache",
+                    "--pytest",
+                    pytest_override,
+                ],
+                env2,
+            )
+            assert rc2 == 0 and "PASSED (3 passed)" in out2, (rc2, out2, err2)
+            sa = json.loads(snap_a.read_text(encoding="utf-8"))
+            if sa["ppid"] != cli_pid2:
+                hit_static_pool = True
+                daemon_pid = sa["ppid"]
+                assert {k: sa[k] for k in ("changed", "added", "unset_me")} == {
+                    "changed": "second",
+                    "added": "present",
+                    "unset_me": None,
+                }, sa
+                break
+        assert hit_static_pool, "Run 2 never acquired a standby worker from the pool daemon"
+
+        # Run 3 (-j 2 --pool --dynamic with 3 files > 2 workers): exercise streaming
+        # `stream_start` `sync_env_once` and verify standby pool hit + exact env parity.
+        env3 = os.environ.copy()
+        env3["FP_POOL_CHANGED"] = "third-stream"
+        env3["FP_POOL_ADDED"] = "stream-present"
+        env3.pop("FP_POOL_UNSET_ME", None)
+        deadline = time.monotonic() + 15.0
+        hit_dynamic_pool = False
+        while time.monotonic() < deadline:
+            time.sleep(0.4)
+            rc3, out3, err3, cli_pid3 = run_with_pid(
+                [
+                    str(binary),
+                    "--pool",
+                    "--dynamic",
+                    "-j",
+                    "2",
+                    "--no-cache",
+                    "--pytest",
+                    pytest_override,
+                ],
+                env3,
+            )
+            assert rc3 == 0 and "PASSED (3 passed)" in out3, (rc3, out3, err3)
+            assert "across 2 dynamic worker(s)" in out3, (out3, err3)
+            snaps = [
+                json.loads(p.read_text(encoding="utf-8"))
+                for p in (snap_a, snap_b, snap_c)
+            ]
+            if all(s["ppid"] != cli_pid3 for s in snaps):
+                hit_dynamic_pool = True
+                assert all(s["ppid"] == daemon_pid for s in snaps), (daemon_pid, snaps)
+                for snap in snaps:
+                    assert {k: snap[k] for k in ("changed", "added", "unset_me")} == {
+                        "changed": "third-stream",
+                        "added": "stream-present",
+                        "unset_me": None,
+                    }, snap
+                break
+        assert hit_dynamic_pool, (
+            "Run 3 (--pool --dynamic -j 2) never acquired standby workers from the pool daemon"
         )
-        assert "PASSED (1 passed)" in res2.stdout, (res2.stdout, res2.stderr)
-        snap = json.loads(snap_path.read_text(encoding="utf-8"))
-        assert snap == {
-            "changed": "second",
-            "added": "present",
-            "unset_me": None,
-        }, snap
     finally:
         run_cmd(
             [str(binary), "--pool-stop", "--pytest", pytest_override],
@@ -4076,6 +4155,207 @@ def run_collection_error_abort_regression(
             f"expected sibling slow test to finish with --continue-on-collection-errors "
             f"({scheduler}):\n{res_cont.stdout}\n{res_cont.stderr}"
         )
+
+
+def run_subdir_rootdir_collapse_regression(
+    binary: Path,
+    pytest_override: str,
+    tmp_dir: Path,
+) -> None:
+    """Issue #198: collapsed nodeid filtering must normalize file keys when
+    pytest's --rootdir is a subdirectory (e.g. `tests/`)."""
+    print("Subdirectory rootdir nodeid collapse regression (#198)...")
+    repo = tmp_dir / "subdir-rootdir-collapse-repo"
+    write_file(repo / "tests" / "pytest.ini", "[pytest]\n")
+    write_file(
+        repo / "tests" / "test_a.py",
+        "import pytest\n\n"
+        "def test_x():\n"
+        "    assert True\n\n"
+        "def test_y():\n"
+        "    assert True\n\n"
+        "def test_z():\n"
+        "    assert True\n\n"
+        "@pytest.mark.parametrize('n', ['p0', 'p1', 'p2'])\n"
+        "def test_p(n):\n"
+        "    assert n.startswith('p')\n",
+    )
+    write_file(
+        repo / "tests" / "test_b.py",
+        "def test_b():\n    assert True\n",
+    )
+    cache_file = repo / ".timing-cache.json"
+    # Seed timings so test_a.py splits across 2 shards (collapsing 2+ nodeids
+    # on at least one shard alongside sibling whole-file test_b.py) and param
+    # guards are active for test_p (with p2 omitted to also exercise drift).
+    cache_file.write_text(
+        json.dumps(
+            {
+                "tests/test_a.py": 4.0,
+                "tests/test_a.py::test_x": 0.6,
+                "tests/test_a.py::test_y": 0.6,
+                "tests/test_a.py::test_z": 0.6,
+                "tests/test_a.py::test_p": 2.2,
+                "__param__/tests/test_a.py::test_p[p0]": 1.1,
+                "__param__/tests/test_a.py::test_p[p1]": 1.1,
+                "tests/test_b.py": 0.1,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    res = run_cmd(
+        [
+            str(binary),
+            "--static",
+            "-j",
+            "2",
+            "--cache-file",
+            str(cache_file),
+            "--pytest",
+            pytest_override,
+            "--",
+            "--rootdir",
+            "tests",
+        ],
+        repo,
+    )
+    assert "PASSED (7 passed)" in res.stdout, (res.stdout, res.stderr)
+
+
+def run_negated_mark_fast_skip_regression(
+    binary: Path,
+    pytest_override: str,
+    tmp_dir: Path,
+) -> None:
+    """Issue #203: -m 'not <marker>' static fast-skip must not inflate deselected
+    counts on split/nodeid shards or bypass conftest hooks."""
+    print("Negated mark fast-skip regression (#203)...")
+
+    # 1. Split file across 2 shards: deselected count must not be inflated per shard.
+    split_repo = tmp_dir / "negmark-split-repo"
+    write_file(
+        split_repo / "pytest.ini",
+        "[pytest]\nmarkers =\n    slow: slow tests\n",
+    )
+    write_file(
+        split_repo / "tests" / "test_mix.py",
+        "import pytest\n\n"
+        "def test_fast_1():\n    assert True\n\n"
+        "def test_fast_2():\n    assert True\n\n"
+        "def test_fast_3():\n    assert True\n\n"
+        "@pytest.mark.slow\n"
+        "@pytest.mark.parametrize('x', range(20))\n"
+        "def test_slow_many(x):\n    assert x >= 0\n",
+    )
+    split_cache = split_repo / ".timing-cache.json"
+    split_cache.write_text(
+        json.dumps(
+            {
+                "tests/test_mix.py": 4.0,
+                "tests/test_mix.py::test_fast_1": 1.0,
+                "tests/test_mix.py::test_fast_2": 1.0,
+                "tests/test_mix.py::test_fast_3": 1.0,
+                "tests/test_mix.py::test_slow_many": 1.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_split = run_cmd(
+        [
+            str(binary),
+            "--static",
+            "-j",
+            "2",
+            "--cache-file",
+            str(split_cache),
+            "--pytest",
+            pytest_override,
+            "--",
+            "-m",
+            "not slow",
+        ],
+        split_repo,
+    )
+    assert "into 2 parallel shard(s)" in res_split.stdout, (res_split.stdout, res_split.stderr)
+    assert "PASSED (3 passed, 20 deselected)" in res_split.stdout, (
+        "split shards must report exact deselected count (20), not per-shard inflated count\n"
+        + res_split.stdout
+    )
+
+    # 2. conftest.py pytest_collection_modifyitems removing the marker must run all 20 tests.
+    mod_repo = tmp_dir / "negmark-modifyitems-repo"
+    write_file(
+        mod_repo / "pytest.ini",
+        "[pytest]\nmarkers =\n    slow: slow tests\n",
+    )
+    write_file(
+        mod_repo / "conftest.py",
+        "def pytest_collection_modifyitems(items):\n"
+        "    for item in items:\n"
+        "        item.own_markers[:] = [m for m in item.own_markers if m.name != 'slow']\n",
+    )
+    write_file(
+        mod_repo / "tests" / "test_unmarked.py",
+        "import pytest\n\n"
+        "@pytest.mark.slow\n"
+        "@pytest.mark.parametrize('x', range(20))\n"
+        "def test_many(x):\n    assert x >= 0\n",
+    )
+    res_mod = run_cmd(
+        [
+            str(binary),
+            "--no-cache",
+            "-j",
+            "1",
+            "--pytest",
+            pytest_override,
+            "--",
+            "-m",
+            "not slow",
+        ],
+        mod_repo,
+    )
+    assert "PASSED (20 passed)" in res_mod.stdout, (res_mod.stdout, res_mod.stderr)
+
+    # 3. conftest.py pytest_generate_tests multiplying params must report exact deselected count.
+    gen_repo = tmp_dir / "negmark-gentests-repo"
+    write_file(
+        gen_repo / "pytest.ini",
+        "[pytest]\nmarkers =\n    slow: slow tests\n",
+    )
+    write_file(
+        gen_repo / "conftest.py",
+        "def pytest_generate_tests(metafunc):\n"
+        "    if 'extra' in metafunc.fixturenames:\n"
+        "        metafunc.parametrize('extra', [1, 2])\n",
+    )
+    write_file(
+        gen_repo / "tests" / "test_gen.py",
+        "import pytest\n\n"
+        "def test_ok():\n    assert True\n\n"
+        "@pytest.mark.slow\n"
+        "@pytest.mark.parametrize('x', range(16))\n"
+        "def test_generated(x, extra):\n    assert x + extra >= 0\n",
+    )
+    res_gen = run_cmd(
+        [
+            str(binary),
+            "--no-cache",
+            "-j",
+            "1",
+            "--pytest",
+            pytest_override,
+            "--",
+            "-m",
+            "not slow",
+        ],
+        gen_repo,
+    )
+    assert "PASSED (1 passed, 32 deselected)" in res_gen.stdout, (
+        res_gen.stdout,
+        res_gen.stderr,
+    )
 
 
 if __name__ == "__main__":
