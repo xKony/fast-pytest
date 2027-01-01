@@ -72,7 +72,7 @@ fn analyze_python_source_inner(
     let mut split_analyzer = (!serial_pattern_matched).then(|| SplitAnalyzer::new(file_key));
 
     let mut found_serial = serial_pattern_matched;
-    let mut uses_qt_fixture = false;
+    let mut qt_scanner = PytestQtFixtureScanner::default();
     let mut parametrize_range_hint = 0usize;
     let found_hard_blocking_scope = Cell::new(false);
     let found_groupable_scope = Cell::new(false);
@@ -102,8 +102,8 @@ fn analyze_python_source_inner(
             if check_test_serial && !found_serial && line_has_serial_marker(line, &serial_aliases) {
                 found_serial = true;
             }
-            if check_qt_fixture && !uses_qt_fixture && line_uses_pytest_qt_fixture(line) {
-                uses_qt_fixture = true;
+            if check_qt_fixture {
+                qt_scanner.observe_line(line);
             }
             if check_param_range && line.contains("parametrize") && line.contains("range(") {
                 parametrize_range_hint =
@@ -143,7 +143,7 @@ fn analyze_python_source_inner(
         test_nodes,
         fixture_groups,
         split_safe,
-        uses_qt_fixture,
+        uses_qt_fixture: qt_scanner.found,
         parametrize_range_hint,
     }
 }
@@ -237,23 +237,89 @@ fn param_is_pytest_qt_fixture(raw_param: &str) -> bool {
     matches!(name, "qtbot" | "qapp" | "qtmodeltester")
 }
 
+fn update_sig_paren_depth(mut depth: usize, s: &str) -> usize {
+    for b in s.bytes() {
+        match b {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && b == b')' {
+                    return 0;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth
+}
+
+#[derive(Default)]
+struct PytestQtFixtureScanner {
+    found: bool,
+    pending_sig: String,
+    paren_depth: usize,
+}
+
+impl PytestQtFixtureScanner {
+    fn observe_line(&mut self, line: &str) {
+        if self.found {
+            return;
+        }
+        let trimmed = line.trim();
+        if self.paren_depth > 0 {
+            if self.pending_sig.len() + trimmed.len() > 8192 {
+                self.pending_sig.clear();
+                self.paren_depth = 0;
+                return;
+            }
+            if !self.pending_sig.is_empty() {
+                self.pending_sig.push(' ');
+            }
+            self.pending_sig.push_str(trimmed);
+            self.paren_depth = update_sig_paren_depth(self.paren_depth, trimmed);
+            if self.paren_depth == 0 {
+                if line_uses_pytest_qt_fixture(&self.pending_sig) {
+                    self.found = true;
+                }
+                self.pending_sig.clear();
+            }
+            return;
+        }
+        let Some(rest) = trimmed
+            .strip_prefix("async def ")
+            .or_else(|| trimmed.strip_prefix("def "))
+        else {
+            return;
+        };
+        let Some(open_paren) = rest.find('(') else {
+            return;
+        };
+        let depth = update_sig_paren_depth(1, &rest[open_paren + 1..]);
+        if depth == 0 {
+            if line_uses_pytest_qt_fixture(trimmed) {
+                self.found = true;
+            }
+        } else {
+            self.pending_sig.clear();
+            self.pending_sig.push_str(trimmed);
+            self.paren_depth = depth;
+        }
+    }
+}
+
 /// Returns true if any function definition in `source` takes a `pytest-qt` fixture parameter.
 pub(crate) fn source_uses_pytest_qt_fixture(source: &str) -> bool {
     if !source.contains("qtbot") && !source.contains("qapp") && !source.contains("qtmodeltester") {
         return false;
     }
-    let mut found = false;
+    let mut scanner = PytestQtFixtureScanner::default();
     for_each_logical_code_line_with_all_strings(
         source,
-        |line| {
-            if !found && line_uses_pytest_qt_fixture(line) {
-                found = true;
-            }
-        },
+        |line| scanner.observe_line(line),
         |_, _| {},
         |_, _| {},
     );
-    found
+    scanner.found
 }
 
 fn resolve_split_safety_and_groups(
@@ -1118,5 +1184,37 @@ def test_two():
         assert!(!line_uses_pytest_qt_fixture("def f(}):"));
         assert!(line_uses_pytest_qt_fixture("def test_w(qtbot=None):"));
         assert!(line_uses_pytest_qt_fixture("async def test_q(qapp):"));
+    }
+
+    #[test]
+    fn multiline_pytest_qt_fixture_signatures_should_be_detected_in_tests_and_conftest() {
+        let test_src = "\
+def test_widget(
+    qtbot,
+    tmp_path,
+) -> None:
+    pass
+";
+        let analysis = analyze_python_source(test_src, "tests/test_widget.py", false);
+        assert!(
+            analysis.uses_qt_fixture,
+            "multiline test signature taking qtbot should be detected"
+        );
+        assert!(source_uses_pytest_qt_fixture(test_src));
+
+        let conftest_src = "\
+import pytest
+
+@pytest.fixture
+def widget_helper(
+    tmp_path,
+    qtbot: object,
+):
+    return qtbot
+";
+        assert!(
+            source_uses_pytest_qt_fixture(conftest_src),
+            "multiline conftest fixture taking qtbot should be detected"
+        );
     }
 }

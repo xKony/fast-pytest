@@ -267,14 +267,12 @@ fn char_in_range(text: char, start: char, end: char) -> bool {
 
 /// Returns `Some(next_pattern_index)` if `pattern[start..]` starts with a valid
 /// `[...]` class that matches `text`, else `None`.
-fn match_char_class(pattern: &[char], start: usize, text: char) -> Option<usize> {
+fn find_char_class_end(pattern: &[char], start: usize) -> Option<usize> {
     if pattern.get(start) != Some(&'[') {
         return None;
     }
     let mut j = start + 1;
-    let mut negated = false;
     if pattern.get(j) == Some(&'!') {
-        negated = true;
         j += 1;
     }
     if pattern.get(j) == Some(&']') {
@@ -283,10 +281,12 @@ fn match_char_class(pattern: &[char], start: usize, text: char) -> Option<usize>
     while j < pattern.len() && pattern[j] != ']' {
         j += 1;
     }
-    if j >= pattern.len() {
-        return None;
-    }
-    let content = &pattern[start + 1 + usize::from(negated)..j];
+    (j < pattern.len()).then_some(j)
+}
+
+fn char_class_matches(pattern: &[char], start: usize, close: usize, text: char) -> bool {
+    let negated = pattern.get(start + 1) == Some(&'!');
+    let content = &pattern[start + 1 + usize::from(negated)..close];
     let mut matched = false;
     let mut i = 0;
     while i < content.len() {
@@ -304,47 +304,65 @@ fn match_char_class(pattern: &[char], start: usize, text: char) -> Option<usize>
             i += 1;
         }
     }
-    if matched != negated {
-        Some(j + 1)
-    } else {
-        None
-    }
+    matched != negated
 }
 
 fn wildcard_match_chars(pattern: &[char], text: &[char]) -> bool {
-    if pattern.is_empty() {
-        return text.is_empty();
-    }
-    match pattern[0] {
-        '*' => {
-            let mut rest = &pattern[1..];
-            while rest.first() == Some(&'*') {
-                rest = &rest[1..];
+    // Iterative greedy-star backtracking: O(n * m) worst-case, O(1) extra space,
+    // avoiding exponential O(2^n) blowup on repeated `*` patterns (#229).
+    let mut pi = 0usize;
+    let mut ti = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < text.len() {
+        if pi < pattern.len() && pattern[pi] == '*' {
+            while pi < pattern.len() && pattern[pi] == '*' {
+                pi += 1;
             }
-            if rest.is_empty() {
+            if pi == pattern.len() {
                 return true;
             }
-            (0..=text.len()).any(|skip| wildcard_match_chars(rest, &text[skip..]))
-        }
-        '?' => !text.is_empty() && wildcard_match_chars(&pattern[1..], &text[1..]),
-        '[' => {
-            if let Some(next) = text
-                .first()
-                .and_then(|&tc| match_char_class(pattern, 0, tc))
-            {
-                wildcard_match_chars(&pattern[next..], &text[1..])
-            } else {
-                !text.is_empty()
-                    && pattern[0] == text[0]
-                    && wildcard_match_chars(&pattern[1..], &text[1..])
+            star_pi = Some(pi);
+            star_ti = ti;
+        } else if pi < pattern.len() && pattern[pi] == '?' {
+            pi += 1;
+            ti += 1;
+        } else if pi < pattern.len() && pattern[pi] == '[' {
+            if let Some(close) = find_char_class_end(pattern, pi) {
+                if char_class_matches(pattern, pi, close, text[ti]) {
+                    pi = close + 1;
+                    ti += 1;
+                    continue;
+                }
+            } else if text[ti] == '[' {
+                pi += 1;
+                ti += 1;
+                continue;
             }
-        }
-        pc => {
-            !text.is_empty()
-                && char_eq(pc, text[0])
-                && wildcard_match_chars(&pattern[1..], &text[1..])
+            if let Some(sp) = star_pi {
+                star_ti += 1;
+                ti = star_ti;
+                pi = sp;
+            } else {
+                return false;
+            }
+        } else if pi < pattern.len() && char_eq(pattern[pi], text[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if let Some(sp) = star_pi {
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp;
+        } else {
+            return false;
         }
     }
+
+    while pi < pattern.len() && pattern[pi] == '*' {
+        pi += 1;
+    }
+    pi == pattern.len()
 }
 
 #[cfg(test)]
@@ -389,5 +407,18 @@ mod tests {
             "skip",
             "other/tests/skip"
         ));
+    }
+
+    #[test]
+    fn wildcard_match_should_handle_repeated_stars_in_polynomial_time() {
+        // Pathological multi-star pattern that previously caused O(2^n) backtracking (#229).
+        let text = "a".repeat(60);
+        assert!(!wildcard_match("*a*a*a*a*a*a*a*a*a*a*b", &text));
+        assert!(wildcard_match(
+            "*a*a*a*a*a*a*a*a*a*a*b",
+            &format!("{text}b")
+        ));
+        assert!(wildcard_match("*[a-c]*[a-c]*d", "abbbcd"));
+        assert!(!wildcard_match("*[a-c]*[a-c]*d", "abbbce"));
     }
 }

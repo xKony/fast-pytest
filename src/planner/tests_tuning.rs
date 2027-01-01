@@ -580,3 +580,50 @@ fn import_cost_tuning_should_rebuild_units_when_split_coalescing_cap_changes() {
     assert_eq!(plan.parallel_buckets.len(), selection.jobs);
     assert_eq!(plan.work_units.len(), 21);
 }
+
+#[test]
+fn import_cost_model_should_exclude_local_test_packages_from_coverage_denominator() {
+    // Issue #223: a local test package (`tests` with `tests/__init__.py`) stays in
+    // `affinity_imports` for intra-suite grouping but is excluded from `__meta__/import_cost/`
+    // by #190; it must not drag non-ubiquitous coverage below 50% and disable the model.
+    let tmp = crate::process::TempDir::create().expect("temp dir");
+    std::fs::create_dir_all(tmp.path().join("tests")).expect("mkdir tests");
+    std::fs::write(tmp.path().join("tests").join("__init__.py"), "").expect("write __init__");
+    std::fs::create_dir_all(tmp.path().join("helpers")).expect("mkdir helpers");
+    std::fs::write(tmp.path().join("helpers").join("__init__.py"), "").expect("write __init__");
+
+    let tests = vec![
+        make_test("tests/test_a.py", &["heavy_lib", "tests"], "tests", false),
+        make_test("tests/test_b.py", &["heavy_lib", "tests"], "tests", false),
+        make_test("helpers/test_c.py", &["helpers"], "helpers", false),
+        make_test("helpers/test_d.py", &["helpers"], "helpers", false),
+    ];
+
+    let mut cache = TimingCache::new();
+    for t in &tests {
+        cache.insert(t.key.clone(), 0.5);
+    }
+    cache.insert(WORKER_STARTUP_KEY.to_string(), 0.15);
+    cache.insert(BASE_COLLECTION_KEY.to_string(), 0.05);
+    // Only external `heavy_lib` has a cached import cost; local test packages `tests` and
+    // `helpers` are excluded (so without excluding them, coverage would be 1/3 = 33% < 50%).
+    cache.insert(format!("{IMPORT_COST_PREFIX}heavy_lib"), 1.5);
+    // Give the fallback constant-overhead model a tiny value so we can observe the
+    // import-cost model's `collection_overhead_secs` (>= 1.5s) being chosen.
+    cache.insert(crate::cache::STARTUP_OVERHEAD_KEY.to_string(), 0.20);
+
+    let (selection, _plan) = super::choose_workers_and_build_plan(
+        &tests,
+        &cache,
+        None,
+        4,
+        false,
+        SplitOptions::default(),
+        Some(tmp.path()),
+    );
+    assert!(
+        selection.collection_overhead_secs.unwrap_or(0.0) >= 1.5,
+        "expected import-cost model to stay active when only local test packages lack import_cost entries, got {:?}",
+        selection
+    );
+}

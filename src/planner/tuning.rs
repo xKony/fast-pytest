@@ -214,8 +214,11 @@ pub(super) fn choose_worker_count_internal_with_mode<'a>(
     };
 
     let import_costs = cached_import_costs(cache);
+    let excluded_libs = root
+        .map(|r| crate::discovery::detect_local_test_packages(r, tests))
+        .unwrap_or_default();
     let (use_import_cost_model, unique_import_secs) =
-        import_cost_model_inputs(&parallel_tests, &import_costs);
+        import_cost_model_inputs(&parallel_tests, &import_costs, &excluded_libs);
     let max_workers = core_cap.min(max_work_units.max(1));
 
     let (best_p, best_time, best_collection_secs, startup_overhead_secs) = if use_import_cost_model
@@ -340,10 +343,14 @@ fn collect_file_profiles<'a>(
 fn import_cost_model_inputs(
     parallel_tests: &[&TestFile],
     import_costs: &BTreeMap<String, f64>,
+    excluded_libs: &std::collections::BTreeSet<String>,
 ) -> (bool, f64) {
     let mut import_doc_freq: BTreeMap<&str, usize> = BTreeMap::new();
     for t in parallel_tests {
         for imp in &t.affinity_imports {
+            if excluded_libs.contains(imp.as_str()) {
+                continue;
+            }
             *import_doc_freq.entry(imp.as_str()).or_insert(0) += 1;
         }
     }
@@ -415,12 +422,13 @@ impl<'a> ImportCostEvaluator<'a> {
                 let base = self.base_units[idx];
                 if let Some(ref split) = profile.split {
                     if profile.est > cutoff {
-                        let Some(coalesced) = super::split_for_workers(split, p, profile.est)
+                        let Some((_, coalesced_units)) =
+                            super::split_for_workers_units(split, p, profile.est)
                         else {
                             units_p.push(base);
                             continue;
                         };
-                        for unit in &coalesced.units {
+                        for unit in coalesced_units.iter() {
                             units_p.push(InternedUnit {
                                 target: unit.target,
                                 extra_targets: &[],
@@ -640,9 +648,11 @@ fn tune_with_constant_overhead(
         for profile in profiles {
             if let Some(ref split) = profile.split {
                 if profile.est > cutoff {
-                    if let Some(coalesced) = super::split_for_workers(split, p, profile.est) {
-                        t_max_p = t_max_p.max(coalesced.slowest_node);
-                        work_units_p += coalesced.units.len();
+                    if let Some((slowest_node, coalesced_units)) =
+                        super::split_for_workers_units(split, p, profile.est)
+                    {
+                        t_max_p = t_max_p.max(slowest_node);
+                        work_units_p += coalesced_units.len();
                     } else {
                         t_max_p = t_max_p.max(profile.est);
                         work_units_p += 1;

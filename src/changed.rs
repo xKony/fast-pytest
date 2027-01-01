@@ -190,6 +190,7 @@ fn analyze_candidate(
                     fixture_groups: analysis.fixture_groups,
                     split_safe: analysis.split_safe,
                     uses_qt_fixture: analysis.uses_qt_fixture,
+                    parametrize_range_hint: analysis.parametrize_range_hint,
                 });
             } else if needs_imports {
                 import_targets = Some(extract_import_targets(&src, &cand.key));
@@ -210,38 +211,31 @@ fn analyze_candidate(
         (Some(imports), Some(test_meta), conftest_meta) => {
             (imports, Some(test_meta), conftest_meta)
         }
-        (Some(imports), None, conftest_meta) => {
-            let test_meta = if cand.is_test_in_scope {
-                cached_test_meta
-            } else {
-                None
-            };
-            (imports, test_meta, conftest_meta)
-        }
+        (Some(imports), None, conftest_meta) => (imports, cached_test_meta, conftest_meta),
         (None, Some(test_meta), conftest_meta) => {
             let imports = cached_imports.unwrap_or_default();
             (imports, Some(test_meta), conftest_meta)
         }
         (None, None, conftest_meta) => {
             let imports = cached_imports.unwrap_or_default();
-            let test_meta = if cand.is_test_in_scope {
-                cached_test_meta
-            } else {
-                None
-            };
-            (imports, test_meta, conftest_meta)
+            (imports, cached_test_meta, conftest_meta)
         }
     };
     if conftest_meta.is_none() {
         conftest_meta = cached_conftest_meta;
     }
-    let test_meta = if cand.is_test_in_scope && pattern_serial {
+    let test_meta = if !cand.is_test_in_scope {
+        None
+    } else if pattern_serial {
         Some(CachedTestMeta {
             is_serial: true,
             test_nodes: BTreeSet::new(),
             fixture_groups: Vec::new(),
             split_safe: false,
             uses_qt_fixture: raw_test_meta.as_ref().is_some_and(|m| m.uses_qt_fixture),
+            parametrize_range_hint: raw_test_meta
+                .as_ref()
+                .map_or(0, |m| m.parametrize_range_hint),
         })
     } else {
         raw_test_meta.clone()
@@ -672,7 +666,7 @@ pub fn discover_changed_tests_detailed(
             test_nodes: item.meta.test_nodes.clone(),
             fixture_groups: item.meta.fixture_groups.clone(),
             split_safe: item.split_safe,
-            parametrize_range_hint: 0,
+            parametrize_range_hint: item.meta.parametrize_range_hint,
         }
     });
 

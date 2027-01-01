@@ -1157,3 +1157,65 @@ fn explained_changed_selection_should_report_transitive_nested_and_data_seeded_c
         .iter()
         .all(|s| s.reason == ChangedReason::FullRunTrigger));
 }
+
+#[test]
+fn scoped_changed_should_preserve_cached_test_meta_and_parametrize_range_hint() {
+    // Issue #228: a scoped `--changed` run must preserve previously cached `test_meta`
+    // for out-of-scope test files in `.changed-graph`, and `parametrize_range_hint`
+    // must roundtrip through the cache onto `TestFile`.
+    let repo = crate::process::TempDir::create().expect("create temp repo");
+    let root = repo.path().to_path_buf();
+    init_test_repo(&root);
+    fs::create_dir_all(root.join("tests/a")).unwrap();
+    fs::create_dir_all(root.join("tests/b")).unwrap();
+    fs::write(
+        root.join("tests/a/test_alpha.py"),
+        "import pytest\n\n@pytest.mark.parametrize('i', range(300))\ndef test_many(i):\n    assert i >= 0\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/b/test_beta.py"),
+        "def test_beta():\n    assert True\n",
+    )
+    .unwrap();
+    run_test_git(&root, &["add", "."]);
+    run_test_git(&root, &["commit", "-q", "-m", "init"]);
+
+    fs::write(
+        root.join("tests/a/test_alpha.py"),
+        "import pytest\n\n@pytest.mark.parametrize('i', range(300))\ndef test_many(i):\n    assert i >= 0  # changed\n",
+    )
+    .unwrap();
+    let cache_path = root.join(".fast-pytest-cache.json");
+
+    // 1. Unscoped run populates `.changed-graph` with `test_meta` for both test files
+    // and populates `parametrize_range_hint` on `test_alpha.py`.
+    let unscoped =
+        discover_changed_tests(&root, &[], &[], None, &cache_path).expect("unscoped discovery");
+    let alpha = unscoped
+        .iter()
+        .find(|t| t.key == "tests/a/test_alpha.py")
+        .expect("alpha selected");
+    assert_eq!(alpha.parametrize_range_hint, 300);
+
+    // 2. Scoped run targeting only `tests/b` must NOT wipe `test_meta` for out-of-scope
+    // `tests/a/test_alpha.py` in `.changed-graph`.
+    let scoped_paths = vec![root.join("tests/b")];
+    let _scoped = discover_changed_tests(&root, &scoped_paths, &[], None, &cache_path)
+        .expect("scoped discovery");
+
+    let graph = load_changed_graph_cache(&changed_graph_cache_path(&cache_path))
+        .expect("changed-graph cache present");
+    let alpha_entry = graph
+        .files
+        .get("tests/a/test_alpha.py")
+        .expect("alpha entry preserved");
+    let alpha_meta = alpha_entry
+        .test_meta
+        .as_ref()
+        .expect("out-of-scope test_meta must be preserved across scoped runs");
+    assert_eq!(alpha_meta.parametrize_range_hint, 300);
+    assert!(alpha_meta
+        .test_nodes
+        .contains("tests/a/test_alpha.py::test_many"));
+}

@@ -498,7 +498,8 @@ fn build_plan_internal<'a>(
                 None => verified_split_candidate(test, est, cache, root),
             };
             if let Some(split) = split_opt {
-                let Some(split) = split_for_workers(&split, requested_workers, est) else {
+                let Some((_, units)) = split_for_workers_units(&split, requested_workers, est)
+                else {
                     work_units.push(WorkUnit {
                         target: test.key.clone(),
                         grouped_targets: Vec::new(),
@@ -509,25 +510,25 @@ fn build_plan_internal<'a>(
                     continue;
                 };
                 split_files += 1;
-                for (base_node, param_ids) in split.expanded_params {
-                    expected_param_sets.insert(
-                        base_node.to_string(),
-                        param_ids.into_iter().map(str::to_owned).collect(),
-                    );
-                }
-                for unit in split.units {
+                for unit in units.iter() {
                     split_test_count += 1 + unit.grouped_targets.len();
                     work_units.push(WorkUnit {
                         target: unit.target.to_string(),
                         grouped_targets: unit
                             .grouped_targets
-                            .into_iter()
-                            .map(str::to_owned)
+                            .iter()
+                            .map(|s| (*s).to_owned())
                             .collect(),
                         estimated_secs: unit.estimated_secs,
                         affinity_imports: Arc::clone(&shared_imports),
                         conftest_dir: test.conftest_dir.clone(),
                     });
+                }
+                for (base_node, param_ids) in split.expanded_params {
+                    expected_param_sets.insert(
+                        base_node.to_string(),
+                        param_ids.into_iter().map(str::to_owned).collect(),
+                    );
                 }
                 continue;
             }
@@ -642,14 +643,9 @@ fn verified_split_candidate<'a>(
         return None;
     }
     let nodes = verified_split_nodes(test, cache)?;
-    let allow_param_split = root.is_some_and(|r| {
-        has_cached_param_durations_for_file(cache, &test.key)
-            && fs::read(r.join(&test.key))
-                .ok()
-                .is_some_and(|bytes| param_file_fingerprint_matches(cache, &test.key, &bytes))
-    });
+    let param_split_root = root.filter(|_| has_cached_param_durations_for_file(cache, &test.key));
     let (units, raw_durations, expanded_params) =
-        build_split_units(test, &nodes, cache, allow_param_split)?;
+        build_split_units(test, &nodes, cache, param_split_root)?;
     let slowest_node = worth_splitting_slowest_node(est, &raw_durations)?;
     Some(SplitCandidate {
         slowest_node,
@@ -658,24 +654,22 @@ fn verified_split_candidate<'a>(
     })
 }
 
-/// Return a clone of `split` whose units are coalesced to at most `max_chunks`, then
-/// re-verify that the coarser chunks still provide enough critical-path reduction to
-/// justify splitting. Returns `None` when coalescing removes the benefit of splitting.
-fn split_for_workers<'a>(
-    split: &SplitCandidate<'a>,
+/// Return `(slowest_node, units)` for `split` coalesced to at most `max_chunks` without
+/// cloning when `split.units.len() <= max_chunks` (and without cloning `expanded_params`),
+/// then re-verify that the coarser chunks still provide enough critical-path reduction.
+fn split_for_workers_units<'b, 'a>(
+    split: &'b SplitCandidate<'a>,
     requested_workers: usize,
     est: f64,
-) -> Option<SplitCandidate<'a>> {
-    let mut coalesced = split.clone();
+) -> Option<(f64, std::borrow::Cow<'b, [SplitUnit<'a>]>)> {
     let max_chunks = split_chunk_cap(split.units.len(), requested_workers);
-    coalesced.units = coalesce_split_units(split.units.clone(), max_chunks);
-    let raw_durations: Vec<f64> = coalesced
-        .units
-        .iter()
-        .map(|u| u.raw_secs.max(0.0))
-        .collect();
-    coalesced.slowest_node = worth_splitting_slowest_node(est, &raw_durations)?;
-    Some(coalesced)
+    if split.units.len() <= max_chunks {
+        return Some((split.slowest_node, std::borrow::Cow::Borrowed(&split.units)));
+    }
+    let coalesced = coalesce_split_units(split.units.clone(), max_chunks);
+    let raw_durations: Vec<f64> = coalesced.iter().map(|u| u.raw_secs.max(0.0)).collect();
+    let slowest_node = worth_splitting_slowest_node(est, &raw_durations)?;
+    Some((slowest_node, std::borrow::Cow::Owned(coalesced)))
 }
 
 /// Build equal-weight split units for an uncached, split-safe test file when a cold run
@@ -736,16 +730,22 @@ fn cold_split_units<'a>(
     Some(coalesce_split_units(units, max_chunks))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expand_slow_param_node<'a>(
+    file_key: &str,
     node_id: &'a str,
     node_secs: f64,
     cache: &'a TimingCache,
-    allow_param_split: bool,
+    param_split_root: Option<&Path>,
+    fingerprint_ok: &mut Option<bool>,
     units: &mut Vec<SplitUnit<'a>>,
     raw_durations: &mut Vec<f64>,
     expanded_params: &mut Vec<(&'a str, Vec<&'a str>)>,
 ) -> bool {
-    if !allow_param_split {
+    let Some(root) = param_split_root else {
+        return false;
+    };
+    if *fingerprint_ok == Some(false) {
         return false;
     }
     let Some(expected_count) = cached_param_count_for_base(cache, node_id) else {
@@ -757,6 +757,14 @@ fn expand_slow_param_node<'a>(
     }
     let param_raw: Vec<f64> = param_entries.iter().map(|&(_, d)| d.max(0.0)).collect();
     if worth_splitting_slowest_node(node_secs.max(param_raw.iter().sum()), &param_raw).is_none() {
+        return false;
+    }
+    let verified = *fingerprint_ok.get_or_insert_with(|| {
+        fs::read(root.join(file_key))
+            .ok()
+            .is_some_and(|bytes| param_file_fingerprint_matches(cache, file_key, &bytes))
+    });
+    if !verified {
         return false;
     }
     let mut param_ids = Vec::with_capacity(param_entries.len());
@@ -781,18 +789,21 @@ fn build_split_units<'a>(
     test: &'a TestFile,
     nodes: &[(&'a str, f64)],
     cache: &'a TimingCache,
-    allow_param_split: bool,
+    param_split_root: Option<&Path>,
 ) -> Option<BuiltSplitUnits<'a>> {
     let mut expanded_params = Vec::new();
+    let mut fingerprint_ok = None;
     if test.fixture_groups.is_empty() {
         let mut units = Vec::with_capacity(nodes.len());
         let mut raw_durations = Vec::with_capacity(nodes.len());
         for &(node_id, node_secs) in nodes {
             if expand_slow_param_node(
+                &test.key,
                 node_id,
                 node_secs,
                 cache,
-                allow_param_split,
+                param_split_root,
+                &mut fingerprint_ok,
                 &mut units,
                 &mut raw_durations,
                 &mut expanded_params,
@@ -849,10 +860,12 @@ fn build_split_units<'a>(
             continue;
         }
         if expand_slow_param_node(
+            &test.key,
             node_id,
             node_secs,
             cache,
-            allow_param_split,
+            param_split_root,
+            &mut fingerprint_ok,
             &mut units,
             &mut raw_durations,
             &mut expanded_params,
