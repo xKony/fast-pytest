@@ -164,10 +164,12 @@ def _run_text(cmd: list[str], timeout: float = 5.0) -> str | None:
             cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, UnicodeError):
         return None
     if proc.returncode != 0:
         return None
@@ -629,18 +631,21 @@ def _win_best_effort_cmdlines(pids: set[int], timeout: float) -> dict[int, str]:
     if not pids:
         return {}
     pid_filter = " OR ".join(f"ProcessId={pid}" for pid in sorted(pids))
-    raw = _run_text(
-        [
-            "powershell",
-            "-NoProfile",
-            "-Command",
-            (
-                f"Get-CimInstance Win32_Process -Filter '{pid_filter}' | "
-                "Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress"
-            ),
-        ],
-        timeout=timeout,
-    )
+    try:
+        raw = _run_text(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                (
+                    f"Get-CimInstance Win32_Process -Filter '{pid_filter}' | "
+                    "Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress"
+                ),
+            ],
+            timeout=timeout,
+        )
+    except UnicodeError:
+        return {}
     if not raw:
         return {}
     try:

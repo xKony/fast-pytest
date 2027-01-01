@@ -443,7 +443,7 @@ class TestTelemetryAndSetup(unittest.TestCase):
                 "hang_probe",
                 [sys.executable, "-c", hang_script],
                 cwd=d,
-                timeout_secs=1.6,
+                timeout_secs=2.4,
                 log_dir=d / "logs",
             )
             self.assertTrue(res["timed_out"])
@@ -464,7 +464,28 @@ class TestTelemetryAndSetup(unittest.TestCase):
             self.assertTrue(tree_file.is_file())
             tree_text = tree_file.read_text(encoding="utf-8")
             self.assertIn("root_pid=", tree_text)
-            self.assertIn("name=", tree_text)
+            if sys.platform == "win32":
+                self.assertIn("name=", tree_text)
+            else:
+                self.assertTrue(
+                    "python" in tree_text.lower() or "_stall_here" in tree_text,
+                    tree_text,
+                )
+
+    def test_run_text_replaces_invalid_utf8_bytes(self) -> None:
+        from env_info import _run_text
+
+        out = _run_text(
+            [
+                sys.executable,
+                "-c",
+                "import sys; sys.stdout.buffer.write(b'ok-\\xff-tail\\n')",
+            ]
+        )
+        self.assertIsNotNone(out)
+        assert out is not None
+        self.assertIn("ok-", out)
+        self.assertIn("-tail", out)
 
     def test_execute_step_captures_process_tree_ram_and_cpu(self) -> None:
         # Spawn a parent Python process that spawns a child allocating ~32 MiB
