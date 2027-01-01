@@ -6,7 +6,7 @@ use super::git::run_test_git;
 use super::graph_cache::{changed_graph_cache_path, load_changed_graph_cache};
 use super::{
     discover_changed_tests as run_discover_changed_tests, module_precedence, select_affected_tests,
-    ChangedDiscoveryOptions, FileInterner,
+    ChangedDiscoveryOptions, ChangedReason, FileInterner,
 };
 use crate::discovery::TestFile;
 use crate::pytest_config::PytestOverrides;
@@ -27,6 +27,22 @@ fn discover_changed_tests(
         None,
         None,
     )
+}
+
+fn discover_changed_tests_explained(root: &Path, cache_file: &Path) -> super::ChangedDiscovery {
+    let overrides = PytestOverrides::default();
+    super::discover_changed_tests_detailed(&ChangedDiscoveryOptions {
+        root,
+        search_paths: &[],
+        serial_patterns: &[],
+        base_ref: None,
+        cache_file,
+        cached_pyproject: None,
+        overrides: &overrides,
+        use_persistent_cache: true,
+        explain: true,
+    })
+    .expect("detailed changed discovery")
 }
 
 fn discover_changed_tests_with_cached_pyproject(
@@ -51,6 +67,7 @@ fn discover_changed_tests_with_cached_pyproject(
         cached_pyproject,
         overrides: &overrides,
         use_persistent_cache: true,
+        explain: false,
     })
 }
 
@@ -619,6 +636,7 @@ fn discover_changed_tests_should_reuse_changed_graph_cache_and_invalidate_on_mti
             cached_pyproject: None,
             overrides: &prefs,
             use_persistent_cache,
+            explain: false,
         })
     };
 
@@ -839,4 +857,202 @@ fn discover_changed_tests_should_be_subset_of_normal_discovery_for_collect_ignor
             .collect();
     assert!(!changed_with_conftest.contains("tests/conftest.py"));
     assert!(changed_with_conftest.is_subset(&normal_keys));
+}
+
+#[test]
+fn explained_changed_selection_should_report_import_chain_direct_and_conftest_reasons() {
+    let repo = crate::process::TempDir::create().expect("create temp repo");
+    let root = repo.path().to_path_buf();
+    init_test_repo(&root);
+    fs::create_dir_all(root.join("src/pkg")).unwrap();
+    fs::create_dir_all(root.join("tests/sub")).unwrap();
+    fs::write(
+        root.join("src/pkg/__init__.py"),
+        "from .window import render\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/pkg/window.py"),
+        "def render():\n    return 1\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/pkg/other.py"), "VALUE = 1\n").unwrap();
+    fs::write(
+        root.join("src/pkg/user.py"),
+        "from pkg import window\nrender = window.render\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_export.py"),
+        "from pkg.user import render\ndef test_export():\n    assert render() == 1\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_direct.py"),
+        "def test_direct():\n    assert True\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/sub/conftest.py"),
+        "import pytest\n@pytest.fixture\ndef thing():\n    return 1\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/sub/test_fixture.py"),
+        "def test_fixture(thing):\n    assert thing == 1\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_unrelated.py"),
+        "def test_unrelated():\n    assert True\n",
+    )
+    .unwrap();
+    run_test_git(&root, &["add", "."]);
+    run_test_git(&root, &["commit", "-q", "-m", "init"]);
+
+    fs::write(
+        root.join("src/pkg/window.py"),
+        "def render():\n    return 2\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_direct.py"),
+        "def test_direct():\n    assert 2 == 2  # edited\n",
+    )
+    .unwrap();
+    let cache = root.join(".fast-pytest-cache.json");
+    let discovery = discover_changed_tests_explained(&root, &cache);
+    let found: BTreeMap<&str, (&str, Vec<&str>)> = discovery
+        .selection
+        .iter()
+        .map(|s| {
+            (
+                s.test_key.as_str(),
+                (
+                    s.reason.label(),
+                    s.chain.iter().map(String::as_str).collect(),
+                ),
+            )
+        })
+        .collect();
+
+    let (reason, chain) = found
+        .get("tests/test_export.py")
+        .expect("import explanation");
+    assert_eq!(*reason, "import");
+    assert_eq!(chain.first(), Some(&"src/pkg/window.py"));
+    assert_eq!(chain.last(), Some(&"tests/test_export.py"));
+    assert!(chain.contains(&"src/pkg/__init__.py") || chain.contains(&"src/pkg/user.py"));
+    assert_eq!(found.get("tests/test_direct.py").unwrap().0, "direct");
+    assert_eq!(
+        found.get("tests/test_direct.py").unwrap().1,
+        vec!["tests/test_direct.py"]
+    );
+    assert!(!found.contains_key("tests/test_unrelated.py"));
+
+    fs::write(
+        root.join("tests/sub/conftest.py"),
+        "import pytest\n@pytest.fixture\ndef thing():\n    return 2\n",
+    )
+    .unwrap();
+    let with_conftest = discover_changed_tests_explained(&root, &cache);
+    let fixture = with_conftest
+        .selection
+        .iter()
+        .find(|s| s.test_key == "tests/sub/test_fixture.py")
+        .expect("conftest-selected test");
+    assert_eq!(fixture.reason, ChangedReason::Conftest);
+    assert_eq!(fixture.chain, vec!["tests/sub/conftest.py"]);
+    assert!(with_conftest
+        .selection
+        .iter()
+        .any(|s| s.test_key == "tests/test_export.py"));
+}
+
+#[test]
+fn explained_changed_selection_should_report_data_exact_glob_and_full_run_trigger() {
+    let repo = crate::process::TempDir::create().expect("create temp repo");
+    let root = repo.path().to_path_buf();
+    init_test_repo(&root);
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::create_dir_all(root.join("data/golden")).unwrap();
+    fs::write(
+        root.join("tests/test_excel.py"),
+        "# references data/book.xlsx\ndef test_exact():\n    pass\n",
+    )
+    .unwrap();
+    fs::write(root.join("tests/test_glob.py"), "from pathlib import Path\np = Path('data/golden').glob('*.xlsx')\ndef test_glob():\n    pass\n").unwrap();
+    fs::write(
+        root.join("tests/test_keep.py"),
+        "def test_keep():\n    pass\n",
+    )
+    .unwrap();
+    fs::write(root.join("data/book.xlsx"), "0").unwrap();
+    fs::write(root.join("data/golden/new_case.xlsx"), "0").unwrap();
+    run_test_git(&root, &["add", "."]);
+    run_test_git(&root, &["commit", "-q", "-m", "init"]);
+
+    fs::write(root.join("data/book.xlsx"), "1").unwrap();
+    fs::write(root.join("data/golden/new_case.xlsx"), "1").unwrap();
+    let cache = root.join(".fast-pytest-cache.json");
+    let discovery = discover_changed_tests_explained(&root, &cache);
+    let excel = discovery
+        .selection
+        .iter()
+        .find(|s| s.test_key == "tests/test_excel.py")
+        .expect("exact data selection");
+    assert_eq!(excel.reason, ChangedReason::DataDirect);
+    assert_eq!(excel.chain, vec!["data/book.xlsx", "tests/test_excel.py"]);
+    let glob = discovery
+        .selection
+        .iter()
+        .find(|s| s.test_key == "tests/test_glob.py")
+        .expect("glob data selection");
+    assert_eq!(glob.reason, ChangedReason::DataDirGlob);
+    assert_eq!(
+        glob.chain,
+        vec!["data/golden/new_case.xlsx", "tests/test_glob.py"]
+    );
+    assert!(!discovery
+        .selection
+        .iter()
+        .any(|s| s.test_key == "tests/test_keep.py"));
+
+    fs::write(root.join("pyproject.toml"), "[tool.pytest.ini_options]\n").unwrap();
+    let full = discover_changed_tests_explained(&root, &cache);
+    assert_eq!(full.full_run_trigger.as_deref(), Some("pyproject.toml"));
+    assert!(full
+        .selection
+        .iter()
+        .all(|s| s.reason == ChangedReason::FullRunTrigger));
+    assert_eq!(full.selection.len(), full.tests.len());
+}
+
+#[test]
+fn explained_changed_selection_should_report_transitive_root_conftest_full_run() {
+    let repo = crate::process::TempDir::create().expect("create temp repo");
+    let root = repo.path().to_path_buf();
+    init_test_repo(&root);
+    fs::create_dir_all(root.join("pkg")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(root.join("pkg/fixtures.py"), "VALUE = 1\n").unwrap();
+    fs::write(root.join("conftest.py"), "from pkg.fixtures import VALUE\n").unwrap();
+    fs::write(root.join("tests/test_a.py"), "def test_a():\n    pass\n").unwrap();
+    fs::write(root.join("tests/test_b.py"), "def test_b():\n    pass\n").unwrap();
+    run_test_git(&root, &["add", "."]);
+    run_test_git(&root, &["commit", "-q", "-m", "init"]);
+
+    fs::write(root.join("pkg/fixtures.py"), "VALUE = 2\n").unwrap();
+    let cache = root.join(".fast-pytest-cache.json");
+    let discovery = discover_changed_tests_explained(&root, &cache);
+    assert_eq!(discovery.full_run_trigger.as_deref(), Some("conftest.py"));
+    assert_eq!(
+        discovery.full_run_chain,
+        vec!["pkg/fixtures.py", "conftest.py"]
+    );
+    assert_eq!(discovery.selection.len(), discovery.tests.len());
+    assert!(discovery
+        .selection
+        .iter()
+        .all(|s| s.reason == ChangedReason::FullRunTrigger));
 }

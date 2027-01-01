@@ -49,6 +49,63 @@ pub struct ChangedDiscoveryOptions<'a> {
     pub cached_pyproject: Option<&'a str>,
     pub overrides: &'a PytestOverrides,
     pub use_persistent_cache: bool,
+    /// When true, populate [`ChangedDiscovery::selection`] with per-test selection
+    /// provenance (the reason and dependency chain) for `-v --changed` output.
+    pub explain: bool,
+}
+
+/// Why a changed file caused a test file to be selected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangedReason {
+    /// The test file itself was modified, added, or deleted.
+    Direct,
+    /// A test file was selected because it (transitively) imports a changed module.
+    Import,
+    /// A test file was selected because an ancestor `conftest.py` changed.
+    Conftest,
+    /// A non-Python data/fixture file was referenced directly by the test or its imports.
+    DataDirect,
+    /// A non-Python data/fixture file was matched via directory-glob fallback.
+    DataDirGlob,
+    /// A changed file triggered a full-suite run (e.g. root `conftest.py`).
+    FullRunTrigger,
+}
+
+impl ChangedReason {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Import => "import",
+            Self::Conftest => "conftest",
+            Self::DataDirect => "data (exact)",
+            Self::DataDirGlob => "data (dir-glob fallback)",
+            Self::FullRunTrigger => "full-run trigger",
+        }
+    }
+}
+
+/// Selection provenance for one test file in `--changed` mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedSelection {
+    pub test_key: String,
+    pub reason: ChangedReason,
+    /// Dependency chain from the changed file to the selected test file, e.g.
+    /// `["app/gui/window.py", "app/gui/__init__.py", "tests/test_export.py"]`.
+    pub chain: Vec<String>,
+}
+
+/// Result of `--changed` discovery, including optional verbose selection explanations.
+#[derive(Debug, Default)]
+pub struct ChangedDiscovery {
+    pub tests: Vec<TestFile>,
+    /// Sorted by test key; empty unless `ChangedDiscoveryOptions::explain` was true.
+    pub selection: Vec<ChangedSelection>,
+    /// Changed files reported by Git, in deterministic order (empty unless `explain`).
+    pub changed_files: Vec<String>,
+    /// The changed path that triggered a full-suite run, if any (only when `explain`).
+    pub full_run_trigger: Option<String>,
+    /// Import chain to a root `conftest.py` reached transitively (only when `explain`).
+    pub full_run_chain: Vec<String>,
 }
 
 /// String interner mapping normalized relative file keys to compact `usize` IDs.
@@ -210,7 +267,16 @@ fn analyze_candidate(
 
 /// Discover changed test files in a single repository scan, optionally reusing the
 /// persistent reverse-import-graph sidecar cache derived from `opts.cache_file`.
+#[cfg(test)]
 pub fn discover_changed_tests(opts: &ChangedDiscoveryOptions<'_>) -> Result<Vec<TestFile>, String> {
+    Ok(discover_changed_tests_detailed(opts)?.tests)
+}
+
+/// Like [`discover_changed_tests`], also returning per-test selection provenance when
+/// `opts.explain` is true (used by `-v --changed` / `--dry-run -v --changed`).
+pub fn discover_changed_tests_detailed(
+    opts: &ChangedDiscoveryOptions<'_>,
+) -> Result<ChangedDiscovery, String> {
     let root = opts.root;
     let ignored_cache_keys = relative_to_root(root, opts.cache_file)
         .map(|rel| normalize_rel_path(&rel))
@@ -224,8 +290,13 @@ pub fn discover_changed_tests(opts: &ChangedDiscoveryOptions<'_>) -> Result<Vec<
 
     let changed_files = collect_git_changed_files(root, opts.base_ref, &ignored_cache_keys)?;
     if changed_files.is_empty() {
-        return Ok(Vec::new());
+        return Ok(ChangedDiscovery::default());
     }
+    let changed_files_vec: Vec<String> = if opts.explain {
+        changed_files.iter().cloned().collect()
+    } else {
+        Vec::new()
+    };
 
     let pytest_cfg = load_pytest_config_with_overrides(root, opts.cached_pyproject, opts.overrides);
 
@@ -233,12 +304,35 @@ pub fn discover_changed_tests(opts: &ChangedDiscoveryOptions<'_>) -> Result<Vec<
         .iter()
         .any(|f| FULL_RUN_TRIGGERS.contains(&f.as_str()))
     {
-        return discover_test_files_with_config(
+        let trigger = changed_files
+            .iter()
+            .find(|f| FULL_RUN_TRIGGERS.contains(&f.as_str()))
+            .cloned();
+        let tests = discover_test_files_with_config(
             root,
             opts.search_paths,
             opts.serial_patterns,
             &pytest_cfg,
-        );
+        )?;
+        let selection = if opts.explain {
+            tests
+                .iter()
+                .map(|t| ChangedSelection {
+                    test_key: t.key.clone(),
+                    reason: ChangedReason::FullRunTrigger,
+                    chain: trigger.iter().cloned().collect(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        return Ok(ChangedDiscovery {
+            tests,
+            selection,
+            changed_files: changed_files_vec,
+            full_run_trigger: trigger,
+            full_run_chain: Vec::new(),
+        });
     }
 
     let roots_to_walk = resolve_walk_targets(root, opts.search_paths, &pytest_cfg)?;
@@ -288,6 +382,13 @@ pub fn discover_changed_tests(opts: &ChangedDiscoveryOptions<'_>) -> Result<Vec<
     };
 
     let data_matcher = ChangedDataMatcher::from_changed_files(&changed_files);
+    let data_changed_files: Vec<String> = if opts.explain {
+        (0..data_matcher.len())
+            .map(|idx| data_matcher.changed_file(idx).to_string())
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut data_direct_matches: Vec<Vec<usize>> = vec![Vec::new(); data_matcher.len()];
     let mut data_dir_matches: Vec<Vec<usize>> = vec![Vec::new(); data_matcher.len()];
 
@@ -413,10 +514,25 @@ pub fn discover_changed_tests(opts: &ChangedDiscoveryOptions<'_>) -> Result<Vec<
     drop(cached_graph);
 
     let mut extra_affected_ids: Vec<usize> = Vec::new();
+    let mut data_seed_info: HashMap<usize, (ChangedReason, String)> = HashMap::new();
     for idx in 0..data_matcher.len() {
         if !data_direct_matches[idx].is_empty() {
+            if opts.explain {
+                for &id in &data_direct_matches[idx] {
+                    data_seed_info
+                        .entry(id)
+                        .or_insert((ChangedReason::DataDirect, data_changed_files[idx].clone()));
+                }
+            }
             extra_affected_ids.extend_from_slice(&data_direct_matches[idx]);
         } else {
+            if opts.explain {
+                for &id in &data_dir_matches[idx] {
+                    data_seed_info
+                        .entry(id)
+                        .or_insert((ChangedReason::DataDirGlob, data_changed_files[idx].clone()));
+                }
+            }
             extra_affected_ids.extend_from_slice(&data_dir_matches[idx]);
         }
     }
@@ -429,7 +545,13 @@ pub fn discover_changed_tests(opts: &ChangedDiscoveryOptions<'_>) -> Result<Vec<
         &target_to_importers,
     );
     if affected_ids.is_empty() {
-        return Ok(Vec::new());
+        return Ok(ChangedDiscovery {
+            tests: Vec::new(),
+            selection: Vec::new(),
+            changed_files: changed_files_vec,
+            full_run_trigger: None,
+            full_run_chain: Vec::new(),
+        });
     }
 
     let mut selected_ids: Vec<usize> = affected_ids
@@ -488,7 +610,12 @@ pub fn discover_changed_tests(opts: &ChangedDiscoveryOptions<'_>) -> Result<Vec<
     }
 
     let mut pending: Vec<PendingSelected> = Vec::with_capacity(selected_ids.len());
-    for id in selected_ids {
+    let mut kept_ids: Vec<usize> = if opts.explain {
+        Vec::with_capacity(selected_ids.len())
+    } else {
+        Vec::new()
+    };
+    for &id in &selected_ids {
         let key = interner.key(id);
         if !explicit_file_keys.contains(key)
             && ignore_rules.is_ignored_with_bypass(key, &explicit_dir_keys)
@@ -506,6 +633,9 @@ pub fn discover_changed_tests(opts: &ChangedDiscoveryOptions<'_>) -> Result<Vec<
             .get(key)
             .cloned()
             .unwrap_or_else(|| key.to_string());
+        if opts.explain {
+            kept_ids.push(id);
+        }
         pending.push(PendingSelected {
             original_key: key.to_string(),
             key: final_key,
@@ -546,7 +676,26 @@ pub fn discover_changed_tests(opts: &ChangedDiscoveryOptions<'_>) -> Result<Vec<
         }
     });
 
-    Ok(results)
+    let (selection, full_run_chain) = if opts.explain {
+        explain_selection(SelectionInputs {
+            selected_ids: &kept_ids,
+            changed_files: &changed_files,
+            extra_affected_ids: &extra_affected_ids,
+            interner: &interner,
+            target_to_importers: &target_to_importers,
+            data_seed_info: &data_seed_info,
+        })
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let full_run_trigger = full_run_chain.last().cloned();
+    Ok(ChangedDiscovery {
+        tests: results,
+        selection,
+        changed_files: changed_files_vec,
+        full_run_trigger,
+        full_run_chain,
+    })
 }
 
 /// Precedence rank matching `LocalModuleResolver::probe_in_base`, where `<mod>.py`
@@ -594,7 +743,6 @@ fn select_affected_tests(
             queue.push_back(id);
         }
     }
-
     while let Some(file_id) = queue.pop_front() {
         let file_key = interner.key(file_id);
         // Any direct or transitive dependency on root `conftest.py` affects all tests.
@@ -651,4 +799,191 @@ fn enqueue_importers(
             queue.push_back(importer);
         }
     }
+}
+
+struct SelectionInputs<'a> {
+    selected_ids: &'a [usize],
+    changed_files: &'a BTreeSet<String>,
+    extra_affected_ids: &'a [usize],
+    interner: &'a FileInterner,
+    target_to_importers: &'a BTreeMap<String, Vec<usize>>,
+    data_seed_info: &'a HashMap<usize, (ChangedReason, String)>,
+}
+
+/// A dependency edge into an affected file: the upstream file and whether the edge was
+/// a direct change root, an import, or a conftest ancestor rule.
+#[derive(Clone)]
+struct ProvenanceParent {
+    parent: Option<usize>,
+    reason: ChangedReason,
+}
+
+/// Select the best (shortest) provenance chain for each selected test ID.
+///
+/// This mirrors `select_affected_tests` (same import and `__init__` prefix traversal,
+/// conftest ancestor matching, data direct/glob attachment, and root-conftest full-run
+/// rule) without changing the selected test set.
+fn explain_selection(inputs: SelectionInputs<'_>) -> (Vec<ChangedSelection>, Vec<String>) {
+    let SelectionInputs {
+        selected_ids,
+        changed_files,
+        extra_affected_ids,
+        interner,
+        target_to_importers,
+        data_seed_info,
+    } = inputs;
+
+    let mut parents: HashMap<usize, ProvenanceParent> = HashMap::new();
+    let mut queue: VecDeque<usize> = VecDeque::new();
+
+    // Import-graph traversal mirrors `select_affected_tests` exactly, recording the first
+    // (shortest) BFS predecessor that reaches each file.
+    for changed in changed_files {
+        if let Some(&id) = interner.key_to_id.get(changed) {
+            parents.entry(id).or_insert(ProvenanceParent {
+                parent: None,
+                reason: ChangedReason::Direct,
+            });
+            queue.push_back(id);
+        }
+    }
+    for &id in extra_affected_ids {
+        if let std::collections::hash_map::Entry::Vacant(slot) = parents.entry(id) {
+            let reason = data_seed_info
+                .get(&id)
+                .map(|(r, _)| r.clone())
+                .unwrap_or(ChangedReason::Import);
+            slot.insert(ProvenanceParent {
+                parent: None,
+                reason,
+            });
+            queue.push_back(id);
+        }
+    }
+
+    while let Some(file_id) = queue.pop_front() {
+        let file_key = interner.key(file_id);
+        if file_key == "conftest.py" {
+            continue;
+        }
+        let Some(module_path) = ModulePath::from_file_key(file_key) else {
+            continue;
+        };
+        let canonical_mod = module_path.canonical();
+        let mut mark = |importer: usize| {
+            if let std::collections::hash_map::Entry::Vacant(slot) = parents.entry(importer) {
+                slot.insert(ProvenanceParent {
+                    parent: Some(file_id),
+                    reason: if file_key.ends_with("/conftest.py") {
+                        ChangedReason::Conftest
+                    } else {
+                        ChangedReason::Import
+                    },
+                });
+                queue.push_back(importer);
+            }
+        };
+        if let Some(importers) = target_to_importers.get(&canonical_mod) {
+            for &importer in importers {
+                mark(importer);
+            }
+        }
+        if module_path.is_init {
+            let prefix = format!("{canonical_mod}.");
+            for (_, importers) in target_to_importers
+                .range::<str, _>((
+                    std::ops::Bound::Included(prefix.as_str()),
+                    std::ops::Bound::Unbounded,
+                ))
+                .take_while(|(k, _)| k.starts_with(&prefix))
+            {
+                for &importer in importers {
+                    mark(importer);
+                }
+            }
+        }
+    }
+
+    let root_conftest_chain: Option<Vec<String>> = parents
+        .iter()
+        .filter(|(id, info)| interner.key(**id) == "conftest.py" && info.parent.is_some())
+        .map(|(&id, _)| trace_chain(id, interner, &parents))
+        .next();
+    if let Some(chain) = root_conftest_chain {
+        let selection = selected_ids
+            .iter()
+            .map(|&id| ChangedSelection {
+                test_key: interner.key(id).to_string(),
+                reason: ChangedReason::FullRunTrigger,
+                chain: chain.clone(),
+            })
+            .collect();
+        return (selection, chain);
+    }
+
+    let mut selection: Vec<ChangedSelection> = Vec::with_capacity(selected_ids.len());
+    for &test_id in selected_ids {
+        let test_key = interner.key(test_id).to_string();
+        if !parents.contains_key(&test_id) {
+            // An ancestor conftest change selected this test by directory prefix.
+            let mut best: Option<String> = None;
+            for changed in changed_files {
+                if let Some(dir) = changed.strip_suffix("/conftest.py") {
+                    if test_key.starts_with(&format!("{dir}/")) {
+                        best = Some(changed.clone());
+                        break;
+                    }
+                }
+            }
+            if let Some(conftest) = best {
+                selection.push(ChangedSelection {
+                    test_key,
+                    reason: ChangedReason::Conftest,
+                    chain: vec![conftest],
+                });
+                continue;
+            }
+        }
+        let mut reason = if let Some(info) = parents.get(&test_id) {
+            info.reason.clone()
+        } else {
+            ChangedReason::Direct
+        };
+        let mut chain = trace_chain(test_id, interner, &parents);
+        if let Some(root_id) = chain
+            .first()
+            .and_then(|root| interner.key_to_id.get(root).copied())
+        {
+            let root_is_direct_change = changed_files.contains(interner.key(root_id));
+            if !root_is_direct_change {
+                if let Some((data_reason, data_file)) = data_seed_info.get(&root_id) {
+                    chain.insert(0, data_file.clone());
+                    reason = data_reason.clone();
+                }
+            }
+        }
+        selection.push(ChangedSelection {
+            test_key,
+            reason,
+            chain,
+        });
+    }
+    (selection, Vec::new())
+}
+
+/// Walk recorded BFS predecessors from `id` back to its change root, returning the chain
+/// in root-to-target order.
+fn trace_chain(
+    id: usize,
+    interner: &FileInterner,
+    parents: &HashMap<usize, ProvenanceParent>,
+) -> Vec<String> {
+    let mut chain = Vec::new();
+    let mut current = Some(id);
+    while let Some(node) = current {
+        chain.push(interner.key(node).to_string());
+        current = parents.get(&node).and_then(|p| p.parent);
+    }
+    chain.reverse();
+    chain
 }

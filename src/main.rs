@@ -26,7 +26,7 @@ use cache::{
     sync_cache_config_addopts, target_file_key, update_import_costs_excluding,
     update_startup_overhead, update_worker_startup,
 };
-use changed::{discover_changed_tests, ChangedDiscoveryOptions};
+use changed::{discover_changed_tests_detailed, ChangedDiscoveryOptions};
 use cli::{
     format_plan_details, format_plan_summary, format_scheduler_description, parse_args,
     print_shard_result, resolve_path,
@@ -75,6 +75,42 @@ fn empty_discovery_exit_code(changed_mode: bool) -> ExitCode {
     }
 }
 
+/// Render `-v --changed` selection provenance: detected changed files and, for each
+/// selected test, the reason and shortest dependency chain that caused its selection.
+fn print_changed_selection(discovery: &changed::ChangedDiscovery) {
+    println!("  changed files ({}):", discovery.changed_files.len());
+    for file in &discovery.changed_files {
+        println!("    - {file}");
+    }
+    if let Some(trigger) = &discovery.full_run_trigger {
+        if discovery.full_run_chain.len() > 1 {
+            println!(
+                "  full-run trigger: {} ({})",
+                discovery.full_run_chain.join(" -> "),
+                trigger
+            );
+        } else {
+            println!("  full-run trigger: {trigger}");
+        }
+    }
+    if discovery.selection.is_empty() {
+        return;
+    }
+    println!("  selected tests ({}):", discovery.selection.len());
+    for item in &discovery.selection {
+        if item.chain.is_empty() {
+            println!("    - {} [{}]", item.test_key, item.reason.label());
+        } else {
+            println!(
+                "    - {} [{}: {}]",
+                item.test_key,
+                item.reason.label(),
+                item.chain.join(" -> ")
+            );
+        }
+    }
+}
+
 fn run() -> Result<ExitCode, String> {
     let raw_args: Vec<String> = env::args().skip(1).collect();
     if raw_args.first().map(String::as_str) == Some(pool_daemon::INTERNAL_POOL_FLAG) {
@@ -102,8 +138,8 @@ fn run() -> Result<ExitCode, String> {
 
     let plan_start = Instant::now();
     let pytest_overrides = PytestOverrides::from_cli_args(&opts.extra_pytest_args);
-    let mut tests = if opts.changed {
-        discover_changed_tests(&ChangedDiscoveryOptions {
+    let changed_discovery = if opts.changed {
+        Some(discover_changed_tests_detailed(&ChangedDiscoveryOptions {
             root: &opts.root,
             search_paths: &opts.search_paths,
             serial_patterns: &opts.serial_patterns,
@@ -112,7 +148,13 @@ fn run() -> Result<ExitCode, String> {
             cached_pyproject: opts.cached_pyproject.as_deref(),
             overrides: &pytest_overrides,
             use_persistent_cache: opts.use_cache,
-        })?
+            explain: opts.verbose,
+        })?)
+    } else {
+        None
+    };
+    let mut tests = if let Some(discovery) = &changed_discovery {
+        discovery.tests.clone()
     } else {
         discover_test_files_with_overrides(
             &opts.root,
@@ -122,6 +164,12 @@ fn run() -> Result<ExitCode, String> {
             &pytest_overrides,
         )?
     };
+
+    if opts.verbose {
+        if let Some(discovery) = &changed_discovery {
+            print_changed_selection(discovery);
+        }
+    }
 
     if tests.is_empty() {
         if opts.changed {

@@ -36,7 +36,7 @@ Options accept both `--flag value` and `--flag=value` forms. `-j` also accepts `
 | `--pool-stop` | `false` | Stop the background standby pool for this project and exit. |
 | `--junitxml <PATH>`, `--junit-xml <PATH>` | None | Write a merged JUnit XML report across all shards. Also detected when passed after `--`. |
 | `--dry-run` | `false` | Print planned shards/work queue and exit without running `pytest`. Use with `--static` to inspect static alphabetical shard ordering when diagnosing order-dependent suites. |
-| `-v, --verbose` | `false` | Show full worker stdout/stderr even for passing shards, plus plan details. |
+| `-v, --verbose` | `false` | Show full worker stdout/stderr even for passing shards, plus plan details. With `--changed` (including `--dry-run`), also print the detected changed files and, for each selected test, its selection reason and shortest dependency chain (e.g. `import: pkg/window.py -> tests/test_export.py`). |
 | `-V, --version` | — | Print version information and exit. |
 | `-h, --help` | — | Print help message and exit. |
 

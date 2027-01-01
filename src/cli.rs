@@ -638,7 +638,8 @@ OPTIONS:
       --pool-stop            Stop the background standby pool for this project and exit
       --junitxml <PATH>      Write a merged JUnit XML report across all shards
       --dry-run              Print planned shards and exit without running pytest
-  -v, --verbose              Show full shard output even on passing shards
+  -v, --verbose              Show full shard output even on passing shards; with --changed,
+                             explain why each test was selected
   -V, --version              Show version information and exit
   -h, --help                 Show this help message
 

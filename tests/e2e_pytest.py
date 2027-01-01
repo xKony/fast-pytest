@@ -481,6 +481,23 @@ def unused_branch(x: int) -> int:
         )
         assert "tests/test_text.py" in res_changed_data.stdout, res_changed_data.stdout
         assert "tests/test_math.py" not in res_changed_data.stdout, res_changed_data.stdout
+
+        res_changed_data_verbose = run_cmd(
+            [str(binary), "--changed", "--dry-run", "-v"],
+            repo,
+        )
+        assert "data (exact): data/sample.json -> tests/test_text.py" in (
+            res_changed_data_verbose.stdout
+        ), res_changed_data_verbose.stdout
+        assert "changed files (" in res_changed_data_verbose.stdout, (
+            res_changed_data_verbose.stdout
+        )
+        assert "    - data/sample.json" in res_changed_data_verbose.stdout, (
+            res_changed_data_verbose.stdout
+        )
+        assert "tests/test_math.py [" not in res_changed_data_verbose.stdout, (
+            res_changed_data_verbose.stdout
+        )
         run_cmd(["git", "checkout", "--", "data/sample.json"], repo)
 
         # 5. Exit code 5 when no tests collected
