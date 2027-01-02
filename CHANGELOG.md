@@ -6,6 +6,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.1] - 2027-01-02
+
+### Added
+- Pre-warmed Python standby worker pool (`--pool` / `--pool-stop`) over authenticated loopback TCP that pre-imports `pytest` internals and core stdlib modules and syncs the caller environment per run (#184).
+- Automatic native thread-pool capping (`--threads-per-worker` / `[tool.fast-pytest].threads_per_worker`: `auto`, `N`, or `off`) for `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `NUMEXPR_NUM_THREADS`, `POLARS_MAX_THREADS`, and `LOKY_MAX_CPU_COUNT`, alongside fixture-aware splitting that keeps `module`/`class`-scoped fixture consumers grouped atomically (#76, #169).
+- Selection provenance output for `-v --changed` (including `--dry-run`) showing changed files, full-run triggers, and the shortest dependency chain for each selected test (#177).
+- Early cancellation of sibling shards on fatal pytest collection errors (`exit code 2`) (#189).
+- Reusable multi-suite performance regression harness (`bench/perf_suite.py`), expanded real-repo profiles, and timeout diagnostics with faulthandler tracebacks and process-tree dumps (#183).
+
+### Performance
+- Streamed dynamic batches inside a single `pytest` session per worker, collapsed duplicate nodeid arguments into file-level collection with O(1) filtering, passed static shard targets via `--args-file`, and cached the embedded worker script as `.pyc` (#196).
+- Added per-file collect-cost packing, recalibrated worker auto-tuning, cold duration cues (`test`/`parametrize` counts, skipping `TYPE_CHECKING` imports), `-k` pre-filtering, fast skipping of statically guaranteed `-m "not <marker>"` parametrized deselections, and high-cardinality split fan-out capping (#180, #186, #187, #190, #192, #194, #235, #236, #237).
+- Added slow parametrized node splitting and fingerprinting while skipping cache writes for fast high-cardinality parametrized tests (#195).
+- Eliminated redundant split clones/reads, reduced glob matching to O(n*m), and preserved the changed-graph cache across discovery runs (#222, #223, #226, #228, #229).
+
+### Changed
+- Updated CI/release automation so pushes to `main` with a new untagged version automatically create the `vX.Y.Z` tag, publish the GitHub Release, and publish to PyPI; refreshed v0.3.0 benchmark numbers and README GIF (#63, #65, #168).
+- Documented dynamic LPT order-dependence caveats, `--static`, and `--pool` in `docs/cli.md` (#184, #185).
+
+### Fixed
+- Hardened standby pool daemon lifecycle and `worker_script.py` collection/streaming, synced Win32 standard handles after `dup2`, and retired errored dynamic workers instead of reusing broken sessions (#198, #199, #200, #201, #202, #203, #204, #205, #214, #238).
+- Preserved complete parametrized test sets across split shards and drift, retained timings from exit-1 shards without fail-fast, recorded fingerprinted timings for config `addopts` filters, attributed collinear import costs symmetrically, and excluded local test packages from import-cost attribution (#170, #179, #181, #190, #193).
+- Hardened CLI flag parsing, coverage/stream cleanup, static shard collection ordering, transitive GUI/Tkinter/`pytest-qt` detection, `--changed` directory-ignore/`conftest.py` guards, and planner/cache/discovery/lexer edge cases (#171, #176, #178, #206, #207, #208, #209, #210, #211, #212, #216, #217, #218, #219, #220, #221, #224, #227).
+- Fixed real-repo benchmark dependency setup, non-UTF-8 output and POSIX process-tree handling, cache key counting, and missing `pytest-cov` guards in E2E tests (#191, #197, #213, #215).
+
+### Security
+- No security vulnerabilities fixed in this release.
+
 ## [0.3.0] - 2026-12-23
 
 ### Added
@@ -193,7 +221,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Security
 - Initial release; no security vulnerabilities fixed in this release.
 
-[Unreleased]: https://github.com/xKony/fast-pytest/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/xKony/fast-pytest/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/xKony/fast-pytest/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/xKony/fast-pytest/compare/v0.2.6...v0.3.0
 [0.2.6]: https://github.com/xKony/fast-pytest/compare/v0.2.5...v0.2.6
 [0.2.5]: https://github.com/xKony/fast-pytest/compare/v0.2.4...v0.2.5

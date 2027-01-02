@@ -2,30 +2,109 @@
   "repos": [
     {
       "repo": "pallets/flask",
-      "jobs": 4
+      "profile": "small-fast",
+      "jobs": 4,
+      "notes": "Small, fast suite (22 files, ~494 tests, minimal plugins); locally verified"
     },
     {
       "repo": "pallets/click",
-      "jobs": 4
+      "profile": "medium-large-fast-subtests",
+      "jobs": 4,
+      "notes": "Heavily parametrized fast suite with pytest 9 subtests (43 files, ~2,707 tests); locally verified"
     },
     {
       "repo": "Textualize/rich",
+      "profile": "many-files-balanced",
       "jobs": 4,
-      "changed_file": "rich/bar.py"
+      "changed_file": "rich/bar.py",
+      "notes": "Many small files with pytest-cov plugin (63 files, ~1,007 tests); locally verified"
     },
     {
       "repo": "encode/starlette",
+      "profile": "slow-async-plugins",
       "jobs": 4,
       "high_jobs": 8,
-      "changed_file": "starlette/schemas.py"
+      "changed_file": "starlette/schemas.py",
+      "notes": "Slower async suite with anyio and pytest-codspeed plugins (31 files, ~1,449 tests); locally verified"
     },
     {
       "repo": "encode/httpx",
+      "profile": "serial-patterns-network",
       "jobs": 4,
+      "extras": [
+        "brotli",
+        "cli",
+        "http2",
+        "socks",
+        "zstd"
+      ],
+      "pip_packages": [
+        "chardet",
+        "cryptography",
+        "trio",
+        "trustme",
+        "uvicorn"
+      ],
       "serial_patterns": [
         "tests/client/*",
         "tests/test_timeouts.py"
-      ]
+      ],
+      "notes": "Exercises --serial-pattern lane splitting alongside parallel test files; explicit extras + test deps from root requirements.txt (skips docs/lint tooling)"
+    },
+    {
+      "repo": "pallets/werkzeug",
+      "profile": "fixture-heavy-http",
+      "jobs": 4,
+      "notes": "WSGI/HTTP server fixtures; PEP 735 [dependency-groups].tests (run --dry-run-only first)"
+    },
+    {
+      "repo": "python-attrs/attrs",
+      "profile": "plugin-heavy-hypothesis",
+      "jobs": 4,
+      "notes": "Property-based testing with hypothesis and pytest-xdist in [dependency-groups].tests (run --dry-run-only first)"
+    },
+    {
+      "repo": "tox-dev/tox",
+      "profile": "fixture-and-plugin-heavy-subprocess",
+      "jobs": 4,
+      "high_jobs": 8,
+      "timeout": 900,
+      "extras": [
+        "testing",
+        "completion"
+      ],
+      "notes": "Heavy tmp_path/virtualenv/subprocess fixtures with pytest-mock, devpi-process, and argcomplete (run --dry-run-only first)"
+    },
+    {
+      "repo": "encode/uvicorn",
+      "profile": "async-plugin-mock-tls",
+      "jobs": 4,
+      "dependency_groups": [
+        "dev"
+      ],
+      "notes": "Async server suite with pytest-mock, pytest-codspeed, trustme, and cryptography (run --dry-run-only first)"
+    },
+    {
+      "repo": "pydantic/pydantic",
+      "profile": "large-plugin-heavy",
+      "jobs": 4,
+      "high_jobs": 8,
+      "timeout": 900,
+      "dependency_groups": [
+        "dev"
+      ],
+      "notes": "Large suite with pytest-mock, pytest-pretty, pytest-examples, pytest-benchmark, pytest-codspeed, pytest-run-parallel, and time-machine (run --dry-run-only first)"
+    },
+    {
+      "repo": "pytest-dev/pytest",
+      "profile": "large-fixture-heavy-markers",
+      "jobs": 4,
+      "high_jobs": 8,
+      "timeout": 900,
+      "extras": [
+        "dev"
+      ],
+      "notes": "Large self-hosting suite with pytester fixtures, hypothesis, pytest-xdist, and markers (run --dry-run-only first)"
     }
   ]
 }

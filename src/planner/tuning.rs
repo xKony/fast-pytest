@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 
 use crate::cache::{
-    cached_base_collection, cached_import_costs, cached_startup_overhead, cached_worker_startup,
-    TimingCache,
+    cached_base_collection, cached_import_costs, cached_median_file_collect_secs,
+    cached_startup_overhead, cached_worker_startup, TimingCache,
 };
 use crate::discovery::TestFile;
 
@@ -11,8 +12,8 @@ use super::intern::{
 };
 use super::packing::{score_work_units_interned, PackScratch};
 use super::{
-    estimate_file_duration, split_cutoff_secs, verified_split_candidate, FileProfile, JobsSource,
-    SplitCandidate, SplitOptions, WorkerSelection,
+    estimate_file_duration_with_collect, split_cutoff_secs, verified_split_candidate, FileProfile,
+    JobsSource, SplitCandidate, SplitOptions, WorkerSelection,
 };
 
 /// Fallback per-worker startup overhead (seconds) when the cache does not yet record
@@ -20,10 +21,39 @@ use super::{
 pub(super) const DEFAULT_WINDOWS_STARTUP_SECS: f64 = 0.60;
 const DEFAULT_UNIX_STARTUP_SECS: f64 = 0.35;
 
-/// Additional fractional startup/contention cost per extra concurrent worker.
-/// Windows process spawning and AV/import-lock contention is heavier than Unix.
-const WINDOWS_CONTENTION_FACTOR: f64 = 0.35;
-const UNIX_CONTENTION_FACTOR: f64 = 0.20;
+/// Additional fractional startup/contention cost per extra concurrent worker up to
+/// physical core saturation. Python workers spawn concurrently across cores, so marginal
+/// per-worker spawn contention is modest until logical SMT threads begin contending (#237).
+const WINDOWS_CONTENTION_FACTOR: f64 = 0.14;
+const UNIX_CONTENTION_FACTOR: f64 = 0.08;
+
+/// Fractional disk/import-lock contention applied to duplicated third-party library
+/// imports across concurrent workers (distinct from `max_projected`, which already
+/// includes each worker's own cold import time).
+const WINDOWS_IMPORT_CONTENTION_FACTOR: f64 = 0.08;
+const UNIX_IMPORT_CONTENTION_FACTOR: f64 = 0.05;
+
+/// Multiplier applied to marginal worker spawn contention beyond the estimated physical
+/// core count (`core_cap / 2` on 8+ logical-core hosts), modeling SMT/hyperthread
+/// oversubscription observed empirically at `p > physical_cores`.
+const SMT_CONTENTION_MULTIPLIER: f64 = 1.5;
+
+/// Estimate the physical-core inflection point from logical core count.
+fn physical_core_threshold(core_cap: usize) -> usize {
+    if core_cap >= 8 {
+        core_cap.div_ceil(2)
+    } else {
+        core_cap.max(1)
+    }
+}
+
+/// Effective marginal worker count above 1 for spawn contention, weighting workers
+/// beyond `phys_threshold` by [`SMT_CONTENTION_MULTIPLIER`].
+fn effective_contention_workers(workers: usize, phys_threshold: usize) -> f64 {
+    let extra_phys = workers.min(phys_threshold).saturating_sub(1) as f64;
+    let extra_smt = workers.saturating_sub(phys_threshold) as f64;
+    extra_phys + extra_smt * SMT_CONTENTION_MULTIPLIER
+}
 
 /// Minimum percentage of non-ubiquitous imports with cached costs required to enable
 /// the per-library import-cost auto-tuning model.
@@ -48,10 +78,19 @@ fn default_worker_startup(is_windows: bool) -> f64 {
     }
 }
 
-/// Legacy cold-cache heuristic when no timing cache is available yet.
+/// Cold-cache fallback worker count when not enough cached timings are available.
+///
+/// Unix caps at `8`. Windows keeps `4` workers through 9 logical cores and scales as
+/// `available_cores / 2` (capped at `8`) on 10+ core hosts so high-core machines gain
+/// parallelism while keeping at least 2 threads per worker under `ThreadsPerWorker::Auto`
+/// (avoiding ML/OpenMP starvation observed at 1 thread/worker on 12-core Windows).
 pub(super) fn cold_default_jobs(available_cores: usize, is_windows: bool) -> usize {
-    let cap = if is_windows { 4 } else { 8 };
-    available_cores.max(1).min(cap)
+    let cores = available_cores.max(1);
+    if is_windows {
+        (cores / 2).clamp(4, 8).min(cores)
+    } else {
+        cores.min(8)
+    }
 }
 
 /// Choose the target parallel worker count `P`.
@@ -97,6 +136,7 @@ pub(super) fn choose_worker_count_with_split(
         available_cores,
         is_windows,
         split_opts,
+        None,
     )
     .0
 }
@@ -108,6 +148,7 @@ pub(super) fn choose_worker_count_internal<'a>(
     available_cores: usize,
     is_windows: bool,
     split_opts: SplitOptions,
+    root: Option<&Path>,
 ) -> (
     WorkerSelection,
     Option<HashMap<&'a str, Option<SplitCandidate<'a>>>>,
@@ -120,9 +161,11 @@ pub(super) fn choose_worker_count_internal<'a>(
         is_windows,
         split_opts,
         SearchMode::CoarseToFine,
+        root,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn choose_worker_count_internal_with_mode<'a>(
     tests: &'a [TestFile],
     cache: &'a TimingCache,
@@ -131,6 +174,7 @@ pub(super) fn choose_worker_count_internal_with_mode<'a>(
     is_windows: bool,
     split_opts: SplitOptions,
     search_mode: SearchMode,
+    root: Option<&Path>,
 ) -> (
     WorkerSelection,
     Option<HashMap<&'a str, Option<SplitCandidate<'a>>>>,
@@ -189,7 +233,7 @@ pub(super) fn choose_worker_count_internal_with_mode<'a>(
 
     let core_cap = available_cores.max(1);
     let (total_est, unsplit_t_max, max_work_units, profiles, precomputed_splits) =
-        collect_file_profiles(&parallel_tests, cache, core_cap, split_opts);
+        collect_file_profiles(&parallel_tests, cache, core_cap, split_opts, root);
 
     let (worker_startup, collection_overhead) = resolve_overhead_model(cache, is_windows);
     let contention = if is_windows {
@@ -197,10 +241,19 @@ pub(super) fn choose_worker_count_internal_with_mode<'a>(
     } else {
         UNIX_CONTENTION_FACTOR
     };
+    let import_contention_factor = if is_windows {
+        WINDOWS_IMPORT_CONTENTION_FACTOR
+    } else {
+        UNIX_IMPORT_CONTENTION_FACTOR
+    };
+    let phys_threshold = physical_core_threshold(core_cap);
 
     let import_costs = cached_import_costs(cache);
+    let excluded_libs = root
+        .map(|r| crate::discovery::detect_local_test_packages(r, tests))
+        .unwrap_or_default();
     let (use_import_cost_model, unique_import_secs) =
-        import_cost_model_inputs(&parallel_tests, &import_costs);
+        import_cost_model_inputs(&parallel_tests, &import_costs, &excluded_libs);
     let max_workers = core_cap.min(max_work_units.max(1));
 
     let (best_p, best_time, best_collection_secs, startup_overhead_secs) = if use_import_cost_model
@@ -228,6 +281,8 @@ pub(super) fn choose_worker_count_internal_with_mode<'a>(
                 base_collection,
                 spawn_base,
                 contention,
+                import_contention_factor,
+                phys_threshold,
             },
             max_workers,
             max_work_units,
@@ -241,6 +296,7 @@ pub(super) fn choose_worker_count_internal_with_mode<'a>(
             worker_startup,
             collection_overhead,
             contention,
+            phys_threshold,
         };
         let p1_time = predicted_wall_time(1, total_est, unsplit_t_max, overhead);
         let (best_p, best_time) = tune_with_constant_overhead(
@@ -280,13 +336,15 @@ fn collect_file_profiles<'a>(
     cache: &'a TimingCache,
     core_cap: usize,
     split_opts: SplitOptions,
+    root: Option<&Path>,
 ) -> CollectedProfiles<'a> {
     let mut total_est = 0.0_f64;
     let mut unsplit_t_max = 0.0_f64;
+    let fallback_collect_secs = cached_median_file_collect_secs(cache);
     let file_ests: Vec<f64> = parallel_tests
         .iter()
         .map(|test| {
-            let est = estimate_file_duration(test, cache);
+            let est = estimate_file_duration_with_collect(test, cache, fallback_collect_secs);
             total_est += est;
             unsplit_t_max = unsplit_t_max.max(est);
             est
@@ -301,13 +359,13 @@ fn collect_file_profiles<'a>(
         .zip(file_ests)
         .map(|(&test, est)| {
             let split = if split_opts.enabled && est > min_cutoff {
-                let candidate = verified_split_candidate(test, est, cache);
+                let candidate = verified_split_candidate(test, est, cache, root);
                 precomputed_splits.insert(test.key.as_str(), candidate.clone());
                 candidate
             } else {
                 None
             };
-            max_work_units += split.as_ref().map_or(1, |s| s.nodes.len());
+            max_work_units += split.as_ref().map_or(1, |s| s.units.len());
             FileProfile { est, split }
         })
         .collect();
@@ -324,10 +382,14 @@ fn collect_file_profiles<'a>(
 fn import_cost_model_inputs(
     parallel_tests: &[&TestFile],
     import_costs: &BTreeMap<String, f64>,
+    excluded_libs: &std::collections::BTreeSet<String>,
 ) -> (bool, f64) {
     let mut import_doc_freq: BTreeMap<&str, usize> = BTreeMap::new();
     for t in parallel_tests {
         for imp in &t.affinity_imports {
+            if excluded_libs.contains(imp.as_str()) {
+                continue;
+            }
             *import_doc_freq.entry(imp.as_str()).or_insert(0) += 1;
         }
     }
@@ -369,6 +431,8 @@ struct ImportCostEvaluator<'a> {
     base_collection: f64,
     spawn_base: f64,
     contention: f64,
+    import_contention_factor: f64,
+    phys_threshold: usize,
 }
 
 impl<'a> ImportCostEvaluator<'a> {
@@ -376,27 +440,40 @@ impl<'a> ImportCostEvaluator<'a> {
         &self,
         p: usize,
         units_p: &mut Vec<InternedUnit<'a>>,
-        last_split_count: &mut usize,
+        last_split_sig: &mut Option<Vec<(usize, usize)>>,
         scratch: &mut PackScratch,
     ) -> Option<(f64, f64)> {
         let cutoff = split_cutoff_secs(self.total_est, p, self.split_threshold);
-        // `cutoff` decreases monotonically with `p`, so the set of split files only grows
-        // and `split_count` uniquely identifies when `units_p` must be rebuilt and re-sorted.
-        let split_count = self
+        // Split membership depends on `cutoff` AND chunk coalescing depends on
+        // `split_chunk_cap(units.len(), p)`, so key the cached `units_p` on the exact
+        // `(profile_idx, max_chunks)` signature for `p` (#206).
+        let split_sig: Vec<(usize, usize)> = self
             .splittable_indices
             .iter()
-            .filter(|&&idx| self.profiles[idx].est > cutoff)
-            .count();
-        if split_count != *last_split_count {
+            .filter_map(|&idx| {
+                let profile = &self.profiles[idx];
+                let split = profile.split.as_ref()?;
+                (profile.est > cutoff)
+                    .then_some((idx, super::split_chunk_cap(split.units.len(), p)))
+            })
+            .collect();
+        if last_split_sig.as_deref() != Some(split_sig.as_slice()) {
             units_p.clear();
             for (idx, profile) in self.profiles.iter().enumerate() {
                 let base = self.base_units[idx];
                 if let Some(ref split) = profile.split {
                     if profile.est > cutoff {
-                        for &(node_id, node_secs) in &split.nodes {
+                        let Some((_, coalesced_units)) =
+                            super::split_for_workers_units(split, p, profile.est)
+                        else {
+                            units_p.push(base);
+                            continue;
+                        };
+                        for unit in coalesced_units.iter() {
                             units_p.push(InternedUnit {
-                                target: node_id,
-                                estimated_secs: node_secs.max(0.01),
+                                target: unit.target,
+                                extra_targets: &[],
+                                estimated_secs: unit.estimated_secs,
                                 ..base
                             });
                         }
@@ -406,15 +483,16 @@ impl<'a> ImportCostEvaluator<'a> {
                 units_p.push(base);
             }
             sort_interned_units_lpt(units_p);
-            *last_split_count = split_count;
+            *last_split_sig = Some(split_sig);
         }
         if units_p.len() < p {
             return None;
         }
         let summary = score_work_units_interned(self.ctx, units_p, p, scratch);
         let dup_import_secs = (summary.total_bucket_imports - self.unique_import_secs).max(0.0);
-        let spawn_cost = self.spawn_base * (1.0 + self.contention * (p - 1) as f64);
-        let import_contention = dup_import_secs * self.contention;
+        let eff_extra = effective_contention_workers(p, self.phys_threshold);
+        let spawn_cost = self.spawn_base * (1.0 + self.contention * eff_extra);
+        let import_contention = dup_import_secs * self.import_contention_factor;
         let pred = summary.max_projected + self.base_collection + spawn_cost + import_contention;
         Some((
             pred,
@@ -515,7 +593,7 @@ fn tune_with_import_cost_model(
         false,
     );
     let mut units_p: Vec<InternedUnit<'_>> = Vec::with_capacity(max_work_units);
-    let mut last_split_count = usize::MAX;
+    let mut last_split_sig: Option<Vec<(usize, usize)>> = None;
 
     // Coarse-to-fine candidate worker search: for large core counts evaluating every
     // `p` in `2..=max_workers` is O(U * P^2 * I). Start with the mathematical
@@ -530,8 +608,7 @@ fn tune_with_import_cost_model(
     );
     let mut evaluated: BTreeMap<usize, (f64, f64)> = BTreeMap::new();
     for &p in &coarse_candidates {
-        if let Some(result) =
-            evaluator.evaluate(p, &mut units_p, &mut last_split_count, &mut scratch)
+        if let Some(result) = evaluator.evaluate(p, &mut units_p, &mut last_split_sig, &mut scratch)
         {
             evaluated.insert(p, result);
         }
@@ -570,7 +647,7 @@ fn tune_with_import_cost_model(
                 continue;
             }
             if let Some(result) =
-                evaluator.evaluate(p, &mut units_p, &mut last_split_count, &mut scratch)
+                evaluator.evaluate(p, &mut units_p, &mut last_split_sig, &mut scratch)
             {
                 evaluated.insert(p, result);
             }
@@ -593,6 +670,7 @@ struct OverheadModel {
     worker_startup: f64,
     collection_overhead: f64,
     contention: f64,
+    phys_threshold: usize,
 }
 
 fn tune_with_constant_overhead(
@@ -613,8 +691,15 @@ fn tune_with_constant_overhead(
         for profile in profiles {
             if let Some(ref split) = profile.split {
                 if profile.est > cutoff {
-                    t_max_p = t_max_p.max(split.slowest_node);
-                    work_units_p += split.nodes.len();
+                    if let Some((slowest_node, coalesced_units)) =
+                        super::split_for_workers_units(split, p, profile.est)
+                    {
+                        t_max_p = t_max_p.max(slowest_node);
+                        work_units_p += coalesced_units.len();
+                    } else {
+                        t_max_p = t_max_p.max(profile.est);
+                        work_units_p += 1;
+                    }
                     continue;
                 }
             }
@@ -658,7 +743,8 @@ pub(super) fn resolve_overhead_model(cache: &TimingCache, is_windows: bool) -> (
 
 fn predicted_wall_time(workers: usize, total_est: f64, t_max: f64, overhead: OverheadModel) -> f64 {
     let parallel_work = t_max.max(total_est / workers as f64);
-    let startup_cost = overhead.worker_startup * (1.0 + overhead.contention * (workers - 1) as f64);
+    let eff_extra = effective_contention_workers(workers, overhead.phys_threshold);
+    let startup_cost = overhead.worker_startup * (1.0 + overhead.contention * eff_extra);
     parallel_work + startup_cost + overhead.collection_overhead
 }
 
@@ -679,6 +765,7 @@ pub(super) fn predicted_wall_time_parts(
             worker_startup,
             collection_overhead,
             contention: contention_factor,
+            phys_threshold: workers.max(1),
         },
     )
 }

@@ -1,21 +1,24 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use crate::cache::{parse_junit_durations, target_file_key, CollectionSample};
+use crate::discovery::available_cores;
+use crate::json::push_json_string;
 use crate::process::{append_output, run_child_cancellable};
 use crate::progress::LiveCounts;
 use crate::reports::{parse_pytest_summary_counts, TestCounts};
 use crate::worker::{
-    apply_explicit_files_env, parse_timing_payload_json, record_filtered_durations,
+    apply_explicit_files_env, apply_thread_pool_caps, extract_clean_file_collect_durations,
+    parse_timing_payload_json, record_filtered_durations,
 };
 
 use super::{
-    config_has_user_junitxml, config_has_user_junitxml_with_extra, RunContext, RunOutcome,
-    ShardResult,
+    config_has_user_junitxml, config_has_user_junitxml_with_extra, exit_code_has_complete_timings,
+    RunContext, RunOutcome, ShardResult,
 };
 
 /// Conservative command-line length budget so invocations stay safely below Windows'
@@ -75,45 +78,31 @@ pub(super) fn run_shard_process(
     } else {
         (config.record_timings || config.junit_output.is_some()) && !has_user_junit
     };
-    let summary_base_path = ctx.temp_dir.join(format!("summary-{shard_id}.json"));
 
-    let base_len = if let Some(plugin) = static_plugin {
-        plugin.python_cmd.program.as_os_str().len()
-            + plugin
-                .python_cmd
-                .prefix_args
-                .iter()
-                .map(|a| a.len() + 3)
-                .sum::<usize>()
-            + plugin.script_path.as_os_str().len()
-            + 3
-            + 12 // "--oneshot"
-            + summary_base_path.as_os_str().len()
-            + 16 // room for "-chunk-N"
-            + if config.record_timings { 0 } else { 15 } // "--no-timings"
-            + 5 // "--"
-            + plugin
-                .python_cmd
-                .extra_pytest_args
-                .iter()
-                .map(|a| a.len() + 3)
-                .sum::<usize>()
+    let chunks = if static_plugin.is_some() {
+        // Static `--oneshot` workers read targets from a JSON `--args-file`, avoiding
+        // MAX_CMDLINE_LEN chunking so every shard runs in a single Python/pytest process (#196).
+        if files.is_empty() {
+            Vec::new()
+        } else {
+            vec![files]
+        }
     } else {
-        config.pytest_cmd.program.as_os_str().len()
+        let base_len = config.pytest_cmd.program.as_os_str().len()
             + config
                 .pytest_cmd
                 .args
                 .iter()
                 .map(|a| a.len() + 3)
                 .sum::<usize>()
-    } + config.extra_args.iter().map(|a| a.len() + 3).sum::<usize>()
-        + if inject_junit {
-            junit_path.as_os_str().len() + 24
-        } else {
-            0
-        };
-
-    let chunks = chunk_for_cmdline(files, base_len, ctx.max_cmdline_len, String::len);
+            + config.extra_args.iter().map(|a| a.len() + 3).sum::<usize>()
+            + if inject_junit {
+                junit_path.as_os_str().len() + 24
+            } else {
+                0
+            };
+        chunk_for_cmdline(files, base_len, ctx.max_cmdline_len, String::len)
+    };
     let multi_chunk = chunks.len() > 1;
 
     let start = Instant::now();
@@ -122,12 +111,17 @@ pub(super) fn run_shard_process(
     let mut combined_stderr = String::new();
     let mut total_counts = TestCounts::default();
     let mut file_durations = BTreeMap::new();
+    let mut file_collect_durations = BTreeMap::new();
     let mut test_durations = BTreeMap::new();
+    let mut param_durations = BTreeMap::new();
+    let mut invalidated_param_bases = BTreeSet::new();
     let mut startup_overheads = Vec::new();
     let mut collection_samples = Vec::new();
     let mut junit_xmls = Vec::new();
     let mut coverage_files = Vec::new();
     let mut aborted = false;
+    let mut has_collection_error = false;
+    let mut has_incomplete_chunk = false;
 
     for (chunk_idx, chunk_files) in chunks.into_iter().enumerate() {
         if ctx.cancel.load(Ordering::SeqCst) {
@@ -147,32 +141,76 @@ pub(super) fn run_shard_process(
         } else {
             junit_path.to_path_buf()
         };
-        let chunk_summary_path = static_plugin.map(|_| {
-            if multi_chunk {
-                ctx.temp_dir
-                    .join(format!("summary-{shard_id}-chunk-{chunk_idx}.json"))
-            } else {
-                summary_base_path.clone()
-            }
+        static MARKER_SEQ: AtomicU64 = AtomicU64::new(0);
+        let summary_marker = static_plugin.map(|_| {
+            let seq = MARKER_SEQ.fetch_add(1, Ordering::Relaxed);
+            format!("__FP_SUMMARY_{}_{seq}_{shard_id}__:", std::process::id())
         });
 
+        let mut args_file_path: Option<std::path::PathBuf> = None;
         let (mut cmd, spawn_program) =
-            if let (Some(plugin), Some(ref summary_path)) = (static_plugin, &chunk_summary_path) {
+            if let (Some(plugin), Some(ref marker)) = (static_plugin, &summary_marker) {
+                let mut pytest_args = Vec::with_capacity(
+                    plugin.python_cmd.extra_pytest_args.len()
+                        + config.extra_args.len()
+                        + chunk_files.len()
+                        + usize::from(inject_junit),
+                );
+                pytest_args.extend(plugin.python_cmd.extra_pytest_args.iter().cloned());
+                if inject_junit {
+                    pytest_args.push(format!("--junitxml={}", chunk_junit_path.display()));
+                }
+                pytest_args.extend(config.extra_args.iter().cloned());
+                pytest_args.extend(chunk_files.iter().cloned());
+
+                let direct_cmdline_len = plugin.python_cmd.program.as_os_str().len()
+                    + plugin
+                        .python_cmd
+                        .prefix_args
+                        .iter()
+                        .map(|a| a.len() + 3)
+                        .sum::<usize>()
+                    + plugin.worker_script.approx_cmdline_len()
+                    + marker.len()
+                    + 40
+                    + pytest_args.iter().map(|a| a.len() + 3).sum::<usize>();
+
                 let mut cmd = Command::new(&plugin.python_cmd.program);
                 cmd.args(&plugin.python_cmd.prefix_args);
-                cmd.arg(plugin.script_path);
-                cmd.arg("--oneshot");
-                cmd.arg(summary_path);
+                plugin.worker_script.apply_to_command(&mut cmd);
+                cmd.arg("--oneshot-marker");
+                cmd.arg(marker);
                 if !config.record_timings {
                     cmd.arg("--no-timings");
                 }
-                cmd.arg("--");
-                cmd.args(&plugin.python_cmd.extra_pytest_args);
+                if direct_cmdline_len <= ctx.max_cmdline_len {
+                    // Pass pytest args directly on argv to avoid writing/reading/deleting
+                    // a temp args JSON file per shard (#236).
+                    cmd.arg("--");
+                    cmd.args(&pytest_args);
+                } else {
+                    // Fall back to `--args-file` when target lists exceed MAX_CMDLINE_LEN (#196).
+                    let args_path = ctx
+                        .temp_dir
+                        .join(format!("args-{shard_id}-{chunk_idx}.json"));
+                    write_args_file(&args_path, &pytest_args)?;
+                    cmd.arg("--args-file");
+                    cmd.arg(&args_path);
+                    args_file_path = Some(args_path);
+                }
                 apply_explicit_files_env(&mut cmd, &config.explicit_files);
+                if let Some(guards_path) = ctx.param_guards_path {
+                    cmd.env("FAST_PYTEST_PARAM_GUARDS", guards_path);
+                }
                 (cmd, plugin.python_cmd.program.as_path())
             } else {
                 let mut cmd = Command::new(&config.pytest_cmd.program);
                 cmd.args(&config.pytest_cmd.args);
+                if inject_junit {
+                    cmd.arg(format!("--junitxml={}", chunk_junit_path.display()));
+                }
+                cmd.args(&config.extra_args);
+                cmd.args(chunk_files);
                 (cmd, config.pytest_cmd.program.as_path())
             };
 
@@ -180,24 +218,23 @@ pub(super) fn run_shard_process(
         cmd.env("PYTEST_SHARD_ID", shard_id);
         cmd.env("PYTEST_SHARD_COUNT", shard_count.to_string());
         cmd.env("PYTHONUTF8", "1");
+        apply_thread_pool_caps(
+            &mut cmd,
+            shard_count,
+            available_cores(),
+            config.threads_per_worker,
+        );
         if let Some(addopts) = &config.pytest_addopts_env {
             cmd.env("PYTEST_ADDOPTS", addopts);
         }
 
-        if config.coverage.is_some() {
-            let cov_file = ctx
-                .temp_dir
-                .join(format!("coverage-{shard_id}-{chunk_idx}"));
-            cmd.env("COVERAGE_FILE", &cov_file);
-            coverage_files.push(cov_file);
+        let chunk_cov_file = config.coverage.as_ref().map(|_| {
+            ctx.temp_dir
+                .join(format!("coverage-{shard_id}-{chunk_idx}"))
+        });
+        if let Some(ref cov_file) = chunk_cov_file {
+            cmd.env("COVERAGE_FILE", cov_file);
         }
-
-        if inject_junit {
-            cmd.arg(format!("--junitxml={}", chunk_junit_path.display()));
-        }
-
-        cmd.args(&config.extra_args);
-        cmd.args(chunk_files);
 
         if let Some(p) = ctx.progress {
             let task_label = match chunk_files {
@@ -209,29 +246,42 @@ pub(super) fn run_shard_process(
         }
 
         let chunk_start = Instant::now();
-        let Some((status, stdout_bytes, stderr_bytes)) =
-            run_child_cancellable(&mut cmd, &label, spawn_program, ctx.cancel, ctx.abort)?
-        else {
+        let child_res =
+            run_child_cancellable(&mut cmd, &label, spawn_program, ctx.cancel, ctx.abort);
+        if let Some(ref args_path) = args_file_path {
+            let _ = fs::remove_file(args_path);
+        }
+        let Some((status, stdout_bytes, stderr_bytes)) = child_res? else {
             aborted = true;
             break;
         };
+        if let Some(cov_file) = chunk_cov_file {
+            coverage_files.push(cov_file);
+        }
         let chunk_elapsed = chunk_start.elapsed().as_secs_f64();
 
-        let chunk_outcome = RunOutcome::from_pytest_exit(status.code().unwrap_or(1));
+        let exit_code = status.code().unwrap_or(1);
+        let chunk_outcome = RunOutcome::from_pytest_exit(exit_code);
+        let chunk_collection_error = exit_code == 2;
+        if chunk_collection_error {
+            has_collection_error = true;
+        }
+        let chunk_complete = exit_code_has_complete_timings(exit_code, config.fail_fast);
+        if !chunk_complete {
+            has_incomplete_chunk = true;
+        }
         outcomes.push(chunk_outcome);
 
-        let chunk_stdout = String::from_utf8_lossy(&stdout_bytes);
-        append_output(&mut combined_stdout, &chunk_stdout);
+        let raw_chunk_stdout = String::from_utf8_lossy(&stdout_bytes);
+        let (chunk_stdout, timing_payload) = match summary_marker.as_deref() {
+            Some(marker) => split_marked_timing_payload(&raw_chunk_stdout, marker),
+            None => (raw_chunk_stdout.as_ref(), None),
+        };
+        append_output(&mut combined_stdout, chunk_stdout);
         append_output(
             &mut combined_stderr,
             &String::from_utf8_lossy(&stderr_bytes),
         );
-
-        let timing_payload = chunk_summary_path.as_deref().and_then(|summary_path| {
-            let text = fs::read_to_string(summary_path).ok()?;
-            let _ = fs::remove_file(summary_path);
-            parse_timing_payload_json(&text)
-        });
 
         let mut used_plugin_timings = false;
         if let Some(payload) = timing_payload {
@@ -239,18 +289,22 @@ pub(super) fn run_shard_process(
             if let Some(counts) = payload.counts {
                 total_counts.merge(&counts);
             } else {
-                total_counts.merge(&parse_pytest_summary_counts(&chunk_stdout));
+                total_counts.merge(&parse_pytest_summary_counts(chunk_stdout));
             }
             used_plugin_timings = true;
-            if config.record_timings && chunk_outcome == RunOutcome::Passed {
+            invalidated_param_bases.extend(payload.invalidated_param_bases);
+            if config.record_timings && chunk_complete && chunk_outcome != RunOutcome::NoTests {
                 let mut chunk_files_dur = BTreeMap::new();
                 let mut chunk_tests_dur = BTreeMap::new();
+                let mut chunk_params_dur = BTreeMap::new();
                 record_filtered_durations(
                     chunk_files,
                     payload.file_durations,
                     payload.test_durations,
+                    payload.param_durations,
                     &mut chunk_files_dur,
                     &mut chunk_tests_dur,
+                    &mut chunk_params_dur,
                 );
                 if !chunk_files_dur.is_empty() {
                     let testcase_sum: f64 = chunk_files_dur.values().sum();
@@ -260,6 +314,9 @@ pub(super) fn run_shard_process(
                     }
                     for (k, v) in chunk_tests_dur {
                         *test_durations.entry(k).or_insert(0.0) += v;
+                    }
+                    for (k, v) in chunk_params_dur {
+                        *param_durations.entry(k).or_insert(0.0) += v;
                     }
                 }
                 if has_plugin_counts {
@@ -289,22 +346,31 @@ pub(super) fn run_shard_process(
                         })
                     };
                     if let Some(imports) = chunk_imports {
+                        let adjusted_collect_secs = extract_clean_file_collect_durations(
+                            chunk_files,
+                            &payload.mod_collect_durations,
+                            ctx.affinity_by_file,
+                            None,
+                            payload.collection_secs,
+                            &mut file_collect_durations,
+                        );
                         collection_samples.push(CollectionSample {
                             imports,
-                            secs: payload.collection_secs,
+                            secs: adjusted_collect_secs,
                         });
                     }
                 }
             }
         } else {
-            total_counts.merge(&parse_pytest_summary_counts(&chunk_stdout));
+            total_counts.merge(&parse_pytest_summary_counts(chunk_stdout));
         }
 
         if inject_junit {
             if let Ok(xml) = fs::read_to_string(&chunk_junit_path) {
                 if !used_plugin_timings
                     && config.record_timings
-                    && chunk_outcome == RunOutcome::Passed
+                    && chunk_complete
+                    && chunk_outcome != RunOutcome::NoTests
                 {
                     let parsed = parse_junit_durations(&xml, chunk_files);
                     if !parsed.file_durations.is_empty() {
@@ -324,7 +390,12 @@ pub(super) fn run_shard_process(
             }
         }
 
-        if config.fail_fast && chunk_outcome == RunOutcome::Failed {
+        if super::should_abort_for_outcome(
+            chunk_outcome,
+            chunk_collection_error,
+            config.fail_fast,
+            config.continue_on_collection_errors,
+        ) {
             ctx.abort.store(true, Ordering::SeqCst);
             break;
         }
@@ -340,9 +411,12 @@ pub(super) fn run_shard_process(
             LiveCounts::from_test_counts(&total_counts),
         );
     }
-    if outcome != RunOutcome::Passed || aborted {
+    let incomplete_timings = aborted || has_incomplete_chunk;
+    if incomplete_timings {
         file_durations.clear();
+        file_collect_durations.clear();
         test_durations.clear();
+        param_durations.clear();
         startup_overheads.clear();
         collection_samples.clear();
     }
@@ -355,14 +429,58 @@ pub(super) fn run_shard_process(
         stderr: combined_stderr,
         counts: total_counts,
         aborted,
+        collection_error: has_collection_error,
+        incomplete_timings,
         file_durations,
+        file_collect_durations,
         test_durations,
+        param_durations,
+        invalidated_param_bases,
         worker_startups: Vec::new(),
         startup_overheads,
         collection_samples,
         junit_xmls,
         coverage_files,
     })
+}
+
+fn split_marked_timing_payload<'a>(
+    stdout: &'a str,
+    marker: &str,
+) -> (&'a str, Option<crate::worker::TimingPayload>) {
+    let Some(idx) = stdout.rfind(marker) else {
+        return (stdout, None);
+    };
+    let after_marker = &stdout[idx + marker.len()..];
+    let payload_line = after_marker
+        .split_once('\n')
+        .map_or(after_marker, |(line, _)| line)
+        .trim();
+    let Some(payload) = parse_timing_payload_json(payload_line) else {
+        return (stdout, None);
+    };
+    // Strip the leading newline inserted right before `marker` by `_run_oneshot`.
+    let clean_end = if idx > 0 && stdout.as_bytes()[idx - 1] == b'\n' {
+        idx - 1
+    } else {
+        idx
+    };
+    (&stdout[..clean_end], Some(payload))
+}
+
+fn write_args_file(path: &Path, args: &[String]) -> Result<(), String> {
+    let mut json = String::from("[");
+    for (i, arg) in args.iter().enumerate() {
+        if arg.contains('\0') {
+            return Err("invalid pytest argument containing NUL byte".to_string());
+        }
+        if i > 0 {
+            json.push(',');
+        }
+        push_json_string(&mut json, arg);
+    }
+    json.push(']');
+    fs::write(path, json).map_err(|e| format!("failed to write shard args file: {e}"))
 }
 
 #[cfg(test)]
@@ -388,5 +506,18 @@ mod tests {
         assert_eq!(chunks.len(), 5);
         assert!(chunks.iter().all(|c| c.len() == 2));
         assert_eq!(chunks.into_iter().flat_map(|c| c.iter()).count(), 10);
+    }
+
+    #[test]
+    fn split_marked_timing_payload_should_extract_json_and_preserve_clean_stdout() {
+        let marker = "__FP_SUMMARY_123_0_0__:";
+        let raw = format!(
+            "tests/test_a.py .\n1 passed in 0.05s\n\n{marker}{{\"c\":{{\"passed\":1,\"failed\":0,\"errors\":0,\"skipped\":0,\"xfailed\":0,\"xpassed\":0,\"deselected\":0,\"rerun\":0,\"subtests_passed\":0}},\"f\":{{\"tests/test_a.py\":0.05}},\"t\":{{}},\"collect\":0.01}}\n"
+        );
+        let (clean, payload) = split_marked_timing_payload(&raw, marker);
+        assert_eq!(clean, "tests/test_a.py .\n1 passed in 0.05s\n");
+        let payload = payload.expect("parsed marked payload");
+        assert_eq!(payload.counts.unwrap().passed, 1);
+        assert!((payload.file_durations["tests/test_a.py"] - 0.05).abs() < 1e-9);
     }
 }

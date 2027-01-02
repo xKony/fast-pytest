@@ -197,6 +197,110 @@ fn find_python_for_path_pytest(pytest_name: &str) -> Option<PathBuf> {
     None
 }
 
+/// Native math, DataFrame, and ML thread-pool environment variables auto-capped when
+/// spawning multiple concurrent pytest workers so libraries defaulting to all cores
+/// (e.g. `n_jobs=-1`, OpenMP, OpenBLAS, MKL, NumExpr, Polars) do not oversubscribe the CPU.
+pub(crate) const NATIVE_THREAD_POOL_VARS: [&str; 6] = [
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "POLARS_MAX_THREADS",
+    "LOKY_MAX_CPU_COUNT",
+];
+
+/// Policy for capping native thread-pool environment variables on worker processes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadsPerWorker {
+    /// Automatically cap unset variables to `max(1, available_cores / concurrent_workers)`
+    /// when more than 1 worker runs concurrently.
+    #[default]
+    Auto,
+    /// Cap unset variables to a fixed positive thread count.
+    Fixed(usize),
+    /// Leave native thread-pool environment variables untouched.
+    Unbounded,
+}
+
+impl ThreadsPerWorker {
+    /// Parse a CLI or config value (`"auto"`, `"off"`, or a positive integer `>= 1`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("auto") {
+            return Some(Self::Auto);
+        }
+        if trimmed.eq_ignore_ascii_case("off") {
+            return Some(Self::Unbounded);
+        }
+        let n = trimmed.parse::<usize>().ok()?;
+        (n >= 1).then_some(Self::Fixed(n))
+    }
+
+    /// Resolve the concrete per-worker thread limit, or `None` if no cap should be applied.
+    pub fn resolve(self, concurrent_workers: usize, available_cores: usize) -> Option<usize> {
+        match self {
+            Self::Auto => {
+                if concurrent_workers > 1 {
+                    Some((available_cores.max(1) / concurrent_workers).max(1))
+                } else {
+                    None
+                }
+            }
+            Self::Fixed(n) => Some(n.max(1)),
+            Self::Unbounded => None,
+        }
+    }
+
+    /// Human-readable description for `--dry-run` and `--verbose`.
+    pub fn describe(self, concurrent_workers: usize, available_cores: usize) -> Option<String> {
+        let limit = self.resolve(concurrent_workers, available_cores)?;
+        let note = match self {
+            Self::Auto => {
+                format!("{limit} per worker (auto: {available_cores} cores / {concurrent_workers} workers)")
+            }
+            Self::Fixed(_) => format!("{limit} per worker (explicit via --threads-per-worker)"),
+            Self::Unbounded => return None,
+        };
+        Some(note)
+    }
+}
+
+pub(crate) fn compute_thread_pool_env_updates(
+    policy: ThreadsPerWorker,
+    concurrent_workers: usize,
+    available_cores: usize,
+    mut is_set: impl FnMut(&str) -> bool,
+) -> Vec<(&'static str, String)> {
+    let Some(limit) = policy.resolve(concurrent_workers, available_cores) else {
+        return Vec::new();
+    };
+    let val = limit.to_string();
+    NATIVE_THREAD_POOL_VARS
+        .into_iter()
+        .filter(|var| !is_set(var))
+        .map(|var| (var, val.clone()))
+        .collect()
+}
+
+/// Apply native thread-pool caps to `cmd` for any variable in [`NATIVE_THREAD_POOL_VARS`]
+/// that is unset or empty in the current process environment.
+pub(crate) fn apply_thread_pool_caps(
+    cmd: &mut Command,
+    concurrent_workers: usize,
+    available_cores: usize,
+    policy: ThreadsPerWorker,
+) {
+    let updates = compute_thread_pool_env_updates(
+        policy,
+        concurrent_workers,
+        available_cores,
+        |var| matches!(env::var_os(var), Some(v) if !v.is_empty()),
+    );
+    for (var, val) in updates {
+        cmd.env(var, val);
+    }
+}
+
 /// Publish explicit CLI file targets to the worker script so it does not filter them
 /// through `pytest_ignore_collect` (#152).
 pub(crate) fn apply_explicit_files_env(cmd: &mut Command, explicit_files: &[String]) {
@@ -370,5 +474,46 @@ mod tests {
         // A venv root (`pyvenv.cfg` present) must not fall back to a stray parent python.exe.
         fs::write(tmp.path().join("pyvenv.cfg"), "").unwrap();
         assert!(resolve_python_worker_cmd(&global_cmd).is_none());
+    }
+
+    #[test]
+    fn threads_per_worker_should_parse_resolve_and_preserve_user_env_vars() {
+        assert_eq!(
+            ThreadsPerWorker::parse("auto"),
+            Some(ThreadsPerWorker::Auto)
+        );
+        assert_eq!(
+            ThreadsPerWorker::parse("OFF"),
+            Some(ThreadsPerWorker::Unbounded)
+        );
+        assert_eq!(
+            ThreadsPerWorker::parse("3"),
+            Some(ThreadsPerWorker::Fixed(3))
+        );
+        assert_eq!(ThreadsPerWorker::parse("0"), None);
+        assert_eq!(ThreadsPerWorker::parse("invalid"), None);
+
+        // Auto leaves single-worker runs uncapped and divides cores across concurrent workers.
+        assert_eq!(ThreadsPerWorker::Auto.resolve(1, 12), None);
+        assert_eq!(ThreadsPerWorker::Auto.resolve(4, 12), Some(3));
+        assert_eq!(ThreadsPerWorker::Auto.resolve(6, 12), Some(2));
+        assert_eq!(ThreadsPerWorker::Auto.resolve(16, 12), Some(1));
+        assert_eq!(ThreadsPerWorker::Fixed(2).resolve(1, 12), Some(2));
+        assert_eq!(ThreadsPerWorker::Unbounded.resolve(8, 12), None);
+
+        let updates = compute_thread_pool_env_updates(ThreadsPerWorker::Auto, 4, 12, |var| {
+            var == "OMP_NUM_THREADS" || var == "POLARS_MAX_THREADS"
+        });
+        let keys: Vec<&str> = updates.iter().map(|(k, _)| *k).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "OPENBLAS_NUM_THREADS",
+                "MKL_NUM_THREADS",
+                "NUMEXPR_NUM_THREADS",
+                "LOKY_MAX_CPU_COUNT",
+            ]
+        );
+        assert!(updates.iter().all(|(_, v)| v == "3"));
     }
 }

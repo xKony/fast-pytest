@@ -6,6 +6,7 @@ mod gui;
 mod imports;
 mod json;
 mod planner;
+mod pool_daemon;
 mod process;
 mod progress;
 mod pytest_config;
@@ -20,15 +21,20 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use cache::{
-    has_partial_run_flags, load_cache, merge_run_timings, save_cache, update_import_costs,
-    update_startup_overhead, update_worker_startup,
+    config_addopts_fingerprint, has_non_cacheable_config_flags, has_partial_run_flags, load_cache,
+    merge_file_collect_timings, merge_param_timings, merge_run_timings, save_cache,
+    set_cache_config_addopts_fp, sync_cache_config_addopts, target_file_key,
+    update_import_costs_excluding, update_startup_overhead, update_worker_startup,
 };
-use changed::{discover_changed_tests, ChangedDiscoveryOptions};
+use changed::{discover_changed_tests_detailed, ChangedDiscoveryOptions};
 use cli::{
     format_plan_details, format_plan_summary, format_scheduler_description, parse_args,
     print_shard_result, resolve_path,
 };
-use discovery::{available_cores, discover_test_files_with_overrides, relative_to_root};
+use discovery::{
+    available_cores, detect_local_test_packages, discover_test_files_with_overrides,
+    extract_simple_k_terms, filter_tests_by_k_terms, relative_to_root, split_node_id_target,
+};
 use gui::{apply_live_display_gui_guard, DisplayEnv};
 use planner::choose_workers_and_build_plan;
 use process::is_cancelled;
@@ -40,8 +46,8 @@ use pytest_config::{
 };
 use reports::{extract_coverage_config_sources, extract_junitxml_sources};
 use runner::{
-    dynamic_plan_fallback, has_fail_fast_flag, resolve_dynamic_dispatch, run_plan, DynamicDispatch,
-    PytestCmd, RunConfig, RunOutcome,
+    dynamic_plan_fallback, has_continue_on_collection_errors_flag, has_fail_fast_flag,
+    resolve_dynamic_dispatch, run_plan, DynamicDispatch, PytestCmd, RunConfig, RunOutcome,
 };
 use scheduler::{resolve_scheduler_mode, SchedulerMode};
 use worker::{pytest_cmd_extra_args, with_pytest_cmd_extra_args};
@@ -69,15 +75,71 @@ fn empty_discovery_exit_code(changed_mode: bool) -> ExitCode {
     }
 }
 
+/// Render `-v --changed` selection provenance: detected changed files and, for each
+/// selected test, the reason and shortest dependency chain that caused its selection.
+fn print_changed_selection(discovery: &changed::ChangedDiscovery) {
+    println!("  changed files ({}):", discovery.changed_files.len());
+    for file in &discovery.changed_files {
+        println!("    - {file}");
+    }
+    if let Some(trigger) = &discovery.full_run_trigger {
+        if discovery.full_run_chain.len() > 1 {
+            println!(
+                "  full-run trigger: {} ({})",
+                discovery.full_run_chain.join(" -> "),
+                trigger
+            );
+        } else {
+            println!("  full-run trigger: {trigger}");
+        }
+    }
+    if discovery.selection.is_empty() {
+        return;
+    }
+    println!("  selected tests ({}):", discovery.selection.len());
+    for item in &discovery.selection {
+        if item.chain.is_empty() {
+            println!("    - {} [{}]", item.test_key, item.reason.label());
+        } else {
+            println!(
+                "    - {} [{}: {}]",
+                item.test_key,
+                item.reason.label(),
+                item.chain.join(" -> ")
+            );
+        }
+    }
+}
+
 fn run() -> Result<ExitCode, String> {
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    if raw_args.first().map(String::as_str) == Some(pool_daemon::INTERNAL_POOL_FLAG) {
+        pool_daemon::run_pool_daemon(&raw_args[1..])?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
     let Some(opts) = parse_args()? else {
         return Ok(ExitCode::SUCCESS);
     };
+    if opts.pool_stop {
+        let cmd = opts
+            .pytest_cmd
+            .clone()
+            .unwrap_or_else(|| detect_pytest_cmd(&opts.root));
+        if let Some(py_cmd) = worker::resolve_python_worker_cmd(&cmd) {
+            if pool_daemon::stop_pool(&opts.root, &py_cmd) {
+                println!("fast-pytest: stopped standby pool.");
+            } else {
+                println!("fast-pytest: no standby pool running for this project.");
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
 
     let plan_start = Instant::now();
     let pytest_overrides = PytestOverrides::from_cli_args(&opts.extra_pytest_args);
-    let mut tests = if opts.changed {
-        discover_changed_tests(&ChangedDiscoveryOptions {
+    let changed_discovery = if opts.changed {
+        Some(discover_changed_tests_detailed(&ChangedDiscoveryOptions {
             root: &opts.root,
             search_paths: &opts.search_paths,
             serial_patterns: &opts.serial_patterns,
@@ -86,7 +148,13 @@ fn run() -> Result<ExitCode, String> {
             cached_pyproject: opts.cached_pyproject.as_deref(),
             overrides: &pytest_overrides,
             use_persistent_cache: opts.use_cache,
-        })?
+            explain: opts.verbose,
+        })?)
+    } else {
+        None
+    };
+    let mut tests = if let Some(discovery) = &changed_discovery {
+        discovery.tests.clone()
     } else {
         discover_test_files_with_overrides(
             &opts.root,
@@ -97,7 +165,68 @@ fn run() -> Result<ExitCode, String> {
         )?
     };
 
+    if opts.verbose {
+        if let Some(discovery) = &changed_discovery {
+            print_changed_selection(discovery);
+        }
+    }
+
+    let env_addopts_raw = env::var("PYTEST_ADDOPTS").ok();
+    let env_addopts_args = env_addopts_raw
+        .as_deref()
+        .map(split_ini_args)
+        .unwrap_or_default();
+    let mut k_prefilter_skipped = 0usize;
+    let has_explicit_file_or_node_target = opts.search_paths.iter().any(|p| {
+        p.is_file()
+            || p.to_str()
+                .is_some_and(|s| split_node_id_target(s).1.is_some())
+    });
+    if !tests.is_empty() && !has_explicit_file_or_node_target {
+        let initial_cmd_args = opts
+            .pytest_cmd
+            .as_ref()
+            .map(pytest_cmd_extra_args)
+            .unwrap_or_default();
+        let (_, prefilter_cfg, _) = resolve_effective_pytest_config(
+            &opts.root,
+            opts.cached_pyproject.as_deref(),
+            &env_addopts_args,
+            &initial_cmd_args,
+            &opts.extra_pytest_args,
+        );
+        if let Some(k_terms) = extract_simple_k_terms(&[
+            prefilter_cfg.addopts.as_slice(),
+            env_addopts_args.as_slice(),
+            initial_cmd_args.as_slice(),
+            opts.extra_pytest_args.as_slice(),
+        ]) {
+            let (filtered, skipped) = filter_tests_by_k_terms(&opts.root, tests, &k_terms);
+            tests = filtered;
+            k_prefilter_skipped = skipped;
+        }
+    }
+
     if tests.is_empty() {
+        if k_prefilter_skipped > 0 {
+            if opts.dry_run || opts.verbose {
+                println!(
+                    "  -k pre-filter: skipped {} non-matching file(s)",
+                    k_prefilter_skipped
+                );
+            }
+            if !opts.dry_run {
+                if let Some(ref junit_output) = opts.junit_output {
+                    reports::write_merged_junit_xml(&[], junit_output)?;
+                }
+            }
+            println!(
+                "fast-pytest: {} in {:.2}s wall time",
+                RunOutcome::NoTests.verdict(),
+                plan_start.elapsed().as_secs_f64()
+            );
+            return Ok(ExitCode::from(RunOutcome::NoTests.exit_code()));
+        }
         if opts.changed {
             println!("fast-pytest: no affected test files to run.");
         } else {
@@ -113,8 +242,26 @@ fn run() -> Result<ExitCode, String> {
 
     let gui_guard = apply_live_display_gui_guard(&mut tests, &DisplayEnv::from_process_env());
 
+    let baseline_config_fp = if opts.use_cache
+        && pytest_overrides.addopts.is_none()
+        && pytest_overrides.config_file.is_none()
+    {
+        let baseline_cfg = load_pytest_config_with_overrides(
+            &opts.root,
+            opts.cached_pyproject.as_deref(),
+            &pytest_overrides,
+        );
+        config_addopts_fingerprint(&baseline_cfg.addopts)
+    } else {
+        None
+    };
+
     let mut timing_cache = if opts.use_cache {
-        load_cache(&opts.cache_file)
+        let mut cache = load_cache(&opts.cache_file);
+        if pytest_overrides.addopts.is_none() && pytest_overrides.config_file.is_none() {
+            sync_cache_config_addopts(&mut cache, baseline_config_fp);
+        }
+        cache
     } else {
         Default::default()
     };
@@ -127,6 +274,7 @@ fn run() -> Result<ExitCode, String> {
         cores,
         cfg!(windows),
         opts.split_options,
+        Some(&opts.root),
     );
     let plan_ms = plan_start.elapsed().as_secs_f64() * 1000.0;
     let scheduler_selection = resolve_scheduler_mode(
@@ -162,12 +310,22 @@ fn run() -> Result<ExitCode, String> {
         println!("{notice}");
     }
 
+    let total_workers = plan.parallel_buckets.len() + usize::from(plan.has_gui_lane());
     if opts.dry_run || opts.verbose {
+        if k_prefilter_skipped > 0 {
+            println!(
+                "  -k pre-filter: skipped {} non-matching file(s)",
+                k_prefilter_skipped
+            );
+        }
         println!("  workers: {}", worker_selection.describe());
         println!(
             "  scheduler: {}",
             format_scheduler_description(&scheduler_selection, dynamic_fallback)
         );
+        if let Some(note) = opts.threads_per_worker.describe(total_workers, cores) {
+            println!("  threads/worker: {note}");
+        }
         print!("{}", format_plan_details(&plan, dynamic_enabled));
         if opts.dry_run {
             return Ok(ExitCode::SUCCESS);
@@ -176,23 +334,13 @@ fn run() -> Result<ExitCode, String> {
 
     let mut pytest_cmd = resolved_pytest_cmd.unwrap_or_else(|| detect_pytest_cmd(&opts.root));
 
-    let env_addopts_raw = env::var("PYTEST_ADDOPTS").ok();
-    let env_addopts_args = env_addopts_raw
-        .as_deref()
-        .map(split_ini_args)
-        .unwrap_or_default();
     let cmd_pytest_args = pytest_cmd_extra_args(&pytest_cmd);
-    let mut combined_cli_args = Vec::with_capacity(
-        env_addopts_args.len() + cmd_pytest_args.len() + opts.extra_pytest_args.len(),
-    );
-    combined_cli_args.extend(env_addopts_args.iter().cloned());
-    combined_cli_args.extend(cmd_pytest_args.iter().cloned());
-    combined_cli_args.extend(opts.extra_pytest_args.iter().cloned());
-    let combined_overrides = PytestOverrides::from_cli_args(&combined_cli_args);
-    let (effective_cfg, selected_root_config) = load_pytest_config_with_overrides_and_source(
+    let (combined_overrides, effective_cfg, selected_root_config) = resolve_effective_pytest_config(
         &opts.root,
         opts.cached_pyproject.as_deref(),
-        &combined_overrides,
+        &env_addopts_args,
+        &cmd_pytest_args,
+        &opts.extra_pytest_args,
     );
     let effective_addopts = effective_cfg.addopts;
 
@@ -249,20 +397,34 @@ fn run() -> Result<ExitCode, String> {
         shard_extra_args.push("--cov-report=".to_string());
     }
 
-    let extra_flag_sources = collect_extra_pytest_flag_sources(
-        &opts.root,
-        opts.cached_pyproject.as_deref(),
-        &opts.extra_pytest_args,
-        &pytest_cmd,
-        env_addopts_raw.as_deref(),
-    );
-    let fail_fast = flag_sources_match(&extra_flag_sources, &shard_extra_args, has_fail_fast_flag);
+    let extra_flag_sources = [
+        effective_addopts.as_slice(),
+        env_addopts_args.as_slice(),
+        cmd_pytest_args.as_slice(),
+        opts.extra_pytest_args.as_slice(),
+        shard_extra_args.as_slice(),
+    ];
+    let fail_fast = flag_sources_match(&extra_flag_sources, has_fail_fast_flag);
+    let continue_on_collection_errors =
+        flag_sources_match(&extra_flag_sources, has_continue_on_collection_errors_flag);
+    let config_addopts_is_default =
+        combined_overrides.addopts.is_none() && combined_overrides.config_file.is_none();
     let record_timings = opts.use_cache
-        && !flag_sources_match(
-            &extra_flag_sources,
-            &shard_extra_args,
-            has_partial_run_flags,
+        && should_record_timings_for_sources(
+            &effective_addopts,
+            config_addopts_is_default,
+            &[
+                opts.extra_pytest_args.as_slice(),
+                cmd_pytest_args.as_slice(),
+                env_addopts_args.as_slice(),
+                shard_extra_args.as_slice(),
+            ],
         );
+    let save_config_addopts_fp = if config_addopts_is_default {
+        config_addopts_fingerprint(&effective_addopts)
+    } else {
+        None
+    };
 
     let explicit_files: Vec<String> = opts
         .search_paths
@@ -282,6 +444,7 @@ fn run() -> Result<ExitCode, String> {
         junit_output,
         coverage,
         fail_fast,
+        continue_on_collection_errors,
         scheduler: if dynamic_enabled {
             SchedulerMode::Dynamic
         } else {
@@ -289,10 +452,11 @@ fn run() -> Result<ExitCode, String> {
         },
         explicit_files,
         pytest_addopts_env,
+        threads_per_worker: opts.threads_per_worker,
+        use_pool: opts.use_pool,
     };
 
     let verbose = opts.verbose;
-    let total_workers = plan.parallel_buckets.len() + usize::from(plan.has_gui_lane());
     let (total_units, unit_kind) = if dynamic_enabled {
         (
             plan.work_units.len() + usize::from(plan.has_gui_lane()),
@@ -313,7 +477,10 @@ fn run() -> Result<ExitCode, String> {
 
     if record_timings
         && (!summary.updated_timings.is_empty()
+            || !summary.updated_file_collect_timings.is_empty()
             || !summary.updated_test_timings.is_empty()
+            || !summary.updated_param_timings.is_empty()
+            || !summary.invalidated_param_bases.is_empty()
             || !summary.worker_startups.is_empty()
             || !summary.startup_overheads.is_empty()
             || !summary.collection_samples.is_empty())
@@ -323,9 +490,47 @@ fn run() -> Result<ExitCode, String> {
             &summary.updated_timings,
             &summary.updated_test_timings,
         );
+        if !summary.updated_file_collect_timings.is_empty() {
+            merge_file_collect_timings(&mut timing_cache, &summary.updated_file_collect_timings);
+        }
+        let updated_file_keys: std::collections::HashSet<&str> = summary
+            .updated_test_timings
+            .keys()
+            .map(|k| target_file_key(k))
+            .chain(
+                summary
+                    .updated_param_timings
+                    .keys()
+                    .map(|k| target_file_key(k)),
+            )
+            .collect();
+        let split_param_bases: std::collections::HashSet<&str> = plan
+            .expected_param_sets
+            .keys()
+            .map(String::as_str)
+            .collect();
+        if !summary.updated_param_timings.is_empty()
+            || !summary.invalidated_param_bases.is_empty()
+            || !updated_file_keys.is_empty()
+        {
+            merge_param_timings(
+                &mut timing_cache,
+                &opts.root,
+                &updated_file_keys,
+                &split_param_bases,
+                &summary.invalidated_param_bases,
+                &summary.updated_param_timings,
+            );
+        }
         update_worker_startup(&mut timing_cache, &summary.worker_startups);
         update_startup_overhead(&mut timing_cache, &summary.startup_overheads);
-        update_import_costs(&mut timing_cache, &summary.collection_samples);
+        let excluded_import_cost_libs = detect_local_test_packages(&opts.root, &tests);
+        update_import_costs_excluding(
+            &mut timing_cache,
+            &summary.collection_samples,
+            &excluded_import_cost_libs,
+        );
+        set_cache_config_addopts_fp(&mut timing_cache, save_config_addopts_fp);
         if let Err(e) = save_cache(&opts.cache_file, &timing_cache) {
             eprintln!("fast-pytest: warning: {e}");
         }
@@ -436,35 +641,51 @@ fn last_pytest_long_option_value(sources: &[&[String]], long_name: &str) -> Opti
     value
 }
 
-fn collect_extra_pytest_flag_sources(
+fn resolve_effective_pytest_config(
     root: &Path,
     cached_pyproject: Option<&str>,
+    env_addopts_args: &[String],
+    cmd_pytest_args: &[String],
     forwarded: &[String],
-    pytest_cmd: &PytestCmd,
-    env_addopts: Option<&str>,
-) -> Vec<Vec<String>> {
-    let mut sources = vec![forwarded.to_vec()];
-    let cmd_args = pytest_cmd_extra_args(pytest_cmd);
-    if !cmd_args.is_empty() {
-        sources.push(cmd_args);
-    }
-    let overrides = PytestOverrides::from_cli_args(forwarded);
-    let cfg = load_pytest_config_with_overrides(root, cached_pyproject, &overrides);
-    if !cfg.addopts.is_empty() {
-        sources.push(cfg.addopts);
-    }
-    if let Some(raw) = env_addopts.map(str::trim).filter(|s| !s.is_empty()) {
-        sources.push(split_ini_args(raw));
-    }
-    sources
+) -> (PytestOverrides, pytest_config::PytestConfig, Option<String>) {
+    let mut combined_cli_args =
+        Vec::with_capacity(env_addopts_args.len() + cmd_pytest_args.len() + forwarded.len());
+    combined_cli_args.extend(env_addopts_args.iter().cloned());
+    combined_cli_args.extend(cmd_pytest_args.iter().cloned());
+    combined_cli_args.extend(forwarded.iter().cloned());
+    let combined_overrides = PytestOverrides::from_cli_args(&combined_cli_args);
+    let (effective_cfg, selected_root_config) =
+        load_pytest_config_with_overrides_and_source(root, cached_pyproject, &combined_overrides);
+    (combined_overrides, effective_cfg, selected_root_config)
 }
 
-fn flag_sources_match(
-    sources: &[Vec<String>],
-    shard_extra_args: &[String],
-    predicate: fn(&[String]) -> bool,
+fn flag_sources_match(sources: &[&[String]], predicate: fn(&[String]) -> bool) -> bool {
+    sources.iter().any(|args| predicate(args))
+}
+
+/// Decide whether timing cache writes should be enabled for this invocation (#181).
+///
+/// Project-config `addopts` selection filters (such as `addopts = "-m 'not stress'"` in
+/// `pyproject.toml`) define the repository's default test suite and remain cacheable
+/// (fingerprinted via `CONFIG_ADDOPTS_FP_KEY`), whereas CLI/env selection overrides and
+/// any fail-fast/inspection/dry-run flags disable timing recording.
+fn should_record_timings_for_sources(
+    effective_addopts: &[String],
+    config_addopts_is_default: bool,
+    invocation_sources: &[&[String]],
 ) -> bool {
-    sources.iter().any(|args| predicate(args)) || predicate(shard_extra_args)
+    // Never mutate or clear the fingerprinted default timing cache when `-o addopts=...`
+    // or `-c <file>` overrides the project's default config (#207).
+    if !config_addopts_is_default {
+        return false;
+    }
+    if invocation_sources
+        .iter()
+        .any(|args| has_partial_run_flags(args))
+    {
+        return false;
+    }
+    !has_non_cacheable_config_flags(effective_addopts)
 }
 
 fn find_venv_pytest(venv_dir: &Path) -> Option<PathBuf> {
@@ -572,7 +793,7 @@ mod tests {
     }
 
     #[test]
-    fn collect_extra_pytest_flag_sources_should_include_pytest_cmd_addopts_and_env() {
+    fn resolve_effective_pytest_config_should_include_pytest_cmd_addopts_and_env() {
         let tmp = make_temp_dir();
         let root = tmp.path();
         fs::write(
@@ -590,27 +811,24 @@ mod tests {
                 "--markers".to_string(),
             ],
         );
+        let env_args = split_ini_args("-m smoke --lf");
+        let cmd_args = pytest_cmd_extra_args(&pytest_cmd);
 
-        let sources = collect_extra_pytest_flag_sources(
-            root,
-            None,
-            &forwarded,
-            &pytest_cmd,
-            Some("-m smoke --lf"),
+        let (_, cfg, _) =
+            resolve_effective_pytest_config(root, None, &env_args, &cmd_args, &forwarded);
+        let sources = [
+            cfg.addopts.as_slice(),
+            env_args.as_slice(),
+            cmd_args.as_slice(),
+            forwarded.as_slice(),
+        ];
+
+        assert_eq!(
+            cfg.addopts,
+            vec!["-k".to_string(), "from_config".to_string()]
         );
-
-        assert!(sources.iter().any(|s| s == &forwarded));
-        assert!(sources
-            .iter()
-            .any(|s| s == &vec!["-x".to_string(), "--markers".to_string()]));
-        assert!(sources
-            .iter()
-            .any(|s| s == &vec!["-k".to_string(), "from_config".to_string()]));
-        assert!(sources
-            .iter()
-            .any(|s| s == &vec!["-m".to_string(), "smoke".to_string(), "--lf".to_string()]));
-        assert!(flag_sources_match(&sources, &[], has_partial_run_flags));
-        assert!(flag_sources_match(&sources, &[], has_fail_fast_flag));
+        assert!(flag_sources_match(&sources, has_partial_run_flags));
+        assert!(flag_sources_match(&sources, has_fail_fast_flag));
     }
 
     #[test]
@@ -698,21 +916,88 @@ mod tests {
     }
 
     #[test]
-    fn collect_extra_pytest_flag_sources_should_compose_forwarded_cli_overrides() {
+    fn resolve_effective_pytest_config_should_compose_env_cmd_and_forwarded_overrides() {
         let tmp = make_temp_dir();
         let root = tmp.path();
         fs::write(root.join("pytest.ini"), "[pytest]\naddopts = -q\n").unwrap();
-        let forwarded = vec!["-o".to_string(), "addopts=--cache-show -q".to_string()];
-        let pytest_cmd = PytestCmd::new("pytest", Vec::new());
+        fs::write(
+            root.join("alt.ini"),
+            "[pytest]\naddopts = -x --continue-on-collection-errors\n",
+        )
+        .unwrap();
 
-        let sources = collect_extra_pytest_flag_sources(root, None, &forwarded, &pytest_cmd, None);
+        let forwarded = vec!["-o".to_string(), "addopts=--cache-show -q".to_string()];
+        let (_, cfg, _) = resolve_effective_pytest_config(root, None, &[], &[], &forwarded);
+        let sources = [cfg.addopts.as_slice(), forwarded.as_slice()];
         assert!(
-            flag_sources_match(&sources, &[], has_partial_run_flags),
-            "forwarded -o addopts override should mark run as partial: {sources:?}"
+            flag_sources_match(&sources, has_partial_run_flags),
+            "forwarded -o addopts override should mark run as partial: {:?}",
+            cfg.addopts
         );
-        let empty_cmd = PytestCmd::new("pytest", vec!["--cache-show=*".to_string()]);
-        let sources = collect_extra_pytest_flag_sources(root, None, &[], &empty_cmd, None);
-        assert!(flag_sources_match(&sources, &[], has_partial_run_flags));
-        assert!(!flag_sources_match(&sources, &[], has_fail_fast_flag));
+
+        // `-c alt.ini` via PYTEST_ADDOPTS must expose `-x` and `--continue-on-collection-errors`.
+        let env_alt = split_ini_args("-c alt.ini");
+        let (_, cfg_env, _) = resolve_effective_pytest_config(root, None, &env_alt, &[], &[]);
+        let env_sources = [cfg_env.addopts.as_slice(), env_alt.as_slice()];
+        assert!(flag_sources_match(&env_sources, has_fail_fast_flag));
+        assert!(flag_sources_match(
+            &env_sources,
+            has_continue_on_collection_errors_flag
+        ));
+
+        // `-o addopts=...` via embedded pytest_cmd must also be respected.
+        let cmd_override = vec![
+            "-o".to_string(),
+            "addopts=--continue-on-collection-errors".to_string(),
+        ];
+        let (_, cfg_cmd, _) = resolve_effective_pytest_config(root, None, &[], &cmd_override, &[]);
+        let cmd_sources = [cfg_cmd.addopts.as_slice(), cmd_override.as_slice()];
+        assert!(flag_sources_match(
+            &cmd_sources,
+            has_continue_on_collection_errors_flag
+        ));
+        assert!(!flag_sources_match(&cmd_sources, has_fail_fast_flag));
+    }
+
+    #[test]
+    fn should_record_timings_should_allow_default_config_selection_but_block_cli_overrides() {
+        let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let config_marker = to_vec(&["-m", "not stress"]);
+        let config_fail_fast = to_vec(&["-x"]);
+        let cli_marker = to_vec(&["-m", "smoke"]);
+        let empty: Vec<String> = Vec::new();
+
+        // Project config `addopts = "-m 'not stress'"` is the default suite -> cacheable.
+        assert!(should_record_timings_for_sources(
+            &config_marker,
+            true,
+            &[empty.as_slice()]
+        ));
+        // Project config `addopts = "-x"` is fail-fast -> never cacheable.
+        assert!(!should_record_timings_for_sources(
+            &config_fail_fast,
+            true,
+            &[empty.as_slice()]
+        ));
+        // Explicit `-o addopts="-m not stress"` or `-c custom.ini` -> non-default -> not cacheable.
+        assert!(!should_record_timings_for_sources(
+            &config_marker,
+            false,
+            &[empty.as_slice()]
+        ));
+        // Explicit `-o addopts=-q` or `-c unfiltered.ini` (no selection flags) must also
+        // refuse mutating the default fingerprinted cache (#207).
+        let quiet_only = to_vec(&["-q"]);
+        assert!(!should_record_timings_for_sources(
+            &quiet_only,
+            false,
+            &[empty.as_slice()]
+        ));
+        // CLI `-- -m smoke` override -> not cacheable.
+        assert!(!should_record_timings_for_sources(
+            &config_marker,
+            true,
+            &[cli_marker.as_slice()]
+        ));
     }
 }

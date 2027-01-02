@@ -2,9 +2,15 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
   workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions: {}
 
@@ -13,26 +19,66 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      should_publish: ${{ steps.check.outputs.should_publish }}
+      tag_name: ${{ steps.check.outputs.tag_name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Verify tag matches Cargo.toml version
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Determine release version and mode
+        id: check
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          set -euo pipefail
           CARGO_VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
-          echo "Tag version:   $TAG_VERSION"
-          echo "Cargo version: $CARGO_VERSION"
-          if [ "$TAG_VERSION" != "$CARGO_VERSION" ]; then
-            echo "::error::Tag version ($TAG_VERSION) does not match Cargo.toml version ($CARGO_VERSION)"
-            exit 1
+          TAG_NAME="v${CARGO_VERSION}"
+          echo "Cargo version: $CARGO_VERSION (tag: $TAG_NAME)"
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG_VERSION="${GITHUB_REF_NAME#v}"
+            echo "Tag version:   $TAG_VERSION"
+            if [ "$TAG_VERSION" != "$CARGO_VERSION" ]; then
+              echo "::error::Tag version ($TAG_VERSION) does not match Cargo.toml version ($CARGO_VERSION)"
+              exit 1
+            fi
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
+            echo "tag_name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          elif [ "${GITHUB_EVENT_NAME}" = "push" ] && [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+            HTTP_STATUS="$(curl -sS -o /dev/null -w '%{http_code}' \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG_NAME}")"
+            if [ "$HTTP_STATUS" = "200" ]; then
+              echo "Tag ${TAG_NAME} already exists — skipping release."
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+              echo "should_publish=false" >> "$GITHUB_OUTPUT"
+              echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+            elif [ "$HTTP_STATUS" = "404" ]; then
+              echo "Tag ${TAG_NAME} does not exist yet — releasing ${TAG_NAME} from ${GITHUB_SHA}."
+              echo "should_build=true" >> "$GITHUB_OUTPUT"
+              echo "should_publish=true" >> "$GITHUB_OUTPUT"
+              echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+            else
+              echo "::error::Unexpected HTTP status ($HTTP_STATUS) checking tag ${TAG_NAME}"
+              exit 1
+            fi
+          else
+            echo "Manual dispatch — running dry-run build without publishing."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+            echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
           fi
 
   build-binaries:
     needs: verify
+    if: needs.verify.outputs.should_build == 'true'
     permissions:
       contents: read
     strategy:
@@ -109,6 +155,7 @@ jobs:
 
   wheels-linux:
     needs: verify
+    if: needs.verify.outputs.should_build == 'true'
     permissions:
       contents: read
     strategy:
@@ -136,6 +183,7 @@ jobs:
 
   wheels-macos:
     needs: verify
+    if: needs.verify.outputs.should_build == 'true'
     permissions:
       contents: read
     strategy:
@@ -158,6 +206,7 @@ jobs:
 
   wheels-windows:
     needs: verify
+    if: needs.verify.outputs.should_build == 'true'
     permissions:
       contents: read
     runs-on: windows-latest
@@ -176,6 +225,7 @@ jobs:
 
   sdist:
     needs: verify
+    if: needs.verify.outputs.should_build == 'true'
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -193,8 +243,8 @@ jobs:
           path: dist
 
   github-release:
-    needs: [build-binaries]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [verify, build-binaries]
+    if: needs.verify.outputs.should_publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -218,14 +268,16 @@ jobs:
           subject-path: release-assets/fast-pytest-*
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
+          tag_name: ${{ needs.verify.outputs.tag_name }}
+          target_commitish: ${{ github.sha }}
           files: release-assets/*
           generate_release_notes: true
 
   publish-pypi:
-    needs: [wheels-linux, wheels-macos, wheels-windows, sdist]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [verify, wheels-linux, wheels-macos, wheels-windows, sdist, github-release]
+    if: needs.verify.outputs.should_publish == 'true'
     runs-on: ubuntu-latest
     environment:
       name: pypi

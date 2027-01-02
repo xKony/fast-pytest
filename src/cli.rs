@@ -11,6 +11,7 @@ use crate::pytest_config::load_fast_pytest_config_with_source;
 use crate::reports::extract_junitxml_arg;
 use crate::runner::{PytestCmd, ShardResult};
 use crate::scheduler::{SchedulerMode, SchedulerSelection};
+use crate::worker::ThreadsPerWorker;
 
 #[cfg(test)]
 mod tests;
@@ -29,6 +30,9 @@ pub(crate) struct CliOptions {
     pub(crate) junit_output: Option<PathBuf>,
     pub(crate) split_options: SplitOptions,
     pub(crate) scheduler: SchedulerMode,
+    pub(crate) threads_per_worker: ThreadsPerWorker,
+    pub(crate) use_pool: bool,
+    pub(crate) pool_stop: bool,
     pub(crate) dry_run: bool,
     pub(crate) verbose: bool,
     pub(crate) extra_pytest_args: Vec<String>,
@@ -117,9 +121,14 @@ pub(crate) fn format_plan_details(plan: &ExecutionPlan, dynamic_enabled: bool) -
             plan.parallel_buckets.len()
         );
         for unit in &plan.work_units {
+            let group_note = if unit.grouped_targets.is_empty() {
+                String::new()
+            } else {
+                format!(" (+{} grouped)", unit.grouped_targets.len())
+            };
             let _ = writeln!(
                 out,
-                "    - {} (est {:.2}s, affinity: {})",
+                "    - {}{group_note} (est {:.2}s, affinity: {})",
                 unit.target,
                 unit.estimated_secs,
                 unit.affinity_summary()
@@ -262,6 +271,9 @@ where
     let mut cli_no_split = false;
     let mut cli_split_threshold: Option<f64> = None;
     let mut cli_scheduler: Option<SchedulerMode> = None;
+    let mut cli_threads_per_worker: Option<ThreadsPerWorker> = None;
+    let mut use_pool = false;
+    let mut pool_stop = false;
     let mut junit_output_override: Option<PathBuf> = None;
     let mut dry_run = false;
     let mut verbose = false;
@@ -344,6 +356,16 @@ where
             }
             "--dynamic" if inline_val.is_none() => {
                 cli_scheduler = Some(SchedulerMode::Dynamic);
+            }
+            "--threads-per-worker" => {
+                let val = take_flag_value("--threads-per-worker", inline_val, &mut args)?;
+                cli_threads_per_worker = Some(parse_threads_per_worker(&val)?);
+            }
+            "--pool" if inline_val.is_none() => {
+                use_pool = true;
+            }
+            "--pool-stop" if inline_val.is_none() => {
+                pool_stop = true;
             }
             "--junitxml" | "--junit-xml" => {
                 let val = take_flag_value(flag, inline_val, &mut args)?;
@@ -429,6 +451,9 @@ where
     };
 
     let scheduler = cli_scheduler.or(project_cfg.scheduler).unwrap_or_default();
+    let threads_per_worker = cli_threads_per_worker
+        .or(project_cfg.threads_per_worker)
+        .unwrap_or_default();
 
     Ok(Some(CliOptions {
         root,
@@ -443,6 +468,9 @@ where
         junit_output,
         split_options,
         scheduler,
+        threads_per_worker,
+        use_pool,
+        pool_stop,
         dry_run,
         verbose,
         extra_pytest_args,
@@ -495,6 +523,14 @@ fn parse_split_threshold(val: &str) -> Result<f64, String> {
 fn parse_scheduler_mode(val: &str) -> Result<SchedulerMode, String> {
     SchedulerMode::parse(val).ok_or_else(|| {
         format!("invalid --scheduler value: {val} (expected \"auto\", \"dynamic\", or \"static\")")
+    })
+}
+
+fn parse_threads_per_worker(val: &str) -> Result<ThreadsPerWorker, String> {
+    ThreadsPerWorker::parse(val).ok_or_else(|| {
+        format!(
+            "invalid --threads-per-worker value: {val} (expected \"auto\", \"off\", or an integer >= 1)"
+        )
     })
 }
 
@@ -595,15 +631,21 @@ OPTIONS:
       --scheduler <MODE>     Parallel scheduling mode: auto (default), dynamic, or static
       --static               Force classic static pre-assigned shards (alias for --scheduler static)
       --dynamic              Force dynamic work-stealing workers (alias for --scheduler dynamic)
+      --threads-per-worker <VAL>
+                             Cap unset native thread-pool env vars per worker: auto (default), N (>=1), or off
+      --pool                 Use clean pre-warmed standby Python workers (syncs caller env;
+                             skips pool when explicit file targets are passed)
+      --pool-stop            Stop the background standby pool for this project and exit
       --junitxml <PATH>      Write a merged JUnit XML report across all shards
       --dry-run              Print planned shards and exit without running pytest
-  -v, --verbose              Show full shard output even on passing shards
+  -v, --verbose              Show full shard output even on passing shards; with --changed,
+                             explain why each test was selected
   -V, --version              Show version information and exit
   -h, --help                 Show this help message
 
 NOTES:
   - Project defaults can be configured under [tool.fast-pytest] in pyproject.toml
-    (jobs, serial_patterns, cache_file, no_cache, junitxml, pytest, split_outliers, split_threshold, scheduler).
+    (jobs, serial_patterns, cache_file, no_cache, junitxml, pytest, split_outliers, split_threshold, scheduler, threads_per_worker).
   - Tests decorated with @pytest.mark.serial or matching --serial-pattern run in a dedicated
     serial lane after parallel shards, preventing file-lock collisions (e.g. shared Excel files).
   - Passing --cov after `--` isolates COVERAGE_FILE per shard and combines coverage at the end.

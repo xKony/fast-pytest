@@ -1,7 +1,6 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::Write;
-use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Mutex};
 use std::thread;
@@ -12,16 +11,50 @@ use crate::planner::WorkUnit;
 use crate::process::append_output;
 use crate::progress::LiveCounts;
 use crate::reports::{parse_pytest_summary_counts, TestCounts};
-use crate::runner::{config_has_user_junitxml_with_extra, RunContext, RunOutcome, ShardResult};
+use crate::runner::{
+    config_has_user_junitxml_with_extra, exit_code_has_complete_timings, should_abort_for_outcome,
+    RunContext, RunOutcome, ShardResult,
+};
 use crate::scheduler::WorkQueue;
 
 use super::command::PythonWorkerCmd;
 use super::protocol::{
-    encode_run_request, format_batch_label, format_stderr_suffix, parse_done_line,
-    read_worker_output, recv_done_line, ProtocolRead,
+    encode_run_batch_request, encode_run_request, encode_stream_start_request, format_batch_label,
+    format_stderr_suffix, parse_done_line, read_worker_output, recv_done_line, ProtocolRead,
 };
-use super::record_filtered_durations;
-use super::warm::{spawn_warm_worker, WarmWorker};
+use super::warm::{finish_stream_session, spawn_warm_worker, WarmWorker};
+use super::{extract_clean_file_collect_durations, record_filtered_durations, WorkerScript};
+
+fn args_support_streaming(extra_pytest_args: &[String], config_extra_args: &[String]) -> bool {
+    for args in [extra_pytest_args, config_extra_args] {
+        for arg in args {
+            let s = arg.as_str();
+            if s == "--" {
+                break;
+            }
+            if matches!(
+                s,
+                "--collect-only"
+                    | "--co"
+                    | "--setup-only"
+                    | "--setup-plan"
+                    | "--fixtures"
+                    | "--funcargs"
+                    | "--fixtures-per-test"
+                    | "--markers"
+                    | "--help"
+                    | "-h"
+                    | "--version"
+                    | "-V"
+                    | "--cache-show"
+            ) || s.starts_with("--cache-show=")
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
 
 /// Result returned by a single persistent worker thread upon completion.
 struct WorkerRunOutcome {
@@ -73,7 +106,7 @@ pub(crate) fn run_dynamic_pool<F>(
     work_units: &[WorkUnit],
     worker_count: usize,
     python_cmd: &PythonWorkerCmd,
-    script_path: &Path,
+    worker_script: &WorkerScript,
     options: DynamicPoolOptions<'_>,
     ctx: &RunContext<'_>,
     mut on_worker_finish: F,
@@ -108,7 +141,7 @@ where
                     queue_ref,
                     enable_cold_calibration,
                     python_cmd,
-                    script_path,
+                    worker_script,
                     ctx,
                 );
                 let _ = tx_clone.send(res);
@@ -126,7 +159,12 @@ where
                         }
                     }
                     if let Some(sr) = outcome.shard {
-                        if ctx.config.fail_fast && sr.outcome == RunOutcome::Failed {
+                        if should_abort_for_outcome(
+                            sr.outcome,
+                            sr.collection_error,
+                            ctx.config.fail_fast,
+                            ctx.config.continue_on_collection_errors,
+                        ) {
                             ctx.abort.store(true, Ordering::SeqCst);
                         }
                         // Stream the result to the accumulator immediately instead of retaining
@@ -155,6 +193,16 @@ where
         if let Some(worker) = serial_worker.take() {
             worker.shutdown();
         }
+    } else {
+        let remaining = queue.lock().map(|g| g.remaining()).unwrap_or(0);
+        if remaining > 0 {
+            if let Some(worker) = serial_worker.take() {
+                worker.shutdown();
+            }
+            return Err(format!(
+                "{remaining} work unit(s) were not executed because all dynamic workers exited with errors"
+            ));
+        }
     }
 
     Ok(DynamicPoolOutcome {
@@ -169,7 +217,7 @@ fn run_persistent_worker(
     queue: &Mutex<WorkQueue>,
     enable_cold_calibration: bool,
     python_cmd: &PythonWorkerCmd,
-    script_path: &Path,
+    worker_script: &WorkerScript,
     ctx: &RunContext<'_>,
 ) -> Result<WorkerRunOutcome, String> {
     let config = ctx.config;
@@ -187,7 +235,7 @@ fn run_persistent_worker(
         &worker_label,
         &format!("w{worker_id}"),
         python_cmd,
-        script_path,
+        worker_script,
         ctx,
     )?
     else {
@@ -207,14 +255,34 @@ fn run_persistent_worker(
         err_path,
         extra_pytest_args: _,
         mut warmed_imports,
+        in_stream_session: _,
+        stream_junit_path: _,
+        stream_cov_file: _,
+        initial_env,
+        sync_env,
     } = *worker;
+    let mut initial_env_opt = (!initial_env.is_empty()).then_some(initial_env);
+    let mut sync_env_once = sync_env;
+
+    // Under `-x --junitxml`, keep per-batch pytest.main() so a sibling worker aborted
+    // mid-batch still preserves JUnit XML for every unit it already completed.
+    let use_stream = !(config.fail_fast && inject_junit)
+        && args_support_streaming(&python_cmd.extra_pytest_args, &config.extra_args);
+    let stream_junit_path =
+        (use_stream && inject_junit).then(|| temp_dir.join(format!("junit-w{worker_id}.xml")));
+    let stream_cov_file = (use_stream && config.coverage.is_some())
+        .then(|| temp_dir.join(format!("coverage-w{worker_id}")));
+    let mut stream_started = false;
 
     let mut unit_outcomes = Vec::new();
     let mut combined_stdout = String::new();
     let mut combined_stderr = String::new();
     let mut total_counts = TestCounts::default();
     let mut file_durations = BTreeMap::new();
+    let mut file_collect_durations = BTreeMap::new();
     let mut test_durations = BTreeMap::new();
+    let mut param_durations = BTreeMap::new();
+    let mut invalidated_param_bases = BTreeSet::new();
     let mut collection_samples = Vec::new();
     let mut junit_xmls = Vec::new();
     let mut coverage_files = Vec::new();
@@ -222,6 +290,8 @@ fn run_persistent_worker(
     let mut completed_units = 0usize;
     let mut batch_seq = 0usize;
     let mut aborted = false;
+    let mut worker_errored = false;
+    let mut has_collection_error = false;
     let mut serial_worker: Option<WarmWorker> = None;
 
     loop {
@@ -256,12 +326,49 @@ fn run_persistent_worker(
                     err_path: err_path.clone(),
                     extra_pytest_args: python_cmd.extra_pytest_args.clone(),
                     warmed_imports,
+                    in_stream_session: stream_started,
+                    stream_junit_path,
+                    stream_cov_file,
+                    initial_env: Vec::new(),
+                    sync_env: false,
                 });
+            } else if stream_started {
+                if let Ok(Some((fin_out, fin_err))) = finish_stream_session(
+                    &mut stdin,
+                    &line_rx,
+                    &mut child,
+                    &worker_label,
+                    &out_path,
+                    &err_path,
+                    cancel,
+                    &std::sync::atomic::AtomicBool::new(false),
+                ) {
+                    if let Some(ref out_str) = fin_out {
+                        append_output(&mut combined_stdout, out_str);
+                    }
+                    if let Some(ref err_str) = fin_err {
+                        append_output(&mut combined_stderr, err_str);
+                    }
+                }
+                drop(stdin);
+                child.wait();
+                if let Some(handle) = stderr_handle.take() {
+                    let _ = handle.join();
+                }
+                if let Some(ref junit_path) = stream_junit_path {
+                    if let Ok(xml) = fs::read_to_string(junit_path) {
+                        junit_xmls.push(xml);
+                        let _ = fs::remove_file(junit_path);
+                    }
+                }
+                if let Some(cov_file) = stream_cov_file {
+                    coverage_files.push(cov_file);
+                }
             } else {
                 let _ = writeln!(stdin, r#"{{"cmd":"shutdown"}}"#);
                 let _ = stdin.flush();
                 drop(stdin);
-                let _ = child.wait();
+                child.wait();
                 if let Some(handle) = stderr_handle.take() {
                     let _ = handle.join();
                 }
@@ -282,40 +389,92 @@ fn run_persistent_worker(
         batch_new_imports.sort_unstable();
         batch_new_imports.dedup();
         let batch_estimated_sum: f64 = batch.iter().map(|u| u.estimated_secs).sum();
-        let batch_targets: Vec<String> = batch.into_iter().map(|u| u.target).collect();
+        let batch_unit_count = batch.len();
+        let mut batch_targets = Vec::with_capacity(batch_unit_count);
+        for unit in batch {
+            batch_targets.push(unit.target);
+            batch_targets.extend(unit.grouped_targets);
+        }
         let current_seq = batch_seq;
         batch_seq += 1;
-        let unit_junit_path =
-            inject_junit.then(|| temp_dir.join(format!("junit-w{worker_id}-u{current_seq}.xml")));
 
-        let mut pytest_args = Vec::with_capacity(
-            python_cmd.extra_pytest_args.len() + config.extra_args.len() + batch_targets.len() + 2,
-        );
-        pytest_args.extend(python_cmd.extra_pytest_args.iter().cloned());
-        if let Some(ref junit_path) = unit_junit_path {
-            pytest_args.push(format!("--junitxml={}", junit_path.display()));
-        }
-        let batch_cov_file = config
-            .coverage
-            .as_ref()
-            .map(|_| temp_dir.join(format!("coverage-w{worker_id}-u{current_seq}")));
-        if let Some(cov_file) = &batch_cov_file {
-            coverage_files.push(cov_file.clone());
-        }
-        pytest_args.extend(config.extra_args.iter().cloned());
-        pytest_args.extend(batch_targets.iter().cloned());
+        let (unit_junit_path, unit_cov_file, req_line) = if use_stream && stream_started {
+            let line = encode_run_batch_request(
+                &batch_targets,
+                &out_path,
+                &err_path,
+                config.record_timings,
+                &[],
+            );
+            (None, None, line)
+        } else if use_stream {
+            let mut pytest_args = Vec::with_capacity(
+                python_cmd.extra_pytest_args.len()
+                    + config.extra_args.len()
+                    + batch_targets.len()
+                    + 2,
+            );
+            pytest_args.extend(python_cmd.extra_pytest_args.iter().cloned());
+            if let Some(ref junit_path) = stream_junit_path {
+                pytest_args.push(format!("--junitxml={}", junit_path.display()));
+            }
+            pytest_args.extend(config.extra_args.iter().cloned());
+            pytest_args.extend(batch_targets.iter().cloned());
+            let env_owned = initial_env_opt.take().unwrap_or_default();
+            let env_refs: Vec<(&str, &str)> = env_owned
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let line = encode_stream_start_request(
+                &pytest_args,
+                &out_path,
+                &err_path,
+                stream_cov_file.as_deref(),
+                config.record_timings,
+                &env_refs,
+                std::mem::take(&mut sync_env_once),
+            );
+            stream_started = true;
+            (None, None, line)
+        } else {
+            let unit_junit_path = inject_junit
+                .then(|| temp_dir.join(format!("junit-w{worker_id}-u{current_seq}.xml")));
+            let mut pytest_args = Vec::with_capacity(
+                python_cmd.extra_pytest_args.len()
+                    + config.extra_args.len()
+                    + batch_targets.len()
+                    + 2,
+            );
+            pytest_args.extend(python_cmd.extra_pytest_args.iter().cloned());
+            if let Some(ref junit_path) = unit_junit_path {
+                pytest_args.push(format!("--junitxml={}", junit_path.display()));
+            }
+            let batch_cov_file = config
+                .coverage
+                .as_ref()
+                .map(|_| temp_dir.join(format!("coverage-w{worker_id}-u{current_seq}")));
+            pytest_args.extend(config.extra_args.iter().cloned());
+            pytest_args.extend(batch_targets.iter().cloned());
+            let env_owned = initial_env_opt.take().unwrap_or_default();
+            let env_refs: Vec<(&str, &str)> = env_owned
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let line = encode_run_request(
+                &pytest_args,
+                &out_path,
+                &err_path,
+                batch_cov_file.as_deref(),
+                config.record_timings,
+                &env_refs,
+                std::mem::take(&mut sync_env_once),
+            );
+            (unit_junit_path, batch_cov_file, line)
+        };
 
         if let Some(p) = ctx.progress {
             p.worker_start_task(&worker_label, &format_batch_label(&batch_targets));
         }
-        let req_line = encode_run_request(
-            &pytest_args,
-            &out_path,
-            &err_path,
-            batch_cov_file.as_deref(),
-            config.record_timings,
-            &[],
-        );
         if let Err(e) = writeln!(stdin, "{req_line}").and_then(|()| stdin.flush()) {
             child.kill_and_wait();
             mark_failed_batch(&mut failed_files, &batch_targets);
@@ -345,7 +504,7 @@ fn run_persistent_worker(
                 break;
             }
             Ok(ProtocolRead::Eof) => {
-                let _ = child.wait();
+                child.wait();
                 mark_failed_batch(&mut failed_files, &batch_targets);
                 let err_bytes = stderr_handle
                     .take()
@@ -373,8 +532,18 @@ fn run_persistent_worker(
             ));
         };
 
-        completed_units += batch_targets.len();
+        if done.stream_ended {
+            stream_started = false;
+        }
+        if let Some(cov_file) = unit_cov_file {
+            coverage_files.push(cov_file);
+        }
+        completed_units += batch_unit_count;
         let unit_outcome = RunOutcome::from_pytest_exit(done.exit_code);
+        let unit_collection_error = done.exit_code == 2;
+        if unit_collection_error {
+            has_collection_error = true;
+        }
         unit_outcomes.push(unit_outcome);
 
         let batch_stdout = read_worker_output(&out_path, done.out_bytes);
@@ -394,17 +563,19 @@ fn run_persistent_worker(
             TestCounts::default()
         };
         total_counts.merge(&batch_counts);
+        invalidated_param_bases.extend(done.invalidated_param_bases);
         if let Some(p) = ctx.progress {
             p.worker_finish_task(
                 &worker_label,
-                batch_targets.len(),
+                batch_unit_count,
                 LiveCounts::from_test_counts(&batch_counts),
             );
         }
 
-        if unit_outcome != RunOutcome::Passed {
+        let batch_complete = exit_code_has_complete_timings(done.exit_code, config.fail_fast);
+        if !batch_complete {
             mark_failed_batch(&mut failed_files, &batch_targets);
-        } else if config.record_timings {
+        } else if config.record_timings && unit_outcome != RunOutcome::NoTests {
             let need_overhead = current_seq > 0 && batch_new_imports.is_empty();
             if had_plugin_payload && (need_overhead || enable_cold_calibration) {
                 let (testcase_sum, matched) =
@@ -429,13 +600,23 @@ fn run_persistent_worker(
                 &batch_targets,
                 done.file_durations,
                 done.test_durations,
+                done.param_durations,
                 &mut file_durations,
                 &mut test_durations,
+                &mut param_durations,
             );
             if had_plugin_payload {
+                let adjusted_collect_secs = extract_clean_file_collect_durations(
+                    &batch_targets,
+                    &done.mod_collect_durations,
+                    ctx.affinity_by_file,
+                    Some(&warmed_imports),
+                    done.collection_secs,
+                    &mut file_collect_durations,
+                );
                 collection_samples.push(CollectionSample {
                     imports: batch_new_imports.clone(),
-                    secs: done.collection_secs,
+                    secs: adjusted_collect_secs,
                 });
             }
         }
@@ -451,12 +632,52 @@ fn run_persistent_worker(
             }
         }
 
-        if config.fail_fast && unit_outcome == RunOutcome::Failed {
-            abort.store(true, Ordering::SeqCst);
-            let _ = writeln!(stdin, r#"{{"cmd":"shutdown"}}"#);
-            let _ = stdin.flush();
+        let should_abort = should_abort_for_outcome(
+            unit_outcome,
+            unit_collection_error,
+            config.fail_fast,
+            config.continue_on_collection_errors,
+        );
+        if should_abort || done.worker_error {
+            if should_abort {
+                abort.store(true, Ordering::SeqCst);
+            }
+            if done.worker_error {
+                worker_errored = true;
+            }
+            if stream_started {
+                if let Ok(Some((fin_out, fin_err))) = finish_stream_session(
+                    &mut stdin,
+                    &line_rx,
+                    &mut child,
+                    &worker_label,
+                    &out_path,
+                    &err_path,
+                    cancel,
+                    &std::sync::atomic::AtomicBool::new(false),
+                ) {
+                    if let Some(ref out_str) = fin_out {
+                        append_output(&mut combined_stdout, out_str);
+                    }
+                    if let Some(ref err_str) = fin_err {
+                        append_output(&mut combined_stderr, err_str);
+                    }
+                }
+                if let Some(ref junit_path) = stream_junit_path {
+                    if let Ok(xml) = fs::read_to_string(junit_path) {
+                        junit_xmls.push(xml);
+                        let _ = fs::remove_file(junit_path);
+                    }
+                }
+                if let Some(cov_file) = stream_cov_file {
+                    coverage_files.push(cov_file);
+                }
+            } else {
+                let _ = writeln!(stdin, r#"{{"cmd":"shutdown"}}"#);
+                let _ = stdin.flush();
+            }
             drop(stdin);
-            let _ = child.wait();
+            child.wait();
             if let Some(handle) = stderr_handle.take() {
                 let _ = handle.join();
             }
@@ -484,14 +705,18 @@ fn run_persistent_worker(
     let outcome = RunOutcome::aggregate(&unit_outcomes);
     if aborted {
         file_durations.clear();
+        file_collect_durations.clear();
         test_durations.clear();
+        param_durations.clear();
         collection_samples.clear();
     }
-    let worker_startups = if outcome == RunOutcome::Passed && !aborted {
-        vec![startup_secs]
-    } else {
-        Vec::new()
-    };
+    let worker_startups =
+        if !aborted && !worker_errored && failed_files.is_empty() && outcome != RunOutcome::NoTests
+        {
+            vec![startup_secs]
+        } else {
+            Vec::new()
+        };
     let unit_word = if completed_units == 1 {
         "unit"
     } else {
@@ -512,8 +737,13 @@ fn run_persistent_worker(
             stderr: combined_stderr,
             counts: total_counts,
             aborted,
+            collection_error: has_collection_error,
+            incomplete_timings: aborted || has_collection_error || worker_errored,
             file_durations,
+            file_collect_durations,
             test_durations,
+            param_durations,
+            invalidated_param_bases,
             worker_startups,
             startup_overheads: Vec::new(),
             collection_samples,

@@ -80,3 +80,22 @@ python bench\bench_telemetry.py --cwd . --interval 0.1 --timeout 60 -- python -m
 This is separate from, and does not change, the real-repo orchestrator under
 `bench/real_repos/` (which has its own richer Work-Object/rusage telemetry and
 parity checks for cloned GitHub repos).
+
+## Multi-suite performance regression harness (`perf_suite.py`)
+
+For quick before/after agent verification across locally populated suites
+(`bench/.repos/*`, `bench/.excel-suite`, `bench/.generated-suite`), run
+`bench/perf_suite.py`. It captures machine/AC power state and runs up to four
+selectable checks (`auto`, `cold`, `k-filter`, `startup`), with optional JSON
+snapshots and baseline diffing:
+
+```powershell
+# Full regression check across all locally available suites
+python bench/perf_suite.py --json bench/.repos/perf_after.json
+
+# Compare against an earlier snapshot, or include pyox cold head-to-head
+python bench/perf_suite.py --checks auto,cold --with-pyox --compare bench/.repos/perf_before.json
+
+# Interleaved worker_startup_secs A/B against a baseline binary
+python bench/perf_suite.py --checks startup --baseline-bin path/to/baseline/fast-pytest.exe
+```

@@ -168,7 +168,21 @@ impl ManagedChild {
     /// any code (and thus any descendant) can run; a failed job setup is reported as an error
     /// instead of silently degrading to direct-child-only termination.
     pub fn spawn(cmd: &mut Command, label: &str, program: &Path) -> Result<Self, String> {
-        process_tree::prepare_command(cmd);
+        Self::spawn_inner(cmd, label, program, false)
+    }
+
+    /// Like [`Self::spawn`], but also hides any console window for background children on Windows.
+    pub fn spawn_hidden(cmd: &mut Command, label: &str, program: &Path) -> Result<Self, String> {
+        Self::spawn_inner(cmd, label, program, true)
+    }
+
+    fn spawn_inner(
+        cmd: &mut Command,
+        label: &str,
+        program: &Path,
+        hidden: bool,
+    ) -> Result<Self, String> {
+        process_tree::prepare_command(cmd, hidden);
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn `{}` for {label}: {e}", program.display()))?;
@@ -243,6 +257,7 @@ mod process_tree {
     type Handle = *mut c_void;
 
     const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
 
@@ -300,11 +315,16 @@ mod process_tree {
         fn CloseHandle(handle: Handle) -> i32;
     }
 
-    pub fn prepare_command(cmd: &mut Command) {
+    pub fn prepare_command(cmd: &mut Command, hidden: bool) {
         // Keep the process suspended until `Guard::attach` has assigned it to the job
         // object, eliminating the window where a child could spawn descendants outside
-        // the job or exit before being assigned.
-        cmd.creation_flags(CREATE_SUSPENDED);
+        // the job or exit before being assigned. OR in CREATE_NO_WINDOW here because
+        // `Command::creation_flags` replaces any previously set flags.
+        let mut flags = CREATE_SUSPENDED;
+        if hidden {
+            flags |= CREATE_NO_WINDOW;
+        }
+        cmd.creation_flags(flags);
     }
 
     pub struct Guard {
@@ -393,7 +413,7 @@ mod process_tree {
         fn kill(pid: i32, sig: i32) -> i32;
     }
 
-    pub fn prepare_command(cmd: &mut Command) {
+    pub fn prepare_command(cmd: &mut Command, _hidden: bool) {
         // Put the child in its own process group (pgid == child pid) so kill(-pgid)
         // terminates spawned descendants without affecting fast-pytest itself.
         cmd.process_group(0);
@@ -422,7 +442,7 @@ mod process_tree {
 mod process_tree {
     use std::process::{Child, Command};
 
-    pub fn prepare_command(_cmd: &mut Command) {}
+    pub fn prepare_command(_cmd: &mut Command, _hidden: bool) {}
 
     pub struct Guard;
 

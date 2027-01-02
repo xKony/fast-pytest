@@ -3,9 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use super::analysis::has_conftest_split_blocking_scope;
+use super::analysis::{has_conftest_split_blocking_scope, source_uses_pytest_qt_fixture};
 use super::collect_ignore::parse_conftest_collect_ignores;
 use super::paths::{normalize_rel_path, wildcard_match};
+use crate::gui::classify_gui_import_target;
 use crate::imports::extract_import_targets;
 
 /// Statically extracted metadata from a `conftest.py` file.
@@ -141,22 +142,35 @@ fn normalize_conftest_entry(conftest_dir: &str, entry: &str) -> String {
     normalize_rel_path(&joined)
 }
 
-/// Extract split-blocking fixture scope and top-level literal `collect_ignore` /
-/// `collect_ignore_glob` entries from a `conftest.py` source file.
-pub(crate) fn analyze_conftest(source: &str) -> ConftestMetadata {
+/// Extract split-blocking fixture scope, top-level literal `collect_ignore` /
+/// `collect_ignore_glob` entries, direct GUI imports (including `pytest-qt` fixtures),
+/// and raw import targets (for transitive local-module GUI expansion) from a `conftest.py`.
+pub(crate) fn analyze_conftest_with_imports(
+    source: &str,
+    conftest_key: &str,
+) -> (ConftestMetadata, BTreeSet<String>) {
     let (collect_ignore, collect_ignore_glob) = parse_conftest_collect_ignores(source);
-    let gui_imports = extract_import_targets(source, "conftest.py")
+    let import_targets = extract_import_targets(source, conftest_key);
+    let mut gui_imports: BTreeSet<String> = import_targets
         .iter()
-        .filter_map(|target| target.split('.').next())
-        .filter(|top| crate::gui::classify_gui_module(top).is_some())
-        .map(String::from)
+        .filter_map(|target| classify_gui_import_target(target).map(|(name, _)| name.to_string()))
         .collect();
-    ConftestMetadata {
+    if source_uses_pytest_qt_fixture(source) {
+        gui_imports.insert("pytestqt".to_string());
+    }
+    let meta = ConftestMetadata {
         blocks_splitting: has_conftest_split_blocking_scope(source),
         collect_ignore,
         collect_ignore_glob,
         gui_imports,
-    }
+    };
+    (meta, import_targets)
+}
+
+/// Extract static metadata from a `conftest.py` source file (used when import targets
+/// were already extracted separately).
+pub(crate) fn analyze_conftest(source: &str, conftest_key: &str) -> ConftestMetadata {
+    analyze_conftest_with_imports(source, conftest_key).0
 }
 
 pub(crate) fn find_nearest_conftest(key: &str, conftest_dirs: &BTreeSet<String>) -> String {

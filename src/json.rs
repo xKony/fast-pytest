@@ -101,6 +101,29 @@ impl<'a> FlatJsonParser<'a> {
         &self.src[start..self.pos]
     }
 
+    pub(crate) fn parse_string_array(&mut self) -> Option<Vec<String>> {
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.bump_byte() != Some(b'[') {
+            return None;
+        }
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.bump_byte();
+            return Some(items);
+        }
+        loop {
+            self.skip_ws();
+            items.push(self.parse_string()?);
+            self.skip_ws();
+            match self.bump_byte() {
+                Some(b',') => continue,
+                Some(b']') => return Some(items),
+                _ => return None,
+            }
+        }
+    }
+
     pub(crate) fn parse_f64_map(&mut self) -> Option<BTreeMap<String, f64>> {
         self.parse_f64_map_impl(true)
     }

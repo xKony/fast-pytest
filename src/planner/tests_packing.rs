@@ -64,8 +64,8 @@ fn build_plan_should_use_all_requested_buckets_on_shared_import_suite() {
 fn build_plan_should_penalize_duplicating_claimed_heavy_import_into_other_bucket() {
     let build_ctx = |costs: &BTreeMap<String, f64>| {
         let mut builder = PackingBuilder::new(2);
-        let m0 = builder.push_unit("tests/polars_next.py", 0.5, ["bizapp", "polars"], "");
-        let m1 = builder.push_unit("tests/pandas_seed.py", 1.0, ["bizapp", "pandas"], "");
+        let m0 = builder.push_unit("tests/polars_next.py", &[], 0.5, ["bizapp", "polars"], "");
+        let m1 = builder.push_unit("tests/pandas_seed.py", &[], 1.0, ["bizapp", "pandas"], "");
         let (mut ctx, units) = builder.finish(vec![m0, m1], costs);
         // Fix explicit weights to mirror ubiquitous `bizapp` (0.0) and heavy libs.
         let id_of = |name: &str| {
@@ -205,6 +205,7 @@ fn compute_import_weights_should_count_distinct_files_not_split_nodes() {
     for i in 0..50 {
         units.push(WorkUnit {
             target: format!("tests/test_pandas_big.py::test_{i:02}"),
+            grouped_targets: Vec::new(),
             estimated_secs: 0.2,
             affinity_imports: Arc::from(["pandas".to_string()]),
             conftest_dir: String::new(),
@@ -212,6 +213,7 @@ fn compute_import_weights_should_count_distinct_files_not_split_nodes() {
     }
     units.push(WorkUnit {
         target: "tests/test_pandas_small.py".to_string(),
+        grouped_targets: Vec::new(),
         estimated_secs: 0.5,
         affinity_imports: Arc::from(["pandas".to_string()]),
         conftest_dir: String::new(),
@@ -219,6 +221,7 @@ fn compute_import_weights_should_count_distinct_files_not_split_nodes() {
     for i in 0..3 {
         units.push(WorkUnit {
             target: format!("tests/test_helper_{i}.py"),
+            grouped_targets: Vec::new(),
             estimated_secs: 0.5,
             affinity_imports: Arc::from(["helper".to_string()]),
             conftest_dir: String::new(),
@@ -227,6 +230,7 @@ fn compute_import_weights_should_count_distinct_files_not_split_nodes() {
     for i in 0..16 {
         units.push(WorkUnit {
             target: format!("tests/test_unit_{i}.py"),
+            grouped_targets: Vec::new(),
             estimated_secs: 0.1,
             affinity_imports: Arc::from([]),
             conftest_dir: String::new(),
@@ -420,4 +424,164 @@ fn score_work_units_interned_should_match_full_bucket_packing() {
         assert!((summary.max_import_overhead - expected_max_imp).abs() < 1e-12);
         assert!((summary.total_bucket_imports - expected_total_imp).abs() < 1e-12);
     }
+}
+
+#[test]
+fn build_plan_should_sort_static_bucket_files_in_pytest_order_while_keeping_lpt_work_units() {
+    let tests = vec![
+        make_test("tests/test_other.py", &["pkg_other"], "", false),
+        make_test("tests/test_table.py", &["rich"], "", false),
+        make_test("tests/test_box.py", &["rich"], "", false),
+        make_test("tests/a-b/test_2.py", &["rich"], "", false),
+        make_test("tests/a/test_1.py", &["rich"], "", false),
+        make_test("tests/test_a.py", &["rich"], "", false),
+        make_test("tests/test_a/test_3.py", &["rich"], "", false),
+    ];
+    let mut cache = TimingCache::new();
+    cache.insert("tests/test_other.py".to_string(), 6.0);
+    // Assign descending durations opposite to pytest's alphabetical order.
+    cache.insert("tests/test_table.py".to_string(), 2.0);
+    cache.insert("tests/test_box.py".to_string(), 1.5);
+    cache.insert("tests/test_a.py".to_string(), 1.0);
+    cache.insert("tests/test_a/test_3.py".to_string(), 0.8);
+    cache.insert("tests/a-b/test_2.py".to_string(), 0.5);
+    cache.insert("tests/a/test_1.py".to_string(), 0.2);
+
+    let plan = build_plan(&tests, &cache, 2);
+    assert_eq!(plan.parallel_buckets.len(), 2);
+
+    // Dynamic work queue must remain in LPT (slowest-first) order.
+    let work_unit_targets: Vec<&str> = plan.work_units.iter().map(|u| u.target.as_str()).collect();
+    assert_eq!(
+        work_unit_targets,
+        vec![
+            "tests/test_other.py",
+            "tests/test_table.py",
+            "tests/test_box.py",
+            "tests/test_a.py",
+            "tests/test_a/test_3.py",
+            "tests/a-b/test_2.py",
+            "tests/a/test_1.py",
+        ]
+    );
+
+    // Finalized static bucket must be sorted in pytest's directory-entry collection order.
+    let rich_bucket = plan
+        .parallel_buckets
+        .iter()
+        .find(|b| b.files.iter().any(|f| f == "tests/test_table.py"))
+        .expect("rich bucket");
+    assert_eq!(
+        rich_bucket.files,
+        vec![
+            "tests/a/test_1.py".to_string(),
+            "tests/a-b/test_2.py".to_string(),
+            "tests/test_a/test_3.py".to_string(),
+            "tests/test_a.py".to_string(),
+            "tests/test_box.py".to_string(),
+            "tests/test_table.py".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn build_plan_should_sort_split_node_ids_lexicographically_within_static_shard() {
+    let tests = vec![
+        super::tests_plan::make_splittable_test(
+            "tests/test_big.py",
+            &["pandas"],
+            &["test_a", "test_b", "test_c", "test_d"],
+            true,
+        ),
+        make_test("tests/test_other.py", &["polars"], "", false),
+        make_test("tests/test_zebra.py", &["pandas"], "", false),
+    ];
+    let mut cache = TimingCache::new();
+    // Total = 16.0s across 2 workers -> split cutoff = 8.0 * 1.25 = 10.0s, so 12.0s splits.
+    cache.insert("tests/test_other.py".to_string(), 3.0);
+    cache.insert("tests/test_big.py".to_string(), 12.0);
+    // Reverse duration order within the split file so LPT inserts test_d before test_a.
+    cache.insert("tests/test_big.py::test_a".to_string(), 1.5);
+    cache.insert("tests/test_big.py::test_b".to_string(), 2.0);
+    cache.insert("tests/test_big.py::test_c".to_string(), 3.5);
+    cache.insert("tests/test_big.py::test_d".to_string(), 5.0);
+    cache.insert("tests/test_zebra.py".to_string(), 1.0);
+
+    let plan = build_plan(&tests, &cache, 2);
+    assert_eq!(plan.split_files, 1);
+
+    // Every bucket containing multiple items must be sorted in pytest target order.
+    let mut saw_multi_split_bucket = false;
+    for bucket in &plan.parallel_buckets {
+        let mut expected = bucket.files.clone();
+        expected.sort_unstable_by(|a, b| super::packing::cmp_pytest_target_order(a, b));
+        assert_eq!(bucket.files, expected, "bucket {} not sorted", bucket.id);
+        let split_count = bucket
+            .files
+            .iter()
+            .filter(|f| f.starts_with("tests/test_big.py::"))
+            .count();
+        if split_count >= 2 {
+            saw_multi_split_bucket = true;
+        }
+    }
+    assert!(
+        saw_multi_split_bucket,
+        "expected at least one bucket with multiple split nodes: {:?}",
+        plan.parallel_buckets
+    );
+}
+
+#[test]
+fn build_plan_should_account_for_per_file_collect_cost_and_water_fill_past_outliers() {
+    let mut tests = Vec::new();
+    let mut cache = TimingCache::new();
+    // One unsplit slow outlier plus 16 fast files sharing ubiquitous `rich` and tiny
+    // `markdown_it` import cost, with per-file collect cost recorded on fast files.
+    tests.push(make_test(
+        "tests/test_live.py",
+        &["rich", "markdown_it"],
+        "",
+        false,
+    ));
+    cache.insert("tests/test_live.py".to_string(), 2.0);
+    for i in 0..16 {
+        let key = format!("tests/test_small_{i:02}.py");
+        let imps: &[&str] = if i < 12 {
+            &["rich", "markdown_it"]
+        } else {
+            &["rich"]
+        };
+        tests.push(make_test(&key, imps, "", false));
+        cache.insert(key.clone(), 0.01);
+        // Heavy per-file collect cost on half the files, light on the rest.
+        cache.insert(
+            format!("{}{key}", crate::cache::FILE_COLLECT_PREFIX),
+            if i % 2 == 0 { 0.08 } else { 0.01 },
+        );
+    }
+    cache.insert(format!("{IMPORT_COST_PREFIX}markdown_it"), 0.02);
+
+    let plan = build_plan(&tests, &cache, 5);
+    assert_eq!(plan.parallel_buckets.len(), 5);
+    // Bucket 0 gets the 2.0s outlier; the remaining 4 buckets should be tightly balanced
+    // across the 16 fast files instead of cramming 12 files into 2 buckets and starving the rest.
+    let non_outlier: Vec<&Bucket> = plan
+        .parallel_buckets
+        .iter()
+        .filter(|b| !b.files.iter().any(|f| f == "tests/test_live.py"))
+        .collect();
+    assert_eq!(non_outlier.len(), 4);
+    let max_est = non_outlier
+        .iter()
+        .map(|b| b.estimated_secs)
+        .fold(0.0_f64, f64::max);
+    let min_est = non_outlier
+        .iter()
+        .map(|b| b.estimated_secs)
+        .fold(f64::INFINITY, f64::min);
+    assert!(
+        max_est - min_est < 0.15,
+        "expected tight balance across non-outlier buckets: {non_outlier:?}"
+    );
 }

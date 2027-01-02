@@ -18,7 +18,7 @@ Options accept both `--flag value` and `--flag=value` forms. `-j` also accepts `
 
 | Flag | Default | Description |
 | --- | --- | --- |
-| `-j, --jobs <N>` | Auto-tuned from cache (cold fallback: `min(cores, 4)` on Windows, `min(cores, 8)` on Unix) | Number of parallel `pytest` workers (must be `>= 1`). |
+| `-j, --jobs <N>` | Auto-tuned from cache (cold fallback: `min(cores, clamp(cores // 2, 4, 8))` on Windows, `min(cores, 8)` on Unix) | Number of parallel `pytest` workers (must be `>= 1`). |
 | `--root <DIR>` | Current directory | Project root directory used for discovery, config loading, and Git commands. |
 | `--changed` | `false` | Only run test files affected by uncommitted Git changes (Python imports + non-Python fixtures). |
 | `--base <REF>` | None | Implies `--changed`; also include changes since `<REF>...HEAD`. Leading `-` and control characters are rejected. |
@@ -28,12 +28,15 @@ Options accept both `--flag value` and `--flag=value` forms. `-j` also accepts `
 | `--no-cache` | `false` | Disable reading and writing the timing cache. |
 | `--no-split` | `false` | Disable splitting slow outlier files into individual pytest node IDs. |
 | `--split-threshold <F>` | `1.25` | Outlier multiplier over target shard time to trigger file splitting (must be finite and `>= 1.0`). |
-| `--scheduler <MODE>` | `auto` | Parallel scheduling mode: `auto`, `dynamic`, or `static`. |
-| `--static` | — | Alias for `--scheduler static` (pre-assigned LPT shards). |
+| `--scheduler <MODE>` | `auto` | Parallel scheduling mode: `auto` (defaults to streaming `dynamic` when cold, partial (`<80%`), skewed (`>1.25x` LPT imbalance or `>1.50x` heavy-import spread), or single-unit-per-shard heuristics prefer it; `static` when warm and balanced), `dynamic`, or `static`. |
+| `--static` | — | Alias for `--scheduler static` (pre-assigned LPT shards; executes targets in pytest's lexicographical directory/node order within each shard on both cold and warm runs). |
 | `--dynamic` | — | Alias for `--scheduler dynamic` (persistent warm workers with guided micro-batching). |
+| `--threads-per-worker <VAL>` | `auto` | Cap unset native thread-pool env vars (`OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `NUMEXPR_NUM_THREADS`, `POLARS_MAX_THREADS`, `LOKY_MAX_CPU_COUNT`) per worker: `auto` (`max(1, cores // workers)` when running `> 1` concurrent workers), a fixed integer `>= 1`, or `off` to disable. |
+| `--pool` | `false` | Acquire pristine pre-warmed standby Python workers (parked right after `import pytest` with zero user code imported) from a background daemon. Each worker executes one run and exits while replacements warm in the background. On acquisition, the caller's environment snapshot (set, overridden, and unset vars) is synced into the worker; interpreter-startup vars (`VIRTUAL_ENV`, `PYTHONPATH`, `PYTHONHASHSEED`, `PYTHONOPTIMIZE`, `PYTHONNOUSERSITE`, `PYTEST_DISABLE_PLUGIN_AUTOLOAD`) key separate pools. Falls back to direct spawning when explicit file targets are passed. |
+| `--pool-stop` | `false` | Stop the background standby pool for this project and exit. |
 | `--junitxml <PATH>`, `--junit-xml <PATH>` | None | Write a merged JUnit XML report across all shards. Also detected when passed after `--`. |
-| `--dry-run` | `false` | Print planned shards/work queue and exit without running `pytest`. |
-| `-v, --verbose` | `false` | Show full worker stdout/stderr even for passing shards, plus plan details. |
+| `--dry-run` | `false` | Print planned shards/work queue and exit without running `pytest`. Use with `--static` to inspect static alphabetical shard ordering when diagnosing order-dependent suites. |
+| `-v, --verbose` | `false` | Show full worker stdout/stderr even for passing shards, plus plan details. With `--changed` (including `--dry-run`), also print the detected changed files and, for each selected test, its selection reason and shortest dependency chain (e.g. `import: pkg/window.py -> tests/test_export.py`). |
 | `-V, --version` | — | Print version information and exit. |
 | `-h, --help` | — | Print help message and exit. |
 
@@ -45,6 +48,12 @@ When `--pytest` (or `pytest` in `[tool.fast-pytest]`) is not set, `fast-pytest` 
 2. Active `VIRTUAL_ENV` environment variable
 3. `uv run --no-sync pytest` if `<root>/uv.lock` exists and `uv` is on `PATH`
 4. `pytest` on `PATH`
+
+### Order-Dependent Suites & Dynamic LPT Scheduling
+
+In `auto` mode, cold, partial, and skewed runs use streaming `dynamic` scheduling with Longest Processing Time (LPT) ordering. Suites with latent cross-file global-state mutation (for example, a test that mutates module-level state without restoring it, as seen in `Textualize/rich` where `tests/test_table.py` mutates `rich.box.ASCII.__dict__`) can pass under sequential `pytest` or alphabetical cold `--static` shards and still fail when dynamic LPT dispatches the mutating file before the reader on the same worker.
+
+If a suite fails intermittently or differently under `dynamic` / cold `auto` than under sequential `pytest`, pass `--static` (or set `scheduler = "static"` in `[tool.fast-pytest]`) to keep pre-assigned shards. `--static` always executes targets in pytest's lexicographical directory/node order within each shard on both cold and warm runs, while LPT/affinity determines *shard assignment* on warm runs (so cross-file ordering bugs can still surface if shard assignment changes). Fix the shared-state mutation or isolate affected tests with `@pytest.mark.serial` / `--serial-pattern` for long-term determinism.
 
 ### Forwarded Flags with Special Handling
 
@@ -68,6 +77,7 @@ Project defaults can be set under `[tool.fast-pytest]` in `<root>/pyproject.toml
 | `split_outliers` | `split-outliers` | boolean | `true` | Enable/disable splitting slow outlier files. |
 | `split_threshold` | `split-threshold` | float (`>= 1.0`) | `1.25` | Outlier multiplier over target shard time. |
 | `scheduler` | — | string (`"auto"`, `"dynamic"`, `"static"`) | `"auto"` | Default parallel scheduling mode. |
+| `threads_per_worker` | `threads-per-worker` | string or integer (`>= 1`) | `"auto"` | Cap unset native thread-pool env vars per worker (`"auto"`, integer `>= 1`, or `"off"`). |
 
 Unknown keys emit a non-fatal warning to stderr so configs stay forward-compatible across versions.
 
@@ -102,6 +112,7 @@ split_threshold = 1.5
 | `PYTEST_SHARD_ID` | Zero-based shard/worker index (or `serial` / `gui` lane identifier as assigned by the runner). |
 | `PYTEST_SHARD_COUNT` | Total number of parallel workers configured for the run. |
 | `COVERAGE_FILE` | Unique per-worker coverage data path inside the temp directory (set only when `--cov` is passed). |
+| `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `NUMEXPR_NUM_THREADS`, `POLARS_MAX_THREADS`, `LOKY_MAX_CPU_COUNT` | Set only when unset/empty in the inherited environment, according to `--threads-per-worker` (default `auto`: `max(1, cores // workers)` when running `> 1` concurrent workers). |
 
 ### Read by `fast-pytest`
 

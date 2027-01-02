@@ -119,6 +119,7 @@ pub(super) fn find_test_python() -> PathBuf {
 pub(super) fn work_unit(target: &str, estimated_secs: f64) -> WorkUnit {
     WorkUnit {
         target: target.to_string(),
+        grouped_targets: Vec::new(),
         estimated_secs,
         affinity_imports: Arc::from([]),
         conftest_dir: String::new(),
@@ -181,8 +182,13 @@ fn run_accumulator_should_skip_timings_for_aborted_shards_but_keep_counts_and_re
             ..TestCounts::default()
         },
         aborted: false,
+        collection_error: false,
+        incomplete_timings: false,
         file_durations: BTreeMap::from([("tests/test_a.py".to_string(), 0.5)]),
+        file_collect_durations: BTreeMap::new(),
         test_durations: BTreeMap::from([("tests/test_a.py::test_1".to_string(), 0.5)]),
+        param_durations: BTreeMap::new(),
+        invalidated_param_bases: std::collections::BTreeSet::new(),
         worker_startups: vec![0.15],
         startup_overheads: vec![0.1],
         collection_samples: Vec::new(),
@@ -200,8 +206,13 @@ fn run_accumulator_should_skip_timings_for_aborted_shards_but_keep_counts_and_re
             ..TestCounts::default()
         },
         aborted: true,
+        collection_error: false,
+        incomplete_timings: true,
         file_durations: BTreeMap::from([("tests/test_b.py".to_string(), 0.4)]),
+        file_collect_durations: BTreeMap::new(),
         test_durations: BTreeMap::from([("tests/test_b.py::test_2".to_string(), 0.4)]),
+        param_durations: BTreeMap::new(),
+        invalidated_param_bases: std::collections::BTreeSet::new(),
         worker_startups: vec![0.25],
         startup_overheads: vec![0.2],
         collection_samples: vec![CollectionSample {
@@ -245,6 +256,7 @@ fn make_plan(parallel_workers: usize, unit_count: usize) -> ExecutionPlan {
         split_files: 0,
         split_test_count: 0,
         has_cold_estimates: false,
+        expected_param_sets: std::collections::BTreeMap::new(),
     }
 }
 
@@ -299,8 +311,8 @@ fn resolve_dynamic_dispatch_should_enable_for_python_module_pytest() {
 }
 
 #[test]
-fn should_abort_on_lane_result_should_handle_errors_and_fail_fast() {
-    let make_shard = |outcome, aborted| ShardResult {
+fn should_abort_on_lane_result_should_handle_errors_fail_fast_and_collection_errors() {
+    let make_shard = |outcome, aborted, collection_error| ShardResult {
         label: "gui".to_string(),
         outcome,
         elapsed: Duration::from_millis(10),
@@ -308,8 +320,13 @@ fn should_abort_on_lane_result_should_handle_errors_and_fail_fast() {
         stderr: String::new(),
         counts: TestCounts::default(),
         aborted,
+        collection_error,
+        incomplete_timings: aborted || collection_error,
         file_durations: BTreeMap::new(),
+        file_collect_durations: BTreeMap::new(),
         test_durations: BTreeMap::new(),
+        param_durations: BTreeMap::new(),
+        invalidated_param_bases: std::collections::BTreeSet::new(),
         worker_startups: Vec::new(),
         startup_overheads: Vec::new(),
         collection_samples: Vec::new(),
@@ -318,22 +335,41 @@ fn should_abort_on_lane_result_should_handle_errors_and_fail_fast() {
     };
 
     let err_res: Result<ShardResult, String> = Err("spawn failed".to_string());
-    assert!(should_abort_on_lane_result(&err_res, false));
-    assert!(should_abort_on_lane_result(&err_res, true));
+    assert!(should_abort_on_lane_result(&err_res, false, false));
+    assert!(should_abort_on_lane_result(&err_res, true, true));
     assert!(should_abort_on_lane_result(
-        &Ok(make_shard(RunOutcome::Failed, false)),
-        true
-    ));
-    assert!(!should_abort_on_lane_result(
-        &Ok(make_shard(RunOutcome::Failed, false)),
+        &Ok(make_shard(RunOutcome::Failed, false, false)),
+        true,
         false
     ));
     assert!(!should_abort_on_lane_result(
-        &Ok(make_shard(RunOutcome::Failed, true)),
+        &Ok(make_shard(RunOutcome::Failed, false, false)),
+        false,
+        false
+    ));
+    assert!(!should_abort_on_lane_result(
+        &Ok(make_shard(RunOutcome::Failed, true, false)),
+        true,
+        false
+    ));
+    assert!(!should_abort_on_lane_result(
+        &Ok(make_shard(RunOutcome::Passed, false, false)),
+        true,
+        false
+    ));
+    assert!(should_abort_on_lane_result(
+        &Ok(make_shard(RunOutcome::Failed, false, true)),
+        false,
+        false
+    ));
+    assert!(!should_abort_on_lane_result(
+        &Ok(make_shard(RunOutcome::Failed, false, true)),
+        false,
         true
     ));
     assert!(!should_abort_on_lane_result(
-        &Ok(make_shard(RunOutcome::Passed, false)),
-        true
+        &Ok(make_shard(RunOutcome::Failed, true, true)),
+        false,
+        false
     ));
 }

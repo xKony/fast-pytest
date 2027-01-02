@@ -636,11 +636,32 @@ fn work_queue_cold_calibration_should_keep_pure_and_import_scales_separate() {
         .iter()
         .all(|u| u.target.starts_with("tests/heavy_")));
 
-    // All 30 remaining pure units (30 * 0.01s = 0.30s <= MIN_BATCH_SECS 0.75s) fit in 1 batch.
-    let pure_batch = queue.pop_batch(0).expect("pure batch");
-    assert!(pure_batch.is_pure);
-    assert_eq!(pure_batch.units.len(), 30);
+    // Remaining 30 pure units drain as pure batches bounded by COLD_MAX_BATCH_UNITS (8).
+    let mut pure_sizes = Vec::new();
+    while let Some(pure_batch) = queue.pop_batch(0) {
+        assert!(pure_batch.is_pure);
+        pure_sizes.push(pure_batch.units.len());
+    }
+    assert_eq!(pure_sizes, vec![8, 8, 8, 6]);
     assert_eq!(queue.remaining(), 0);
+}
+
+#[test]
+fn work_queue_cold_mode_should_taper_initial_uncalibrated_batch_before_samples_arrive() {
+    let units: Vec<WorkUnit> = (0..12)
+        .map(|i| unit(&format!("tests/test_{i:02}.py"), 0.05, &[], ""))
+        .collect();
+    let mut queue = WorkQueue::new(units, 2);
+    queue.enable_cold_calibration();
+
+    // Before any cold calibration sample arrives, initial batches cap at 4 units (#192).
+    let first = queue.pop_batch(0).expect("initial batch");
+    assert_eq!(first.units.len(), 4);
+
+    // Once a calibration sample arrives, batches expand up to COLD_MAX_BATCH_UNITS (8).
+    queue.record_cold_duration_sample(true, 0.20, 0.08);
+    let second = queue.pop_batch(0).expect("calibrated batch");
+    assert_eq!(second.units.len(), 8);
 }
 
 #[test]

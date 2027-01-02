@@ -4,11 +4,12 @@ mod stdlib;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use crate::gui::classify_gui_module;
+use crate::gui::classify_gui_import_target;
 
-#[cfg(test)]
-pub(crate) use lexer::for_each_logical_code_line;
-pub(crate) use lexer::{for_each_logical_code_line_with_all_strings, split_unquoted_semicolons};
+pub(crate) use lexer::{
+    for_each_logical_code_line, for_each_logical_code_line_with_all_strings,
+    split_unquoted_semicolons,
+};
 pub use stdlib::is_stdlib;
 
 /// Canonical Python module path derived from a normalized relative `.py` file key.
@@ -105,10 +106,8 @@ where
     let mut affinity = affinity_imports_from_targets(direct_targets);
     let mut gui_imports = BTreeSet::new();
     for target in direct_targets {
-        if let Some(top) = target.split('.').next() {
-            if classify_gui_module(top).is_some() {
-                gui_imports.insert(top.to_string());
-            }
+        if let Some((gui_name, _)) = classify_gui_import_target(target) {
+            gui_imports.insert(gui_name.to_string());
         }
     }
     let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -180,9 +179,9 @@ fn enqueue_local_targets<F>(
                 if !is_stdlib(child_top) {
                     affinity.insert(child_top.to_string());
                 }
-                if classify_gui_module(child_top).is_some() {
-                    gui_imports.insert(child_top.to_string());
-                }
+            }
+            if let Some((gui_name, _)) = classify_gui_import_target(child) {
+                gui_imports.insert(gui_name.to_string());
             }
         }
         if depth + 1 < MAX_TRANSITIVE_IMPORT_DEPTH {
@@ -208,6 +207,7 @@ pub(crate) fn import_idf_weight(doc_freq: usize, total_docs: usize) -> f64 {
 pub(crate) struct ImportTargetExtractor {
     module_path: Option<ModulePath>,
     active_from_base: Option<String>,
+    type_checking_indent: Option<usize>,
     targets: BTreeSet<String>,
 }
 
@@ -216,6 +216,7 @@ impl ImportTargetExtractor {
         Self {
             module_path: ModulePath::from_file_key(importer_file_key),
             active_from_base: None,
+            type_checking_indent: None,
             targets: BTreeSet::new(),
         }
     }
@@ -223,6 +224,20 @@ impl ImportTargetExtractor {
     pub(crate) fn process_line(&mut self, raw_code: &str) {
         let line = raw_code.trim();
         if line.is_empty() {
+            return;
+        }
+        let indent = leading_indent(raw_code);
+        if let Some(tc_indent) = self.type_checking_indent {
+            if indent > tc_indent {
+                return;
+            }
+            self.type_checking_indent = None;
+        }
+        if let Some(inline_body) = strip_type_checking_if(line) {
+            self.active_from_base = None;
+            if inline_body.is_empty() {
+                self.type_checking_indent = Some(indent);
+            }
             return;
         }
         for statement in split_unquoted_semicolons(line) {
@@ -344,6 +359,31 @@ fn resolve_relative_module(pkg_parts: &[String], raw_mod: &str) -> Option<String
         base.extend(remainder.split('.'));
     }
     Some(base.join("."))
+}
+
+fn leading_indent(line: &str) -> usize {
+    let mut width = 0usize;
+    for b in line.bytes() {
+        match b {
+            b' ' => width += 1,
+            b'\t' => width += 4,
+            _ => break,
+        }
+    }
+    width
+}
+
+/// Returns `Some(inline_body)` when `line` starts an `if TYPE_CHECKING:` (or
+/// `if typing.TYPE_CHECKING:`) guard whose body never executes at runtime.
+fn strip_type_checking_if(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("if ")?;
+    let (cond, body) = rest.split_once(':')?;
+    let cond = cond.trim();
+    let is_tc = cond == "TYPE_CHECKING"
+        || cond
+            .strip_suffix(".TYPE_CHECKING")
+            .is_some_and(is_valid_dotted_ident);
+    is_tc.then_some(body.trim())
 }
 
 fn is_valid_ident(s: &str) -> bool {
@@ -623,6 +663,36 @@ import alpha, \\
         assert!(targets.contains("b"));
         assert!(targets.contains("pkg2.c"));
         assert!(!targets.contains("d"));
+    }
+
+    #[test]
+    fn extract_import_targets_should_skip_type_checking_blocks() {
+        let src = r#"
+from typing import TYPE_CHECKING
+import real_top
+
+if TYPE_CHECKING:
+    import _typeshed
+    from fake_stub import (
+        Foo,
+        Bar,
+    )
+    if True:
+        import nested_fake
+else:
+    import runtime_fallback
+
+if typing.TYPE_CHECKING: import inline_fake
+import after_tc
+"#;
+        let targets = extract_import_targets(src, "tests/test_tc.py");
+        assert!(targets.contains("real_top"));
+        assert!(targets.contains("runtime_fallback"));
+        assert!(targets.contains("after_tc"));
+        assert!(!targets.contains("_typeshed"));
+        assert!(!targets.contains("fake_stub"));
+        assert!(!targets.contains("nested_fake"));
+        assert!(!targets.contains("inline_fake"));
     }
 
     #[test]

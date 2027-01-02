@@ -112,43 +112,59 @@ fn estimate_target_bucket_secs_interned(
     worker_count: usize,
     lib_test_secs: &mut [f64],
 ) -> f64 {
-    let test_total_est: f64 = work_units.iter().map(|u| u.estimated_secs).sum();
-    if ctx.positive_cost_imports.is_empty() {
-        return (test_total_est / worker_count as f64).max(0.1);
-    }
+    let mut test_total_est: f64 = work_units.iter().map(|u| u.estimated_secs).sum();
+    let mut est_total_import_secs = 0.0_f64;
+    if !ctx.positive_cost_imports.is_empty() {
+        lib_test_secs.fill(0.0);
+        for unit in work_units {
+            for &imp_id in ctx.unit_import_ids(unit) {
+                if ctx.import_costs[imp_id].is_some() {
+                    lib_test_secs[imp_id] += unit.estimated_secs;
+                }
+            }
+        }
 
-    lib_test_secs.fill(0.0);
-    for unit in work_units {
-        for &imp_id in ctx.unit_import_ids(unit) {
-            if ctx.import_costs[imp_id].is_some() {
-                lib_test_secs[imp_id] += unit.estimated_secs;
+        let mut unique_import_secs = 0.0_f64;
+        for &(imp_id, cost) in &ctx.positive_cost_imports {
+            if lib_test_secs[imp_id] > 0.0 {
+                unique_import_secs += cost;
+            }
+        }
+        if unique_import_secs > 0.0 {
+            let initial_avg =
+                ((test_total_est + unique_import_secs) / worker_count as f64).max(0.01);
+            for &(imp_id, cost) in &ctx.positive_cost_imports {
+                let lib_secs = lib_test_secs[imp_id];
+                if lib_secs > 0.0 {
+                    let per_shard_cap = (initial_avg - cost).max(0.01);
+                    let min_shards = (lib_secs / per_shard_cap)
+                        .ceil()
+                        .clamp(1.0, worker_count as f64);
+                    est_total_import_secs += min_shards * cost;
+                }
             }
         }
     }
 
-    let mut unique_import_secs = 0.0_f64;
-    for &(imp_id, cost) in &ctx.positive_cost_imports {
-        if lib_test_secs[imp_id] > 0.0 {
-            unique_import_secs += cost;
+    // Water-fill past unsplit outlier units that each occupy a full bucket on their own so
+    // their excess duration does not inflate the fair-share target for the remaining
+    // buckets and starve trailing shards (#235).
+    let mut rem_workers = worker_count;
+    let mut rem_units = work_units;
+    let mut avg = ((test_total_est + est_total_import_secs) / rem_workers as f64).max(0.01);
+    while rem_workers > 1 && rem_units.len() > rem_workers {
+        let head = &rem_units[0];
+        let head_load = head.estimated_secs + head.empty_import_secs;
+        if head_load <= avg {
+            break;
         }
+        test_total_est = (test_total_est - head.estimated_secs).max(0.0);
+        est_total_import_secs = (est_total_import_secs - head.empty_import_secs).max(0.0);
+        rem_workers -= 1;
+        rem_units = &rem_units[1..];
+        avg = ((test_total_est + est_total_import_secs) / rem_workers as f64).max(0.01);
     }
-    if unique_import_secs <= 0.0 {
-        return (test_total_est / worker_count as f64).max(0.1);
-    }
-
-    let initial_avg = ((test_total_est + unique_import_secs) / worker_count as f64).max(0.1);
-    let mut est_total_import_secs = 0.0_f64;
-    for &(imp_id, cost) in &ctx.positive_cost_imports {
-        let lib_secs = lib_test_secs[imp_id];
-        if lib_secs > 0.0 {
-            let per_shard_cap = (initial_avg - cost).max(0.1);
-            let min_shards = (lib_secs / per_shard_cap)
-                .ceil()
-                .clamp(1.0, worker_count as f64);
-            est_total_import_secs += min_shards * cost;
-        }
-    }
-    ((test_total_est + est_total_import_secs) / worker_count as f64).max(0.1)
+    avg
 }
 
 fn run_pack_interned(
@@ -291,6 +307,7 @@ fn run_pack_interned(
         scratch.estimated_secs[best_idx] += unit.estimated_secs;
         if scratch.emit_buckets {
             scratch.bucket_files[best_idx].push(unit.target.to_string());
+            scratch.bucket_files[best_idx].extend(unit.extra_targets.iter().cloned());
         }
         for &imp_id in ctx.unit_import_ids(unit) {
             if scratch.bucket_imports.insert(best_idx, imp_id) {
@@ -340,6 +357,21 @@ pub(super) fn score_work_units_interned(
     }
 }
 
+/// Compare pytest target strings (`path/to/test_file.py` or `path/to/test_file.py::node`)
+/// in pytest's default directory-entry lexicographical collection order: compare `/` path
+/// components first so `tests/a/test_1.py` precedes `tests/a-b/test_2.py` and
+/// `tests/test_a/test_1.py` precedes `tests/test_a.py`, then compare node IDs within the
+/// same file.
+pub(super) fn cmp_pytest_target_order(a: &str, b: &str) -> Ordering {
+    let (a_file, a_node) = a.split_once("::").unwrap_or((a, ""));
+    let (b_file, b_node) = b.split_once("::").unwrap_or((b, ""));
+    a_file
+        .split('/')
+        .cmp(b_file.split('/'))
+        .then_with(|| a_node.cmp(b_node))
+        .then_with(|| a.cmp(b))
+}
+
 pub(super) fn pack_work_units_interned(
     ctx: &PackingContext<'_>,
     work_units: &[InternedUnit<'_>],
@@ -354,9 +386,13 @@ pub(super) fn pack_work_units_interned(
             continue;
         }
         let id = buckets.len();
+        let mut files = std::mem::take(&mut scratch.bucket_files[idx]);
+        // Preserve pytest's default lexicographical collection/execution order within
+        // each static shard after LPT shard assignment finishes (#171).
+        files.sort_unstable_by(|a, b| cmp_pytest_target_order(a, b));
         buckets.push(Bucket {
             id,
-            files: std::mem::take(&mut scratch.bucket_files[idx]),
+            files,
             estimated_secs: scratch.estimated_secs[idx],
             import_overhead_secs: scratch.import_secs[idx],
             affinity_groups: summarize_affinity(

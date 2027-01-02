@@ -28,6 +28,8 @@ const LINEAR_SCAN_THRESHOLD: usize = 8;
 /// of non-Python files change in a single branch.
 pub(super) struct ChangedDataMatcher {
     count: usize,
+    /// Changed non-Python paths in matcher-index order.
+    files: Vec<String>,
     has_direct_match: Vec<AtomicBool>,
     ext_groups: Vec<ExtGroup>,
     /// Trie over present-extension suffixes for a single scan per source file.
@@ -88,6 +90,7 @@ impl ChangedDataMatcher {
         let mut fallback_dir_ids: Vec<usize> = Vec::new();
 
         let mut count = 0usize;
+        let mut files: Vec<String> = Vec::new();
 
         for changed in changed_files {
             let Some(df) = ChangedDataFile::from_changed_path(changed) else {
@@ -95,6 +98,7 @@ impl ChangedDataMatcher {
             };
             let idx = count;
             count += 1;
+            files.push(changed.clone());
 
             let ext_idx = df.ext.as_ref().map(|ext| {
                 if let Some(&i) = ext_to_idx.get(ext) {
@@ -213,6 +217,7 @@ impl ChangedDataMatcher {
 
         Self {
             count,
+            files,
             has_direct_match,
             ext_groups,
             ext_trie,
@@ -230,6 +235,11 @@ impl ChangedDataMatcher {
 
     pub(super) fn len(&self) -> usize {
         self.count
+    }
+
+    /// Path of the changed non-Python file at matcher index `idx`.
+    pub(super) fn changed_file(&self, idx: usize) -> &str {
+        &self.files[idx]
     }
 
     pub(super) fn is_empty(&self) -> bool {

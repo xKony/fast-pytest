@@ -106,9 +106,25 @@ def clone_or_update_repo(
     *,
     update: bool = False,
 ) -> dict[str, Any]:
-    """Clone `spec` into `work_dir/<owner>__<repo>` (or reuse it) and check out `spec.ref`."""
+    """Clone `spec` into `work_dir/<owner>__<repo>` (or reuse an existing clone) and check out `spec.ref`."""
     work_dir.mkdir(parents=True, exist_ok=True)
     repo_dir = work_dir / spec.dir_name
+    if not (repo_dir / ".git").exists():
+        legacy_dir = work_dir / spec.name
+        if (legacy_dir / ".git").exists():
+            origin = _run_cmd(
+                ["git", "remote", "get-url", "origin"], cwd=legacy_dir, check=False
+            ).stdout.strip()
+            try:
+                origin_spec = parse_repo_spec(origin)
+            except ValueError:
+                origin_spec = None
+            if (
+                origin_spec is not None
+                and origin_spec.owner.lower() == spec.owner.lower()
+                and origin_spec.name.lower() == spec.name.lower()
+            ):
+                repo_dir = legacy_dir
     cloned_fresh = False
 
     if not (repo_dir / ".git").exists():
@@ -383,6 +399,13 @@ def ensure_venv(
             req_paths = [Path(r) if os.path.isabs(r) else repo_dir / r for r in requirements]
         else:
             req_paths = _detect_requirement_files(repo_dir)
+            plain_req = repo_dir / "requirements.txt"
+            if plain_req.is_file() and plain_req not in req_paths and not pip_packages:
+                print(
+                    f"warning: skipping root requirements.txt in {repo_dir.name}; "
+                    "pass --requirements requirements.txt or --pip-package if tests require it",
+                    file=sys.stderr,
+                )
 
         chosen_extras = extras if extras is not None else _detect_pyproject_extras(repo_dir)
         chosen_dep_groups = (

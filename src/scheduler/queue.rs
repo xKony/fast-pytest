@@ -5,11 +5,11 @@ use crate::cache::target_file_key;
 use crate::imports::import_idf_weight;
 use crate::planner::WorkUnit;
 
-/// Default warm `pytest.main()` invocation overhead (seconds) used to prevent tail batch
-/// shredding before any warm batch sample has been observed.
+/// Default warm streaming `perform_collect()` batch overhead (seconds) used to prevent
+/// excessive tail batch shredding before any warm batch sample has been observed.
 pub(super) const DEFAULT_BATCH_OVERHEAD_SECS: f64 = 0.15;
 
-/// Lower and upper bounds (seconds) when updating the learned warm `pytest.main()` overhead.
+/// Lower and upper bounds (seconds) when updating the learned warm batch overhead.
 const MIN_BATCH_OVERHEAD_SECS: f64 = 0.05;
 const MAX_BATCH_OVERHEAD_SECS: f64 = 0.50;
 
@@ -477,8 +477,7 @@ impl WorkQueue {
     }
 
     /// Number of units still waiting to be dispatched.
-    #[cfg(test)]
-    pub(super) const fn remaining(&self) -> usize {
+    pub(crate) const fn remaining(&self) -> usize {
         self.pending.len()
     }
 

@@ -1,6 +1,8 @@
 mod analysis;
 mod collect_ignore;
 mod conftest;
+mod fixture_groups;
+mod k_filter;
 mod paths;
 mod resolver;
 #[cfg(test)]
@@ -14,8 +16,10 @@ use std::sync::OnceLock;
 pub(crate) use analysis::analyze_python_source;
 use conftest::add_ancestor_conftest_gui_imports;
 pub(crate) use conftest::{
-    analyze_conftest, find_nearest_conftest, has_ancestor_in, ConftestIgnoreRules, ConftestMetadata,
+    analyze_conftest, analyze_conftest_with_imports, find_nearest_conftest, has_ancestor_in,
+    ConftestIgnoreRules, ConftestMetadata,
 };
+pub use k_filter::{extract_simple_k_terms, filter_tests_by_k_terms};
 pub(crate) use paths::{
     dir_is_pruned_from_root, matches_python_files, relative_to_root, split_node_id_target,
 };
@@ -95,8 +99,16 @@ pub struct TestFile {
     pub is_serial: bool,
     /// Statically discovered base pytest node IDs in this file (e.g. `file.py::test_a`).
     pub test_nodes: BTreeSet<String>,
+    /// Groups of >= 2 test node IDs sharing a `scope="module"` or `scope="class"` fixture
+    /// that must remain in the same pytest invocation when splitting this file.
+    pub fixture_groups: Vec<Vec<String>>,
     /// True if this file is safe to split into individual test node IDs.
     pub split_safe: bool,
+    /// Sum of literal integer counts from `parametrize(..., range(N))` decorators
+    /// used only to improve cold-start duration estimation.
+    pub parametrize_range_hint: usize,
+    /// General cold-start cost hint (milliseconds) from static slow-runtime cues (#192).
+    pub cold_cost_hint_ms: u32,
 }
 
 /// Discover test files under `root` using forwarded pytest CLI config overrides.
@@ -191,21 +203,32 @@ pub fn discover_test_files_with_config(
         &conftest_entries,
         PARALLEL_READ_THRESHOLD,
         |(norm_dir, conftest_path)| {
-            read_python_source(conftest_path)
-                .map(|source| (norm_dir.as_str(), analyze_conftest(&source)))
+            let conftest_key = if norm_dir.is_empty() {
+                "conftest.py".to_string()
+            } else {
+                format!("{norm_dir}/conftest.py")
+            };
+            read_python_source(conftest_path).map(|source| {
+                let (meta, import_targets) = analyze_conftest_with_imports(&source, &conftest_key);
+                (norm_dir.as_str(), meta, import_targets)
+            })
         },
     );
     let mut blocked_conftest_dirs = BTreeSet::new();
     let mut conftest_gui_imports: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut conftest_import_targets: Vec<(String, BTreeSet<String>)> = Vec::new();
     let mut ignore_rules = ConftestIgnoreRules::default();
     for check in conftest_checks {
-        let (norm_dir, meta) = check?;
+        let (norm_dir, meta, import_targets) = check?;
         if meta.blocks_splitting {
             blocked_conftest_dirs.insert(norm_dir.to_string());
         }
         ignore_rules.push(norm_dir, &meta.collect_ignore, &meta.collect_ignore_glob);
         if !meta.gui_imports.is_empty() {
             conftest_gui_imports.insert(norm_dir.to_string(), meta.gui_imports);
+        }
+        if !import_targets.is_empty() {
+            conftest_import_targets.push((norm_dir.to_string(), import_targets));
         }
     }
 
@@ -225,17 +248,24 @@ pub fn discover_test_files_with_config(
             let analysis = analyze_python_source(&source, key, pattern_serial);
             let conftest_dir = find_nearest_conftest(key, &conftest_dirs);
             let split_safe = analysis.split_safe && !has_ancestor_in(key, &blocked_conftest_dirs);
+            let mut gui_imports = BTreeSet::new();
+            if analysis.uses_qt_fixture {
+                gui_imports.insert("pytestqt".to_string());
+            }
 
             Ok::<(TestFile, BTreeSet<String>), String>((
                 TestFile {
                     key: key.clone(),
                     affinity_imports: BTreeSet::new(),
-                    gui_imports: BTreeSet::new(),
+                    gui_imports,
                     is_gui_serial: false,
                     conftest_dir,
                     is_serial: analysis.is_serial,
                     test_nodes: analysis.test_nodes,
+                    fixture_groups: analysis.fixture_groups,
                     split_safe,
+                    parametrize_range_hint: analysis.parametrize_range_hint,
+                    cold_cost_hint_ms: analysis.cold_cost_hint_ms,
                 },
                 analysis.import_targets,
             ))
@@ -252,18 +282,29 @@ pub fn discover_test_files_with_config(
     }
 
     {
-        let seed_targets: Vec<&BTreeSet<String>> = analyzed_entries
-            .iter()
-            .map(|(_, targets)| targets)
-            .collect();
+        let mut seed_targets: Vec<&BTreeSet<String>> =
+            Vec::with_capacity(analyzed_entries.len() + conftest_import_targets.len());
+        seed_targets.extend(analyzed_entries.iter().map(|(_, targets)| targets));
+        seed_targets.extend(conftest_import_targets.iter().map(|(_, targets)| targets));
         prewarm_transitive_local_modules(&mut resolver, &seed_targets);
     }
 
+    for (norm_dir, targets) in &conftest_import_targets {
+        let (_, expanded_gui) =
+            expand_affinity_and_gui_imports(targets, |target| resolver.lookup(target));
+        if !expanded_gui.is_empty() {
+            conftest_gui_imports
+                .entry(norm_dir.clone())
+                .or_default()
+                .extend(expanded_gui);
+        }
+    }
+
     for (mut test, import_targets) in analyzed_entries {
-        let (affinity_imports, gui_imports) =
+        let (affinity_imports, expanded_gui) =
             expand_affinity_and_gui_imports(&import_targets, |target| resolver.lookup(target));
         test.affinity_imports = affinity_imports;
-        test.gui_imports = gui_imports;
+        test.gui_imports.extend(expanded_gui);
         add_ancestor_conftest_gui_imports(&test.key, &conftest_gui_imports, &mut test.gui_imports);
         if let Some(target) = node_targets.get(&test.key) {
             test.key = target.clone();
@@ -273,4 +314,26 @@ pub fn discover_test_files_with_config(
     }
 
     Ok(results)
+}
+
+/// Detect top-level local test package directory names (such as `"tests"` or `"test"`)
+/// that hold discovered test files and are not mirrored under `src/`, so import-cost
+/// attribution skips them while preserving intra-suite affinity credits (#190).
+pub fn detect_local_test_packages(root: &Path, tests: &[TestFile]) -> BTreeSet<String> {
+    let mut excluded = BTreeSet::new();
+    for test in tests {
+        let Some((top, _)) = test.key.split_once('/') else {
+            continue;
+        };
+        if !(top.eq_ignore_ascii_case("tests") || top.eq_ignore_ascii_case("test")) {
+            continue;
+        }
+        if excluded.contains(top) {
+            continue;
+        }
+        if root.join(top).is_dir() && !root.join("src").join(top).exists() {
+            excluded.insert(top.to_string());
+        }
+    }
+    excluded
 }

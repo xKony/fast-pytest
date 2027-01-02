@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,9 +16,36 @@ pub(super) enum ProtocolRead {
     Eof,
 }
 
+pub(super) enum WorkerChild {
+    Direct(ManagedChild),
+    Pooled(std::net::TcpStream),
+}
+
+impl WorkerChild {
+    pub(super) fn kill_and_wait(&mut self) {
+        match self {
+            Self::Direct(child) => child.kill_and_wait(),
+            Self::Pooled(stream) => {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
+
+    pub(super) fn wait(&mut self) {
+        match self {
+            Self::Direct(child) => {
+                let _ = child.wait();
+            }
+            Self::Pooled(stream) => {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
+}
+
 pub(super) fn recv_done_line(
     rx: &mpsc::Receiver<std::io::Result<String>>,
-    child: &mut ManagedChild,
+    child: &mut WorkerChild,
     label: &str,
     cancel: &AtomicBool,
     abort: &AtomicBool,
@@ -58,7 +85,7 @@ fn parse_prog_line(line: &str) -> Option<(LiveCounts, &str)> {
 
 pub(super) fn recv_protocol_line(
     rx: &mpsc::Receiver<std::io::Result<String>>,
-    child: &mut ManagedChild,
+    child: &mut WorkerChild,
     label: &str,
     cancel: &AtomicBool,
     abort: &AtomicBool,
@@ -107,7 +134,12 @@ pub(crate) struct TimingPayload {
     pub collection_secs: f64,
     pub counts: Option<TestCounts>,
     pub file_durations: BTreeMap<String, f64>,
+    pub mod_collect_durations: BTreeMap<String, f64>,
     pub test_durations: BTreeMap<String, f64>,
+    pub param_durations: BTreeMap<String, f64>,
+    pub invalidated_param_bases: BTreeSet<String>,
+    pub stream_ended: bool,
+    pub worker_error: bool,
 }
 
 fn normalize_worker_newlines(content: String) -> String {
@@ -139,7 +171,12 @@ pub(super) struct DonePayload {
     pub(super) collection_secs: f64,
     pub(super) counts: Option<TestCounts>,
     pub(super) file_durations: BTreeMap<String, f64>,
+    pub(super) mod_collect_durations: BTreeMap<String, f64>,
     pub(super) test_durations: BTreeMap<String, f64>,
+    pub(super) param_durations: BTreeMap<String, f64>,
+    pub(super) invalidated_param_bases: BTreeSet<String>,
+    pub(super) stream_ended: bool,
+    pub(super) worker_error: bool,
 }
 
 fn split_next_token(s: &str) -> (&str, &str) {
@@ -194,7 +231,12 @@ pub(super) fn parse_done_line(line: &str) -> Option<DonePayload> {
         collection_secs: timing.collection_secs,
         counts: timing.counts,
         file_durations: timing.file_durations,
+        mod_collect_durations: timing.mod_collect_durations,
         test_durations: timing.test_durations,
+        param_durations: timing.param_durations,
+        invalidated_param_bases: timing.invalidated_param_bases,
+        stream_ended: timing.stream_ended,
+        worker_error: timing.worker_error,
     })
 }
 
@@ -230,8 +272,17 @@ pub(crate) fn parse_timing_payload_json(json: &str) -> Option<TimingPayload> {
             "f" => {
                 out.file_durations = parser.parse_f64_map()?;
             }
+            "mc" => {
+                out.mod_collect_durations = parser.parse_f64_map()?;
+            }
             "t" => {
                 out.test_durations = parser.parse_f64_map()?;
+            }
+            "p" => {
+                out.param_durations = parser.parse_f64_map()?;
+            }
+            "pi" => {
+                out.invalidated_param_bases = parser.parse_string_array()?.into_iter().collect();
             }
             "collect" => {
                 if let Ok(secs) = parser.parse_number_token().parse::<f64>() {
@@ -239,6 +290,12 @@ pub(crate) fn parse_timing_payload_json(json: &str) -> Option<TimingPayload> {
                         out.collection_secs = secs;
                     }
                 }
+            }
+            "se" => {
+                out.stream_ended = parser.parse_number_token() == "1";
+            }
+            "werr" => {
+                out.worker_error = parser.parse_number_token() == "1";
             }
             _ => return None,
         }
@@ -296,6 +353,40 @@ fn parse_counts_object(parser: &mut FlatJsonParser<'_>) -> Option<TestCounts> {
     }
 }
 
+/// Parsed response from a persistent streaming worker's `SESSION_DONE` protocol line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SessionDonePayload {
+    pub(super) exit_code: i32,
+    pub(super) out_bytes: Option<u64>,
+    pub(super) err_bytes: Option<u64>,
+}
+
+pub(super) fn parse_session_done_line(line: &str) -> Option<SessionDonePayload> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix("SESSION_DONE ")?.trim_start();
+    let (code_str, after_code) = split_next_token(rest);
+    let exit_code = code_str.parse::<i32>().ok()?;
+    let (out_bytes, err_bytes) = if after_code.is_empty() {
+        (None, None)
+    } else {
+        let (out_tok, after_out) = split_next_token(after_code);
+        let (err_tok, _) = split_next_token(after_out);
+        let parse_opt_size = |tok: &str| -> Option<Option<u64>> {
+            let signed = tok.parse::<i64>().ok()?;
+            Some((signed >= 0).then_some(signed as u64))
+        };
+        match (parse_opt_size(out_tok), parse_opt_size(err_tok)) {
+            (Some(ob), Some(eb)) => (ob, eb),
+            _ => (None, None),
+        }
+    };
+    Some(SessionDonePayload {
+        exit_code,
+        out_bytes,
+        err_bytes,
+    })
+}
+
 pub(super) fn encode_run_request(
     args: &[String],
     out_path: &Path,
@@ -303,8 +394,74 @@ pub(super) fn encode_run_request(
     cov_file: Option<&Path>,
     record_timings: bool,
     env_overrides: &[(&str, &str)],
+    sync_env: bool,
 ) -> String {
-    let mut json = String::from(r#"{"cmd":"run","args":["#);
+    encode_cmd_request(
+        "run",
+        args,
+        out_path,
+        err_path,
+        cov_file,
+        record_timings,
+        env_overrides,
+        sync_env,
+    )
+}
+
+pub(super) fn encode_stream_start_request(
+    args: &[String],
+    out_path: &Path,
+    err_path: &Path,
+    cov_file: Option<&Path>,
+    record_timings: bool,
+    env_overrides: &[(&str, &str)],
+    sync_env: bool,
+) -> String {
+    encode_cmd_request(
+        "stream_start",
+        args,
+        out_path,
+        err_path,
+        cov_file,
+        record_timings,
+        env_overrides,
+        sync_env,
+    )
+}
+
+pub(super) fn encode_run_batch_request(
+    args: &[String],
+    out_path: &Path,
+    err_path: &Path,
+    record_timings: bool,
+    env_overrides: &[(&str, &str)],
+) -> String {
+    encode_cmd_request(
+        "run_batch",
+        args,
+        out_path,
+        err_path,
+        None,
+        record_timings,
+        env_overrides,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_cmd_request(
+    cmd: &str,
+    args: &[String],
+    out_path: &Path,
+    err_path: &Path,
+    cov_file: Option<&Path>,
+    record_timings: bool,
+    env_overrides: &[(&str, &str)],
+    sync_env: bool,
+) -> String {
+    let mut json = String::from(r#"{"cmd":"#);
+    push_json_string(&mut json, cmd);
+    json.push_str(r#","args":["#);
     for (i, arg) in args.iter().enumerate() {
         if i > 0 {
             json.push(',');
@@ -321,6 +478,9 @@ pub(super) fn encode_run_request(
     }
     if !record_timings {
         json.push_str(r#","record_timings":false"#);
+    }
+    if sync_env {
+        json.push_str(r#","sync_env":true"#);
     }
     if !env_overrides.is_empty() {
         json.push_str(r#","env":{"#);
@@ -351,13 +511,27 @@ mod tests {
             Some(Path::new(r"C:\tmp\.cov")),
             true,
             &[],
+            false,
         );
         assert!(req.contains(r#""cmd":"run""#));
         assert!(req.contains(r#"foo\"bar"#));
         assert!(req.contains(r#"C:\\tmp\\out.txt"#));
         assert!(req.contains(r#""cov_file":"C:\\tmp\\.cov""#));
         assert!(!req.contains("record_timings"));
+        assert!(!req.contains("sync_env"));
         assert!(!req.contains(r#""env":"#));
+
+        let req_sync = encode_run_request(
+            &[],
+            Path::new("out.txt"),
+            Path::new("err.txt"),
+            None,
+            true,
+            &[("FOO", "bar")],
+            true,
+        );
+        assert!(req_sync.contains(r#""sync_env":true"#));
+        assert!(req_sync.contains(r#""env":{"FOO":"bar"}"#));
 
         let req_no_timings = encode_run_request(
             &[],
@@ -366,6 +540,7 @@ mod tests {
             None,
             false,
             &[("PYTEST_SHARD_ID", "serial"), ("PYTEST_SHARD_COUNT", "1")],
+            false,
         );
         assert!(req_no_timings.contains(r#""record_timings":false"#));
         assert!(req_no_timings
@@ -476,5 +651,23 @@ mod tests {
 
         assert!(parse_prog_line("DONE 0 0.5\n").is_none());
         assert!(parse_prog_line("PROG bad 0 0 0 x\n").is_none());
+    }
+
+    #[test]
+    fn parse_done_line_should_parse_stream_ended_and_worker_error_flags() {
+        let fatal_no_counts = parse_done_line(r#"DONE 1 0.120000 0 64 {"se":1,"werr":1}"#)
+            .expect("DONE with se and werr");
+        assert_eq!(fatal_no_counts.exit_code, 1);
+        assert!(fatal_no_counts.counts.is_none());
+        assert!(fatal_no_counts.stream_ended);
+        assert!(fatal_no_counts.worker_error);
+
+        let mid_stream_err = parse_done_line(
+            r#"DONE 1 0.250000 0 64 {"c":{"passed":1,"failed":0,"errors":0,"skipped":0,"xfailed":0,"xpassed":0,"deselected":0,"rerun":0,"subtests_passed":0},"f":{},"t":{},"collect":0.01,"werr":1}"#,
+        )
+        .expect("DONE with counts and werr");
+        assert!(mid_stream_err.counts.is_some());
+        assert!(!mid_stream_err.stream_ended);
+        assert!(mid_stream_err.worker_error);
     }
 }

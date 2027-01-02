@@ -109,6 +109,7 @@ def main(args):
         split_files: 0,
         split_test_count: 0,
         has_cold_estimates: false,
+        expected_param_sets: std::collections::BTreeMap::new(),
     };
     let config = RunConfig {
         root: tmp.path().to_path_buf(),
@@ -118,9 +119,12 @@ def main(args):
         junit_output: Some(merged_xml.clone()),
         coverage: None,
         fail_fast: true,
+        continue_on_collection_errors: false,
         scheduler: SchedulerMode::Dynamic,
         explicit_files: Vec::new(),
         pytest_addopts_env: None,
+        threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
+        use_pool: false,
     };
     let cancel = AtomicBool::new(false);
     let mut reported = Vec::new();
@@ -246,6 +250,7 @@ def main(args):
         split_files: 0,
         split_test_count: 0,
         has_cold_estimates: false,
+        expected_param_sets: std::collections::BTreeMap::new(),
     };
     let config = RunConfig {
         root: tmp.path().to_path_buf(),
@@ -255,9 +260,12 @@ def main(args):
         junit_output: None,
         coverage: None,
         fail_fast: true,
+        continue_on_collection_errors: false,
         scheduler: SchedulerMode::Dynamic,
         explicit_files: Vec::new(),
         pytest_addopts_env: None,
+        threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
+        use_pool: false,
     };
     let cancel = AtomicBool::new(false);
     let mut reported_count = 0usize;
@@ -339,6 +347,7 @@ def main(args):
         split_files: 0,
         split_test_count: 0,
         has_cold_estimates: false,
+        expected_param_sets: std::collections::BTreeMap::new(),
     };
     let config = RunConfig {
         root: tmp.path().to_path_buf(),
@@ -348,9 +357,12 @@ def main(args):
         junit_output: None,
         coverage: None,
         fail_fast: false,
+        continue_on_collection_errors: false,
         scheduler: SchedulerMode::Dynamic,
         explicit_files: Vec::new(),
         pytest_addopts_env: None,
+        threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
+        use_pool: false,
     };
     let cancel = AtomicBool::new(false);
     let start = Instant::now();
@@ -445,18 +457,21 @@ def main(args, plugins=None):
         work_units: vec![
             WorkUnit {
                 target: "tests/test_numpy.py".to_string(),
+                grouped_targets: Vec::new(),
                 estimated_secs: 3.0,
                 affinity_imports: Arc::from(["numpy".to_string()]),
                 conftest_dir: String::new(),
             },
             WorkUnit {
                 target: "tests/test_polars_1.py".to_string(),
+                grouped_targets: Vec::new(),
                 estimated_secs: 2.0,
                 affinity_imports: Arc::from(["polars".to_string(), "openpyxl".to_string()]),
                 conftest_dir: String::new(),
             },
             WorkUnit {
                 target: "tests/test_polars_2.py".to_string(),
+                grouped_targets: Vec::new(),
                 estimated_secs: 1.0,
                 affinity_imports: Arc::from(["polars".to_string(), "openpyxl".to_string()]),
                 conftest_dir: String::new(),
@@ -473,6 +488,7 @@ def main(args, plugins=None):
         split_files: 0,
         split_test_count: 0,
         has_cold_estimates: false,
+        expected_param_sets: std::collections::BTreeMap::new(),
     };
     let config = RunConfig {
         root: tmp.path().to_path_buf(),
@@ -482,9 +498,12 @@ def main(args, plugins=None):
         junit_output: None,
         coverage: None,
         fail_fast: false,
+        continue_on_collection_errors: false,
         scheduler,
         explicit_files: Vec::new(),
         pytest_addopts_env: None,
+        threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
+        use_pool: false,
     };
     let cancel = AtomicBool::new(false);
 
@@ -618,6 +637,7 @@ def main(args, plugins=None):
         }],
         work_units: vec![WorkUnit {
             target: "tests/test_slow.py".to_string(),
+            grouped_targets: Vec::new(),
             estimated_secs: 5.0,
             affinity_imports: Arc::from([]),
             conftest_dir: String::new(),
@@ -629,6 +649,7 @@ def main(args, plugins=None):
         split_files: 0,
         split_test_count: 0,
         has_cold_estimates: false,
+        expected_param_sets: std::collections::BTreeMap::new(),
     };
     let config = RunConfig {
         root: tmp.path().to_path_buf(),
@@ -638,9 +659,12 @@ def main(args, plugins=None):
         junit_output: None,
         coverage: None,
         fail_fast: true,
+        continue_on_collection_errors: false,
         scheduler: SchedulerMode::Dynamic,
         explicit_files: Vec::new(),
         pytest_addopts_env: None,
+        threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
+        use_pool: false,
     };
     let cancel = AtomicBool::new(false);
     let start = Instant::now();

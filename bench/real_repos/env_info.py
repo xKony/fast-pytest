@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes as wintypes
 import datetime as dt
+import json
 import os
 import platform
 import re
@@ -17,7 +18,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 # Standard Windows 10/11 effective power-mode overlay GUIDs.
 _WIN_OVERLAY_GUIDS: dict[str, str] = {
@@ -163,10 +164,12 @@ def _run_text(cmd: list[str], timeout: float = 5.0) -> str | None:
             cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, UnicodeError):
         return None
     if proc.returncode != 0:
         return None
@@ -566,12 +569,157 @@ class _PosixTreeRamSampler:
                 break
 
 
+def _collect_tree_pids(root_pid: int, children_by_ppid: dict[int, list[int]]) -> set[int]:
+    tree: set[int] = set()
+    stack = [root_pid]
+    while stack:
+        cur = stack.pop()
+        if cur in tree:
+            continue
+        tree.add(cur)
+        stack.extend(children_by_ppid.get(cur, ()))
+    return tree
+
+
+def _win_snapshot_toolhelp() -> list[tuple[int, int, str]]:
+    """List (pid, ppid, exe_name) via Win32 ToolHelp32 without spawning PowerShell/WMI."""
+    th32cs_snapprocess = 0x00000002
+    invalid_handle = ctypes.c_void_p(-1).value
+    max_path = 260
+
+    class _ProcessEntry32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * max_path),
+        ]
+
+    k32 = ctypes.windll.kernel32
+    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    k32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ProcessEntry32W)]
+    k32.Process32FirstW.restype = wintypes.BOOL
+    k32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_ProcessEntry32W)]
+    k32.Process32NextW.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = wintypes.BOOL
+
+    snap = k32.CreateToolhelp32Snapshot(th32cs_snapprocess, 0)
+    if not snap or snap == invalid_handle:
+        return []
+    entries: list[tuple[int, int, str]] = []
+    try:
+        entry = _ProcessEntry32W()
+        entry.dwSize = ctypes.sizeof(_ProcessEntry32W)
+        ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            entries.append((int(entry.th32ProcessID), int(entry.th32ParentProcessID), entry.szExeFile))
+            ok = k32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        k32.CloseHandle(snap)
+    return entries
+
+
+def _win_best_effort_cmdlines(pids: set[int], timeout: float) -> dict[int, str]:
+    if not pids:
+        return {}
+    pid_filter = " OR ".join(f"ProcessId={pid}" for pid in sorted(pids))
+    try:
+        raw = _run_text(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                (
+                    f"Get-CimInstance Win32_Process -Filter '{pid_filter}' | "
+                    "Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress"
+                ),
+            ],
+            timeout=timeout,
+        )
+    except UnicodeError:
+        return {}
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return {}
+    rows = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
+    out: dict[int, str] = {}
+    for row in rows:
+        try:
+            pid = int(row.get("ProcessId"))
+        except (TypeError, ValueError):
+            continue
+        cmd = row.get("CommandLine")
+        if isinstance(cmd, str) and cmd:
+            out[pid] = cmd
+    return out
+
+
+def capture_process_tree_snapshot(root_pid: int, timeout: float = 5.0) -> str:
+    """Return a human-readable snapshot of ``root_pid`` and its live descendants."""
+    if sys.platform == "win32":
+        entries = _win_snapshot_toolhelp()
+        if not entries:
+            return f"failed to snapshot Windows process tree for root PID {root_pid}\n"
+        children: dict[int, list[int]] = {}
+        by_pid: dict[int, tuple[int, str]] = {}
+        for pid, ppid, name in entries:
+            by_pid[pid] = (ppid, name)
+            children.setdefault(ppid, []).append(pid)
+        tree_pids = _collect_tree_pids(root_pid, children)
+        cmdlines = _win_best_effort_cmdlines(tree_pids, timeout=timeout)
+        lines = [f"root_pid={root_pid} matched={len(tree_pids)}"]
+        for pid in sorted(tree_pids):
+            meta = by_pid.get(pid)
+            if meta is None:
+                continue
+            ppid, name = meta
+            cmd = cmdlines.get(pid, "")
+            suffix = f" cmd={cmd}" if cmd else ""
+            lines.append(f"pid={pid} ppid={ppid} name={name}{suffix}")
+        return "\n".join(lines) + "\n"
+
+    raw = _run_text(["ps", "-axo", "pid,ppid,stat,args"], timeout=timeout)
+    if not raw:
+        return f"failed to snapshot POSIX process tree for root PID {root_pid}\n"
+    children = {}
+    by_pid_text: dict[int, str] = {}
+    for line in raw.splitlines()[1:]:
+        parts = line.strip().split(None, 3)
+        if len(parts) < 3:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+        except ValueError:
+            continue
+        children.setdefault(ppid, []).append(pid)
+        by_pid_text[pid] = line.strip()
+    tree_pids = sorted(_collect_tree_pids(root_pid, children))
+    lines = [f"root_pid={root_pid} matched={len(tree_pids)}"]
+    for pid in tree_pids:
+        if pid in by_pid_text:
+            lines.append(by_pid_text[pid])
+    return "\n".join(lines) + "\n"
+
+
 def run_monitored_subprocess(
     cmd: list[str],
     *,
     cwd: Path | str,
     env: dict[str, str] | None = None,
     timeout_secs: float | None = None,
+    on_timeout: Callable[[int], None] | None = None,
 ) -> tuple[int, str, str, bool, dict[str, Any]]:
     """Run a command and capture process-tree peak RAM (MiB) and CPU time (seconds).
 
@@ -634,6 +782,11 @@ def run_monitored_subprocess(
             except subprocess.TimeoutExpired as exc:
                 timed_out = True
                 exit_code = -1
+                if on_timeout is not None:
+                    try:
+                        on_timeout(proc.pid)
+                    except Exception:
+                        pass
                 terminated_tree = False
                 if assigned_to_job and job_handle is not None:
                     try:
@@ -698,6 +851,11 @@ def run_monitored_subprocess(
     except subprocess.TimeoutExpired as exc:
         timed_out = True
         exit_code = -1
+        if on_timeout is not None:
+            try:
+                on_timeout(proc.pid)
+            except Exception:
+                pass
         try:
             os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
         except OSError:

@@ -609,3 +609,107 @@ fn discover_should_propagate_ancestor_conftest_gui_imports() {
         );
     }
 }
+
+#[test]
+fn discover_should_detect_transitive_conftest_tkinter_pil_imagetk_and_qt_fixtures() {
+    let tmp = crate::process::TempDir::create().expect("create temp dir");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("gui_pkg")).unwrap();
+    fs::create_dir_all(root.join("tests/tk_suite")).unwrap();
+    fs::write(root.join("gui_pkg/__init__.py"), "").unwrap();
+    fs::write(root.join("gui_pkg/tk_wrapper.py"), "import _tkinter\n").unwrap();
+    fs::write(
+        root.join("tests/tk_suite/conftest.py"),
+        "from gui_pkg.tk_wrapper import *\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/tk_suite/test_indirect.py"),
+        "def test_indirect(): pass\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_imagetk.py"),
+        "from PIL import ImageTk\ndef test_img(): pass\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_pil_headless.py"),
+        "from PIL import Image\ndef test_headless(): pass\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("tests/test_qt_fixture.py"),
+        "def test_widget(qtbot, tmp_path):\n    assert qtbot is not None\n",
+    )
+    .unwrap();
+
+    let tests = discover_test_files_with_config(root, &[], &[], &PytestConfig::default())
+        .expect("discover tests");
+    let by_key: std::collections::HashMap<&str, &TestFile> =
+        tests.iter().map(|t| (t.key.as_str(), t)).collect();
+
+    assert!(
+        by_key["tests/tk_suite/test_indirect.py"]
+            .gui_imports
+            .contains("_tkinter"),
+        "transitive conftest.py GUI import must propagate: {:?}",
+        by_key["tests/tk_suite/test_indirect.py"].gui_imports
+    );
+    assert!(
+        by_key["tests/test_imagetk.py"]
+            .gui_imports
+            .contains("PIL.ImageTk"),
+        "PIL.ImageTk must be classified as GUI: {:?}",
+        by_key["tests/test_imagetk.py"].gui_imports
+    );
+    assert!(
+        by_key["tests/test_pil_headless.py"].gui_imports.is_empty(),
+        "headless PIL.Image must stay non-GUI: {:?}",
+        by_key["tests/test_pil_headless.py"].gui_imports
+    );
+    assert!(
+        by_key["tests/test_qt_fixture.py"]
+            .gui_imports
+            .contains("pytestqt"),
+        "qtbot fixture parameter must mark file as GUI: {:?}",
+        by_key["tests/test_qt_fixture.py"].gui_imports
+    );
+}
+
+#[test]
+fn detect_local_test_packages_should_match_top_level_test_dirs_only() {
+    let guard = crate::process::TempDir::create().expect("create temp dir");
+    let root = guard.path();
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::create_dir_all(root.join("rich")).unwrap();
+    fs::create_dir_all(root.join("src/test")).unwrap();
+    fs::create_dir_all(root.join("test")).unwrap();
+    fs::write(root.join("tests/test_a.py"), "def test_a(): pass\n").unwrap();
+    fs::write(root.join("rich/test_b.py"), "def test_b(): pass\n").unwrap();
+    fs::write(root.join("test/test_c.py"), "def test_c(): pass\n").unwrap();
+
+    let make = |key: &str| TestFile {
+        key: key.to_string(),
+        affinity_imports: BTreeSet::new(),
+        gui_imports: BTreeSet::new(),
+        is_gui_serial: false,
+        conftest_dir: String::new(),
+        is_serial: false,
+        test_nodes: BTreeSet::new(),
+        fixture_groups: Vec::new(),
+        split_safe: true,
+        parametrize_range_hint: 0,
+        cold_cost_hint_ms: 0,
+    };
+    let excluded = super::detect_local_test_packages(
+        root,
+        &[
+            make("tests/test_a.py"),
+            make("rich/test_b.py"),
+            make("test/test_c.py"),
+            make("test_root.py"),
+        ],
+    );
+    assert_eq!(excluded, BTreeSet::from(["tests".to_string()]));
+}

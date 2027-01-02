@@ -41,6 +41,7 @@ fn run_plan_should_stream_shards_and_capture_timings_only_for_passing_shards() {
         split_files: 0,
         split_test_count: 0,
         has_cold_estimates: false,
+        expected_param_sets: std::collections::BTreeMap::new(),
     };
     let config = RunConfig {
         root: tmp.path().to_path_buf(),
@@ -50,9 +51,12 @@ fn run_plan_should_stream_shards_and_capture_timings_only_for_passing_shards() {
         junit_output: None,
         coverage: None,
         fail_fast: false,
+        continue_on_collection_errors: false,
         scheduler: SchedulerMode::Static,
         explicit_files: Vec::new(),
         pytest_addopts_env: None,
+        threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
+        use_pool: false,
     };
     let cancel = AtomicBool::new(false);
     let mut streamed_labels = Vec::new();
@@ -68,14 +72,14 @@ fn run_plan_should_stream_shards_and_capture_timings_only_for_passing_shards() {
     assert!(summary.updated_timings.contains_key("tests/test_a.py"));
     assert!(summary.updated_timings.contains_key("tests/test_serial.py"));
     assert!(
-        !summary.updated_timings.contains_key("tests/test_fail.py"),
-        "failed shard timings must not be recorded: {:?}",
+        summary.updated_timings.contains_key("tests/test_fail.py"),
+        "completed non-fail-fast exit-1 shard must retain timings (#179): {:?}",
         summary.updated_timings
     );
 }
 
 #[test]
-fn run_shard_process_should_split_chunks_and_clear_timings_when_a_chunk_fails() {
+fn run_shard_process_should_split_chunks_and_retain_completed_exit1_timings_without_fail_fast() {
     let tmp = TempDir::create().expect("create test temp dir");
     let pytest_cmd = create_stub_pytest(tmp.path());
     let config = RunConfig {
@@ -86,9 +90,12 @@ fn run_shard_process_should_split_chunks_and_clear_timings_when_a_chunk_fails() 
         junit_output: None,
         coverage: None,
         fail_fast: false,
+        continue_on_collection_errors: false,
         scheduler: SchedulerMode::Static,
         explicit_files: Vec::new(),
         pytest_addopts_env: None,
+        threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
+        use_pool: false,
     };
     let files = vec![
         "tests/test_pass.py".to_string(),
@@ -106,6 +113,7 @@ fn run_shard_process_should_split_chunks_and_clear_timings_when_a_chunk_fails() 
         static_plugin: None,
         affinity_by_file: None,
         serial_affinity_imports: None,
+        param_guards_path: None,
         progress: None,
     };
 
@@ -114,12 +122,28 @@ fn run_shard_process_should_split_chunks_and_clear_timings_when_a_chunk_fails() 
         .expect("run_shard_process");
 
     assert_eq!(sr.outcome, RunOutcome::Failed);
+    assert!(!sr.incomplete_timings);
     assert!(sr.stdout.contains("ARG=tests/test_pass.py"));
     assert!(sr.stdout.contains("ARG=tests/test_fail.py"));
     assert!(
-        sr.file_durations.is_empty(),
-        "shard with a failing chunk must clear collected timings"
+        sr.file_durations.contains_key("tests/test_pass.py")
+            && sr.file_durations.contains_key("tests/test_fail.py"),
+        "completed non-fail-fast exit-1 chunks must preserve timings (#179): {:?}",
+        sr.file_durations
     );
+}
+
+#[test]
+fn exit_code_has_complete_timings_should_drop_collection_errors_and_fail_fast_exit1() {
+    use crate::runner::exit_code_has_complete_timings;
+    assert!(exit_code_has_complete_timings(0, false));
+    assert!(exit_code_has_complete_timings(0, true));
+    assert!(exit_code_has_complete_timings(1, false));
+    assert!(!exit_code_has_complete_timings(1, true));
+    assert!(!exit_code_has_complete_timings(2, false));
+    assert!(!exit_code_has_complete_timings(3, false));
+    assert!(!exit_code_has_complete_timings(4, false));
+    assert!(exit_code_has_complete_timings(5, false));
 }
 
 #[test]
@@ -135,9 +159,12 @@ fn run_shard_process_should_skip_junitxml_injection_when_user_supplies_it() {
         junit_output: None,
         coverage: None,
         fail_fast: false,
+        continue_on_collection_errors: false,
         scheduler: SchedulerMode::Static,
         explicit_files: Vec::new(),
         pytest_addopts_env: None,
+        threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
+        use_pool: false,
     };
     let files = vec!["tests/test_a.py".to_string()];
     let junit_path = tmp.path().join("junit-shard-0.xml");
@@ -152,6 +179,7 @@ fn run_shard_process_should_skip_junitxml_injection_when_user_supplies_it() {
         static_plugin: None,
         affinity_by_file: None,
         serial_affinity_imports: None,
+        param_guards_path: None,
         progress: None,
     };
 
@@ -187,6 +215,7 @@ fn run_plan_should_abort_when_cancelled() {
         split_files: 0,
         split_test_count: 0,
         has_cold_estimates: false,
+        expected_param_sets: std::collections::BTreeMap::new(),
     };
     let config = RunConfig {
         root: tmp.path().to_path_buf(),
@@ -196,9 +225,12 @@ fn run_plan_should_abort_when_cancelled() {
         junit_output: None,
         coverage: None,
         fail_fast: false,
+        continue_on_collection_errors: false,
         scheduler: SchedulerMode::Static,
         explicit_files: Vec::new(),
         pytest_addopts_env: None,
+        threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
+        use_pool: false,
     };
     let cancel = AtomicBool::new(true);
     let mut callbacks = 0;
@@ -242,6 +274,7 @@ fn run_plan_should_merge_junit_xml_and_skip_serial_lane_on_fail_fast() {
         split_files: 0,
         split_test_count: 0,
         has_cold_estimates: false,
+        expected_param_sets: std::collections::BTreeMap::new(),
     };
     let config = RunConfig {
         root: tmp.path().to_path_buf(),
@@ -251,9 +284,12 @@ fn run_plan_should_merge_junit_xml_and_skip_serial_lane_on_fail_fast() {
         junit_output: Some(merged_xml.clone()),
         coverage: None,
         fail_fast: true,
+        continue_on_collection_errors: false,
         scheduler: SchedulerMode::Static,
         explicit_files: Vec::new(),
         pytest_addopts_env: None,
+        threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
+        use_pool: false,
     };
     let cancel = AtomicBool::new(false);
     let mut streamed_labels = Vec::new();
@@ -325,6 +361,11 @@ def main(args, plugins=None):
         print("=== 1 failed in 0.03s ===")
         return 1
     return 0
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(main(sys.argv[1:]))
 "#;
     fs::write(tmp.path().join("pytest.py"), stub_pytest).expect("write stub pytest.py");
 
@@ -363,6 +404,7 @@ def main(args, plugins=None):
         split_files: 0,
         split_test_count: 0,
         has_cold_estimates: false,
+        expected_param_sets: std::collections::BTreeMap::new(),
     };
     let config = RunConfig {
         root: tmp.path().to_path_buf(),
@@ -372,16 +414,19 @@ def main(args, plugins=None):
         junit_output: Some(merged_xml.clone()),
         coverage: None,
         fail_fast: true,
+        continue_on_collection_errors: false,
         scheduler: SchedulerMode::Static,
         explicit_files: Vec::new(),
         pytest_addopts_env: None,
+        threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
+        use_pool: false,
     };
     let cancel = AtomicBool::new(false);
     let mut reported = Vec::new();
 
-    // A tiny command-line budget forces one file per chunk so shard-0 completes a
-    // chunk before a sibling's fail-fast aborts it mid-flight.
-    let summary = run_plan_with_options(&plan, &config, 1, &cancel, None, |sr| {
+    // A tiny command-line budget on the non-plugin wrapper path forces one file per
+    // chunk so shard-0 completes a chunk before a sibling's fail-fast aborts it mid-flight.
+    let summary = run_plan_with_options(&plan, &config, 1, &cancel, Some(None), |sr| {
         reported.push((
             sr.label.clone(),
             sr.aborted,
@@ -464,6 +509,7 @@ def main(args):
         split_files: 0,
         split_test_count: 0,
         has_cold_estimates: false,
+        expected_param_sets: std::collections::BTreeMap::new(),
     };
     let config = RunConfig {
         root: tmp.path().to_path_buf(),
@@ -473,9 +519,12 @@ def main(args):
         junit_output: None,
         coverage: None,
         fail_fast: false,
+        continue_on_collection_errors: false,
         scheduler: SchedulerMode::Static,
         explicit_files: Vec::new(),
         pytest_addopts_env: None,
+        threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
+        use_pool: false,
     };
     let cancel = AtomicBool::new(false);
     let start = Instant::now();
@@ -527,6 +576,7 @@ def main(args, plugins=None):
         }],
         work_units: vec![WorkUnit {
             target: "tests/test_a.py".to_string(),
+            grouped_targets: Vec::new(),
             estimated_secs: 0.3,
             affinity_imports: Arc::from(["pandas".to_string()]),
             conftest_dir: String::new(),
@@ -538,6 +588,7 @@ def main(args, plugins=None):
         split_files: 0,
         split_test_count: 0,
         has_cold_estimates: false,
+        expected_param_sets: std::collections::BTreeMap::new(),
     };
     let config = RunConfig {
         root: tmp.path().to_path_buf(),
@@ -547,9 +598,12 @@ def main(args, plugins=None):
         junit_output: None,
         coverage: None,
         fail_fast: false,
+        continue_on_collection_errors: false,
         scheduler: SchedulerMode::Static,
         explicit_files: Vec::new(),
         pytest_addopts_env: None,
+        threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
+        use_pool: false,
     };
     let cancel = AtomicBool::new(false);
 
@@ -600,6 +654,7 @@ def main(args, plugins=None):
         split_files: 0,
         split_test_count: 0,
         has_cold_estimates: false,
+        expected_param_sets: std::collections::BTreeMap::new(),
     };
     let config = RunConfig {
         root: tmp.path().to_path_buf(),
@@ -609,9 +664,12 @@ def main(args, plugins=None):
         junit_output: None,
         coverage: None,
         fail_fast: false,
+        continue_on_collection_errors: false,
         scheduler: SchedulerMode::Static,
         explicit_files: Vec::new(),
         pytest_addopts_env: None,
+        threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
+        use_pool: false,
     };
     let cancel = AtomicBool::new(false);
 
@@ -621,4 +679,88 @@ def main(args, plugins=None):
     assert_eq!(summary.outcome, RunOutcome::Passed);
     assert_eq!(summary.collection_samples.len(), 1);
     assert_eq!(summary.collection_samples[0].imports, vec!["openpyxl"]);
+}
+
+#[test]
+fn run_plan_static_should_use_args_file_without_chunking_on_small_cmdline_limit() {
+    let python = find_test_python();
+    let tmp = TempDir::create().expect("create test temp dir");
+    let stub_pytest = r#"
+class _FakeReport:
+    def __init__(self, nodeid, when, outcome, duration):
+        self.nodeid = nodeid
+        self.when = when
+        self.outcome = outcome
+        self.duration = duration
+
+
+def main(args, plugins=None):
+    assert plugins, "expected _TimingPlugin"
+    plugin = plugins[0]
+    plugin.pytest_configure(None)
+    plugin.pytest_sessionstart(None)
+    plugin.pytest_collection_finish(None)
+    targets = [a for a in args if a.endswith('.py') or '::' in a]
+    print(f"INVOKED_COUNT={len(targets)}")
+    for t in targets:
+        print(f"TARGET={t}")
+        plugin.pytest_runtest_logreport(_FakeReport(f"{t}::test_ok" if "::" not in t else t, "call", "passed", 0.05))
+    plugin.pytest_sessionfinish(None, 0)
+    return 0
+"#;
+    fs::write(tmp.path().join("pytest.py"), stub_pytest).expect("write stub pytest.py");
+
+    let files = vec![
+        "tests/test_make.py::test_a[0]".to_string(),
+        "tests/test_make.py::test_a[1]".to_string(),
+        "tests/test_make.py::test_a[2]".to_string(),
+        "tests/test_other.py".to_string(),
+    ];
+    let plan = ExecutionPlan {
+        parallel_buckets: vec![Bucket {
+            id: 0,
+            files,
+            estimated_secs: 0.2,
+            import_overhead_secs: 0.0,
+            affinity_groups: vec![],
+        }],
+        work_units: vec![],
+        gui_files: vec![],
+        gui_folded_files: Vec::new(),
+        serial_files: vec![],
+        serial_affinity_imports: vec![],
+        split_files: 0,
+        split_test_count: 0,
+        has_cold_estimates: false,
+        expected_param_sets: std::collections::BTreeMap::new(),
+    };
+    let config = RunConfig {
+        root: tmp.path().to_path_buf(),
+        pytest_cmd: PytestCmd::new(python, vec!["-m".to_string(), "pytest".to_string()]),
+        extra_args: vec![],
+        record_timings: true,
+        junit_output: None,
+        coverage: None,
+        fail_fast: false,
+        continue_on_collection_errors: false,
+        scheduler: SchedulerMode::Static,
+        explicit_files: Vec::new(),
+        pytest_addopts_env: None,
+        threads_per_worker: crate::worker::ThreadsPerWorker::Auto,
+        use_pool: false,
+    };
+    let cancel = AtomicBool::new(false);
+    let mut shard_outputs = Vec::new();
+    let summary = run_plan_with_options(&plan, &config, 1, &cancel, None, |sr| {
+        shard_outputs.push(sr.stdout.clone());
+    })
+    .expect("static args-file run");
+
+    assert_eq!(summary.outcome, RunOutcome::Passed);
+    assert_eq!(shard_outputs.len(), 1);
+    assert!(
+        shard_outputs[0].contains("INVOKED_COUNT=4"),
+        "expected single Python invocation with all 4 targets (#196), got:\n{}",
+        shard_outputs[0]
+    );
 }

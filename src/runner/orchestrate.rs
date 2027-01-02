@@ -1,11 +1,13 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Instant;
 
 use crate::cache::{target_file_key, CollectionSample, TimingCache};
+use crate::json::push_json_string;
 use crate::planner::{Bucket, ExecutionPlan};
 use crate::process::{cancel_flag, install_signal_handler, TempDir};
 use crate::progress::ProgressReporter;
@@ -13,7 +15,7 @@ use crate::reports::{finalize_coverage, write_merged_junit_xml, TestCounts};
 use crate::scheduler::{select_serial_bucket, SchedulerMode};
 use crate::worker::{
     resolve_python_worker_cmd, run_dynamic_pool, run_static_bucket_warm, write_worker_script,
-    DynamicPoolOptions, PythonWorkerCmd, WarmWorker,
+    DynamicPoolOptions, PythonWorkerCmd, WarmWorker, WorkerScript,
 };
 
 use super::pytest_args::{
@@ -30,7 +32,10 @@ pub(super) struct RunAccumulator {
     pub(super) outcomes: Vec<RunOutcome>,
     pub(super) counts: TestCounts,
     pub(super) updated_timings: TimingCache,
+    pub(super) updated_file_collect_timings: TimingCache,
     pub(super) updated_test_timings: TimingCache,
+    pub(super) updated_param_timings: TimingCache,
+    pub(super) invalidated_param_bases: BTreeSet<String>,
     pub(super) failed_files: HashSet<String>,
     pub(super) worker_startups: Vec<f64>,
     pub(super) startup_overheads: Vec<f64>,
@@ -45,7 +50,10 @@ impl RunAccumulator {
             outcomes: Vec::with_capacity(total_shards),
             counts: TestCounts::default(),
             updated_timings: BTreeMap::new(),
+            updated_file_collect_timings: BTreeMap::new(),
             updated_test_timings: BTreeMap::new(),
+            updated_param_timings: BTreeMap::new(),
+            invalidated_param_bases: BTreeSet::new(),
             failed_files: HashSet::new(),
             worker_startups: Vec::new(),
             startup_overheads: Vec::new(),
@@ -58,12 +66,20 @@ impl RunAccumulator {
     pub(super) fn record(&mut self, sr: ShardResult) {
         self.outcomes.push(sr.outcome);
         self.counts.merge(&sr.counts);
-        if !sr.aborted {
+        self.invalidated_param_bases
+            .extend(sr.invalidated_param_bases);
+        if !sr.aborted && !sr.incomplete_timings {
             for (k, v) in sr.file_durations {
                 *self.updated_timings.entry(k).or_insert(0.0) += v;
             }
+            for (k, v) in sr.file_collect_durations {
+                self.updated_file_collect_timings.insert(k, v);
+            }
             for (k, v) in sr.test_durations {
                 *self.updated_test_timings.entry(k).or_insert(0.0) += v;
+            }
+            for (k, v) in sr.param_durations {
+                *self.updated_param_timings.entry(k).or_insert(0.0) += v;
             }
             self.worker_startups.extend(sr.worker_startups);
             self.startup_overheads.extend(sr.startup_overheads);
@@ -79,9 +95,17 @@ impl RunAccumulator {
         for (k, v) in other.updated_timings {
             *self.updated_timings.entry(k).or_insert(0.0) += v;
         }
+        for (k, v) in other.updated_file_collect_timings {
+            self.updated_file_collect_timings.insert(k, v);
+        }
         for (k, v) in other.updated_test_timings {
             *self.updated_test_timings.entry(k).or_insert(0.0) += v;
         }
+        for (k, v) in other.updated_param_timings {
+            *self.updated_param_timings.entry(k).or_insert(0.0) += v;
+        }
+        self.invalidated_param_bases
+            .extend(other.invalidated_param_bases);
         self.failed_files.extend(other.failed_files);
         self.worker_startups.append(&mut other.worker_startups);
         self.startup_overheads.append(&mut other.startup_overheads);
@@ -103,7 +127,11 @@ impl RunAccumulator {
         if !self.failed_files.is_empty() {
             self.updated_timings
                 .retain(|k, _| !self.failed_files.contains(k));
+            self.updated_file_collect_timings
+                .retain(|k, _| !self.failed_files.contains(k));
             self.updated_test_timings
+                .retain(|k, _| !self.failed_files.contains(target_file_key(k)));
+            self.updated_param_timings
                 .retain(|k, _| !self.failed_files.contains(target_file_key(k)));
         }
     }
@@ -211,18 +239,26 @@ where
         None => resolve_python_worker_cmd(&config.pytest_cmd),
     };
     let need_script = python_cmd.is_some() && (lane_count > 0 || !plan.serial_files.is_empty());
-    let script_path = if need_script {
+    let worker_script = if need_script {
         Some(write_worker_script(temp_dir.path())?)
     } else {
         None
     };
     let static_plugin = python_cmd
         .as_ref()
-        .zip(script_path.as_deref())
-        .map(|(cmd, path)| StaticPlugin {
+        .zip(worker_script.as_ref())
+        .map(|(cmd, script)| StaticPlugin {
             python_cmd: cmd,
-            script_path: path,
+            worker_script: script,
         });
+    let param_guards_path = if need_script && !plan.expected_param_sets.is_empty() {
+        Some(write_param_guards_file(
+            temp_dir.path(),
+            &plan.expected_param_sets,
+        )?)
+    } else {
+        None
+    };
     let mut affinity_by_file: HashMap<&str, &[String]> = HashMap::new();
     for unit in &plan.work_units {
         affinity_by_file
@@ -239,6 +275,7 @@ where
         affinity_by_file: (!affinity_by_file.is_empty()).then_some(&affinity_by_file),
         serial_affinity_imports: (!plan.serial_files.is_empty())
             .then_some(plan.serial_affinity_imports.as_slice()),
+        param_guards_path: param_guards_path.as_deref(),
         progress,
     };
 
@@ -248,7 +285,7 @@ where
             && config.scheduler == SchedulerMode::Dynamic
             && dynamic_plan_fallback(plan).is_none();
         if let (true, Some(py_cmd), Some(script)) =
-            (use_dynamic, python_cmd.as_ref(), script_path.as_deref())
+            (use_dynamic, python_cmd.as_ref(), worker_script.as_ref())
         {
             serial_worker = run_dynamic_lanes(
                 DynamicLaneArgs {
@@ -352,11 +389,39 @@ where
         outcome,
         counts: acc.counts,
         updated_timings: acc.updated_timings,
+        updated_file_collect_timings: acc.updated_file_collect_timings,
         updated_test_timings: acc.updated_test_timings,
+        updated_param_timings: acc.updated_param_timings,
+        invalidated_param_bases: acc.invalidated_param_bases,
         worker_startups: acc.worker_startups,
         startup_overheads: acc.startup_overheads,
         collection_samples: acc.collection_samples,
     })
+}
+
+fn write_param_guards_file(
+    temp_dir: &Path,
+    expected_param_sets: &BTreeMap<String, Vec<String>>,
+) -> Result<PathBuf, String> {
+    let mut json = String::from("{");
+    for (i, (base_node, param_ids)) in expected_param_sets.iter().enumerate() {
+        if i > 0 {
+            json.push(',');
+        }
+        push_json_string(&mut json, base_node);
+        json.push_str(":[");
+        for (j, pid) in param_ids.iter().enumerate() {
+            if j > 0 {
+                json.push(',');
+            }
+            push_json_string(&mut json, pid);
+        }
+        json.push(']');
+    }
+    json.push('}');
+    let path = temp_dir.join("param_guards.json");
+    fs::write(&path, json).map_err(|e| format!("failed to write param guards file: {e}"))?;
+    Ok(path)
 }
 
 struct DynamicLaneArgs<'a> {
@@ -367,7 +432,7 @@ struct DynamicLaneArgs<'a> {
     has_gui_lane: bool,
     gui_lane_files: &'a [String],
     py_cmd: &'a PythonWorkerCmd,
-    script: &'a std::path::Path,
+    script: &'a WorkerScript,
 }
 
 fn run_dynamic_lanes(
@@ -406,7 +471,11 @@ fn run_dynamic_lanes(
                     &gui_junit,
                     ctx,
                 );
-                if should_abort_on_lane_result(&res, ctx.config.fail_fast) {
+                if should_abort_on_lane_result(
+                    &res,
+                    ctx.config.fail_fast,
+                    ctx.config.continue_on_collection_errors,
+                ) {
                     ctx.abort.store(true, Ordering::SeqCst);
                 }
                 res
@@ -510,7 +579,9 @@ fn run_static_lanes(
             let tx_clone = tx.clone();
             let keep_warm = serial_bucket_idx == Some(bucket_idx);
             s.spawn(move || {
-                let res = if let (true, Some(plugin)) = (keep_warm, &ctx.static_plugin) {
+                let res = if let (true, Some(plugin)) =
+                    (keep_warm || ctx.config.use_pool, &ctx.static_plugin)
+                {
                     let junit_path = ctx.temp_dir.join(format!("junit-shard-{}.xml", bucket.id));
                     run_static_bucket_warm(
                         bucket.id,
@@ -518,7 +589,7 @@ fn run_static_lanes(
                         &bucket.files,
                         &junit_path,
                         plugin.python_cmd,
-                        plugin.script_path,
+                        plugin.worker_script,
                         ctx,
                     )
                 } else {
@@ -553,7 +624,9 @@ fn run_static_lanes(
             let shard_res = match res {
                 Ok((sr, maybe_worker)) => {
                     if let Some(worker) = maybe_worker {
-                        if first_err.is_some() || ctx.abort.load(Ordering::SeqCst) {
+                        let wants_serial = matches!(lane_id, LaneId::Bucket(idx) if serial_bucket_idx == Some(idx));
+                        if !wants_serial || first_err.is_some() || ctx.abort.load(Ordering::SeqCst)
+                        {
                             worker.shutdown();
                         } else if let Some(prev) = serial_worker.replace(worker) {
                             prev.shutdown();
@@ -590,10 +663,19 @@ fn has_recorded_shard_data(sr: &ShardResult) -> bool {
 pub(super) fn should_abort_on_lane_result(
     res: &Result<ShardResult, String>,
     fail_fast: bool,
+    continue_on_collection_errors: bool,
 ) -> bool {
     match res {
         Err(_) => true,
-        Ok(sr) => fail_fast && !sr.aborted && sr.outcome == RunOutcome::Failed,
+        Ok(sr) => {
+            !sr.aborted
+                && super::should_abort_for_outcome(
+                    sr.outcome,
+                    sr.collection_error,
+                    fail_fast,
+                    continue_on_collection_errors,
+                )
+        }
     }
 }
 
@@ -607,10 +689,17 @@ fn record_lane_result(
 ) {
     match res {
         Ok(sr) => {
-            if sr.aborted || sr.outcome != RunOutcome::Passed {
+            if sr.aborted || sr.incomplete_timings {
                 acc.mark_failed_targets(targets);
             }
-            if !sr.aborted && ctx.config.fail_fast && sr.outcome == RunOutcome::Failed {
+            if !sr.aborted
+                && super::should_abort_for_outcome(
+                    sr.outcome,
+                    sr.collection_error,
+                    ctx.config.fail_fast,
+                    ctx.config.continue_on_collection_errors,
+                )
+            {
                 ctx.abort.store(true, Ordering::SeqCst);
             }
             if !sr.aborted || has_recorded_shard_data(&sr) {

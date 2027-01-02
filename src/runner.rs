@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -8,7 +8,10 @@ use crate::planner::ExecutionPlan;
 use crate::progress::ProgressReporter;
 use crate::reports::{CoverageConfig, TestCounts};
 use crate::scheduler::SchedulerMode;
-use crate::worker::{pytest_cmd_extra_args, resolve_python_worker_cmd, PythonWorkerCmd};
+use crate::worker::{
+    pytest_cmd_extra_args, resolve_python_worker_cmd, PythonWorkerCmd, ThreadsPerWorker,
+    WorkerScript,
+};
 
 mod orchestrate;
 mod pytest_args;
@@ -18,7 +21,7 @@ mod shard;
 mod tests;
 
 pub use orchestrate::run_plan;
-pub use pytest_args::has_fail_fast_flag;
+pub use pytest_args::{has_continue_on_collection_errors_flag, has_fail_fast_flag};
 pub(crate) use shard::{chunk_for_cmdline, MAX_CMDLINE_LEN};
 
 /// Outcome of checking whether dynamic work-stealing can run for a plan and pytest command.
@@ -155,6 +158,31 @@ impl RunOutcome {
     }
 }
 
+/// Returns true when a pytest worker exit code represents a completed run whose
+/// recorded per-file/per-test timings are safe to persist:
+/// - `0` (`OK`): all tests passed.
+/// - `1` (`TESTS_FAILED`): all tests ran to completion, unless `fail_fast` stopped early.
+/// - `5` (`NO_TESTS_COLLECTED`): no tests matched; not an error or crash.
+///
+/// Exit codes `2` (`INTERRUPTED` / collection error), `3` (`INTERNAL_ERROR`), and `4`
+/// (`USAGE_ERROR`) indicate incomplete execution whose partial timings must be discarded.
+pub(crate) fn exit_code_has_complete_timings(exit_code: i32, fail_fast: bool) -> bool {
+    matches!(exit_code, 0 | 5) || (exit_code == 1 && !fail_fast)
+}
+
+/// Returns true when a completed chunk/unit/shard result should trigger aborting
+/// sibling workers and remaining work (`fail_fast` on any failure, or pytest exit
+/// code `2` fatal collection error / interrupt unless `--continue-on-collection-errors`).
+pub(crate) fn should_abort_for_outcome(
+    outcome: RunOutcome,
+    collection_error: bool,
+    fail_fast: bool,
+    continue_on_collection_errors: bool,
+) -> bool {
+    (fail_fast && outcome == RunOutcome::Failed)
+        || (!continue_on_collection_errors && collection_error)
+}
+
 /// Runtime configuration for invoking pytest worker processes.
 #[derive(Debug, Clone)]
 pub struct RunConfig {
@@ -165,12 +193,18 @@ pub struct RunConfig {
     pub junit_output: Option<PathBuf>,
     pub coverage: Option<CoverageConfig>,
     pub fail_fast: bool,
+    /// True when `--continue-on-collection-errors` is active (CLI, addopts, or env).
+    pub continue_on_collection_errors: bool,
     pub scheduler: SchedulerMode,
     /// Absolute paths of explicit CLI file targets (bypass runtime ignore filtering, #152).
     pub explicit_files: Vec<String>,
     /// Sanitized `PYTEST_ADDOPTS` value for workers when the inherited environment
     /// contained coverage/JUnit flags that were stripped for shard isolation (#153).
     pub pytest_addopts_env: Option<String>,
+    /// Policy for capping native thread-pool env vars on concurrent worker processes (#76).
+    pub threads_per_worker: ThreadsPerWorker,
+    /// Acquire pristine pre-warmed Python workers from the local standby pool when available.
+    pub use_pool: bool,
 }
 
 /// Returns true if pytest arguments passed by `config` (forwarded args or embedded
@@ -204,8 +238,17 @@ pub struct ShardResult {
     pub stderr: String,
     pub counts: TestCounts,
     pub aborted: bool,
+    /// True when any chunk/unit exited with pytest exit code `2` (`INTERRUPTED` / fatal collection error).
+    pub collection_error: bool,
+    /// True when any chunk/unit exited abnormally (`exit >= 2`, or `exit == 1` under
+    /// fail-fast) or was aborted, so its targets' timings must be discarded.
+    pub incomplete_timings: bool,
     pub file_durations: BTreeMap<String, f64>,
+    pub file_collect_durations: BTreeMap<String, f64>,
     pub test_durations: BTreeMap<String, f64>,
+    pub param_durations: BTreeMap<String, f64>,
+    /// Parametrized base nodes invalidated at runtime by param-set drift detection (#193).
+    pub invalidated_param_bases: BTreeSet<String>,
     /// Dynamic worker spawn + `import pytest` startup times (seconds, up to `READY`).
     pub worker_startups: Vec<f64>,
     /// Static shard non-test overhead times (seconds, `chunk_elapsed - testcase_sum`).
@@ -223,7 +266,11 @@ pub struct RunSummary {
     pub outcome: RunOutcome,
     pub counts: TestCounts,
     pub updated_timings: TimingCache,
+    pub updated_file_collect_timings: TimingCache,
     pub updated_test_timings: TimingCache,
+    pub updated_param_timings: TimingCache,
+    /// Parametrized base nodes invalidated at runtime by param-set drift detection (#193).
+    pub invalidated_param_bases: BTreeSet<String>,
     /// Dynamic worker spawn + `import pytest` startup samples (seconds).
     pub worker_startups: Vec<f64>,
     /// Static shard non-test overhead samples (seconds).
@@ -235,7 +282,7 @@ pub struct RunSummary {
 /// Resolved Python interpreter and embedded plugin script for one-shot static shards.
 pub(super) struct StaticPlugin<'a> {
     pub python_cmd: &'a PythonWorkerCmd,
-    pub script_path: &'a Path,
+    pub worker_script: &'a WorkerScript,
 }
 
 /// Shared execution context passed across static shards and dynamic workers.
@@ -248,5 +295,6 @@ pub(crate) struct RunContext<'a> {
     pub(super) static_plugin: Option<StaticPlugin<'a>>,
     pub affinity_by_file: Option<&'a std::collections::HashMap<&'a str, &'a [String]>>,
     pub serial_affinity_imports: Option<&'a [String]>,
+    pub param_guards_path: Option<&'a Path>,
     pub progress: Option<&'a ProgressReporter>,
 }

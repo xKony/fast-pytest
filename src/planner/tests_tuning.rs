@@ -73,10 +73,12 @@ fn choose_worker_count_should_fall_back_to_cold_default_without_cache() {
         .collect();
     let empty = TimingCache::new();
 
-    let win = choose_worker_count(&tests, &empty, None, 16, true);
-    assert_eq!(win.jobs, 4);
-    assert_eq!(win.source, JobsSource::ColdDefault);
-    assert!(win.describe().contains("cold-cache default"));
+    for (cores, expected_win) in [(2, 2), (4, 4), (8, 4), (10, 5), (12, 6), (16, 8), (32, 8)] {
+        let win = choose_worker_count(&tests, &empty, None, cores, true);
+        assert_eq!(win.jobs, expected_win, "windows cores={cores}");
+        assert_eq!(win.source, JobsSource::ColdDefault);
+        assert!(win.describe().contains("cold-cache default"));
+    }
 
     let unix = choose_worker_count(&tests, &empty, None, 16, false);
     assert_eq!(unix.jobs, 8);
@@ -393,7 +395,7 @@ fn planner_auto_tuning_should_match_full_scan_on_small_and_large_core_counts() {
     for cores in [8usize, 16, 32, 64] {
         for is_windows in [false, true] {
             let optimized =
-                choose_worker_count_internal(&tests, &cache, None, cores, is_windows, opts);
+                choose_worker_count_internal(&tests, &cache, None, cores, is_windows, opts, None);
             let full = choose_worker_count_internal_with_mode(
                 &tests,
                 &cache,
@@ -402,6 +404,7 @@ fn planner_auto_tuning_should_match_full_scan_on_small_and_large_core_counts() {
                 is_windows,
                 opts,
                 SearchMode::FullScan,
+                None,
             );
             assert_eq!(
                 optimized.0.jobs, full.0.jobs,
@@ -417,8 +420,15 @@ fn planner_auto_tuning_should_match_full_scan_on_small_and_large_core_counts() {
 
     let (large_tests, large_cache) = synthetic_suite(900, "pandas");
     for cores in [128usize, 256] {
-        let optimized =
-            choose_worker_count_internal(&large_tests, &large_cache, None, cores, false, opts);
+        let optimized = choose_worker_count_internal(
+            &large_tests,
+            &large_cache,
+            None,
+            cores,
+            false,
+            opts,
+            None,
+        );
         let full = choose_worker_count_internal_with_mode(
             &large_tests,
             &large_cache,
@@ -427,6 +437,7 @@ fn planner_auto_tuning_should_match_full_scan_on_small_and_large_core_counts() {
             false,
             opts,
             SearchMode::FullScan,
+            None,
         );
         assert_eq!(
             optimized.0.jobs, full.0.jobs,
@@ -466,11 +477,25 @@ fn planner_auto_tuning_import_sum_should_be_deterministic_across_repeated_runs()
             0.07 + i as f64 * 0.017,
         );
     }
-    let first =
-        choose_worker_count_internal(&tests, &cache, None, 64, false, SplitOptions::default());
+    let first = choose_worker_count_internal(
+        &tests,
+        &cache,
+        None,
+        64,
+        false,
+        SplitOptions::default(),
+        None,
+    );
     for _ in 0..8 {
-        let again =
-            choose_worker_count_internal(&tests, &cache, None, 64, false, SplitOptions::default());
+        let again = choose_worker_count_internal(
+            &tests,
+            &cache,
+            None,
+            64,
+            false,
+            SplitOptions::default(),
+            None,
+        );
         assert_eq!(first.0.jobs, again.0.jobs);
         assert_eq!(first.0.predicted_secs, again.0.predicted_secs);
         assert_eq!(
@@ -489,11 +514,207 @@ fn planner_auto_tuning_should_not_panic_when_max_workers_is_one() {
     cache.insert(BASE_COLLECTION_KEY.to_string(), 0.05);
     cache.insert(format!("{IMPORT_COST_PREFIX}pandas"), 0.9);
 
-    let single_core =
-        choose_worker_count_internal(&tests, &cache, None, 1, false, SplitOptions::default()).0;
+    let single_core = choose_worker_count_internal(
+        &tests,
+        &cache,
+        None,
+        1,
+        false,
+        SplitOptions::default(),
+        None,
+    )
+    .0;
     assert_eq!(single_core.jobs, 1);
 
-    let single_unit_multi_core =
-        choose_worker_count_internal(&tests, &cache, None, 8, false, SplitOptions::default()).0;
+    let single_unit_multi_core = choose_worker_count_internal(
+        &tests,
+        &cache,
+        None,
+        8,
+        false,
+        SplitOptions::default(),
+        None,
+    )
+    .0;
     assert_eq!(single_unit_multi_core.jobs, 1);
+}
+
+#[test]
+fn import_cost_tuning_should_rebuild_units_when_split_coalescing_cap_changes() {
+    // Issue #206: 1 splittable file with 20 units (10.0s total) + 1 small file (0.1s).
+    // At p=2..4, 20 > p*4 coalesces to 2 chunks (3 total units); at p>=5, 20 <= p*4
+    // expands to 21 total units. Evaluator must rebuild units_p when the chunk cap changes.
+    let mut big = make_test("tests/test_big.py", &["pkg"], "tests", false);
+    big.split_safe = true;
+    for i in 0..20 {
+        big.test_nodes
+            .insert(format!("tests/test_big.py::test_{i:02}"));
+    }
+    let small = make_test("tests/test_small.py", &[], "tests", false);
+    let tests = vec![big, small];
+
+    let mut cache = TimingCache::new();
+    cache.insert("tests/test_big.py".to_string(), 10.0);
+    for i in 0..20 {
+        cache.insert(format!("tests/test_big.py::test_{i:02}"), 0.5);
+    }
+    cache.insert("tests/test_small.py".to_string(), 0.1);
+    cache.insert(WORKER_STARTUP_KEY.to_string(), 0.15);
+    cache.insert(BASE_COLLECTION_KEY.to_string(), 0.02);
+    cache.insert(format!("{IMPORT_COST_PREFIX}pkg"), 0.05);
+
+    let (selection, plan) = super::choose_workers_and_build_plan(
+        &tests,
+        &cache,
+        None,
+        8,
+        false,
+        SplitOptions::default(),
+        None,
+    );
+    assert!(
+        selection.jobs >= 5,
+        "expected import-cost auto-tuner to consider p >= 5 after coalescing lifts, got {:?}",
+        selection
+    );
+    assert_eq!(plan.parallel_buckets.len(), selection.jobs);
+    assert_eq!(plan.work_units.len(), 21);
+}
+
+#[test]
+fn import_cost_model_should_exclude_local_test_packages_from_coverage_denominator() {
+    // Issue #223: a local test package (`tests` with `tests/__init__.py`) stays in
+    // `affinity_imports` for intra-suite grouping but is excluded from `__meta__/import_cost/`
+    // by #190; it must not drag non-ubiquitous coverage below 50% and disable the model.
+    let tmp = crate::process::TempDir::create().expect("temp dir");
+    std::fs::create_dir_all(tmp.path().join("tests")).expect("mkdir tests");
+    std::fs::write(tmp.path().join("tests").join("__init__.py"), "").expect("write __init__");
+    std::fs::create_dir_all(tmp.path().join("helpers")).expect("mkdir helpers");
+    std::fs::write(tmp.path().join("helpers").join("__init__.py"), "").expect("write __init__");
+
+    let tests = vec![
+        make_test("tests/test_a.py", &["heavy_lib", "tests"], "tests", false),
+        make_test("tests/test_b.py", &["heavy_lib", "tests"], "tests", false),
+        make_test("helpers/test_c.py", &["helpers"], "helpers", false),
+        make_test("helpers/test_d.py", &["helpers"], "helpers", false),
+    ];
+
+    let mut cache = TimingCache::new();
+    for t in &tests {
+        cache.insert(t.key.clone(), 0.5);
+    }
+    cache.insert(WORKER_STARTUP_KEY.to_string(), 0.15);
+    cache.insert(BASE_COLLECTION_KEY.to_string(), 0.05);
+    // Only external `heavy_lib` has a cached import cost; local test packages `tests` and
+    // `helpers` are excluded (so without excluding them, coverage would be 1/3 = 33% < 50%).
+    cache.insert(format!("{IMPORT_COST_PREFIX}heavy_lib"), 1.5);
+    // Give the fallback constant-overhead model a tiny value so we can observe the
+    // import-cost model's `collection_overhead_secs` (>= 1.5s) being chosen.
+    cache.insert(crate::cache::STARTUP_OVERHEAD_KEY.to_string(), 0.20);
+
+    let (selection, _plan) = super::choose_workers_and_build_plan(
+        &tests,
+        &cache,
+        None,
+        4,
+        false,
+        SplitOptions::default(),
+        Some(tmp.path()),
+    );
+    assert!(
+        selection.collection_overhead_secs.unwrap_or(0.0) >= 1.5,
+        "expected import-cost model to stay active when only local test packages lack import_cost entries, got {:?}",
+        selection
+    );
+}
+
+#[test]
+fn choose_worker_count_should_not_shrink_medium_or_large_suites_under_high_startup() {
+    // Issue #237: medium pure-Python suite (~11s test work, 1.07s startup on battery)
+    // and heavy-import excel-style suite (~37s test work, 1.48s startup) on 12 logical
+    // cores must not shrink down to 4 workers below the 6-worker cold default.
+    let med_tests: Vec<TestFile> = (0..60)
+        .map(|i| make_test(&format!("tests/test_{i:03}.py"), &[], "", false))
+        .collect();
+    let mut med_cache = TimingCache::new();
+    for t in &med_tests {
+        med_cache.insert(t.key.clone(), 0.18);
+    }
+    med_cache.insert(WORKER_STARTUP_KEY.to_string(), 1.07);
+    med_cache.insert(BASE_COLLECTION_KEY.to_string(), 0.25);
+    let med_sel = choose_worker_count(&med_tests, &med_cache, None, 12, true);
+    assert!(
+        med_sel.jobs >= 6,
+        "medium suite should not shrink below cold default (6w), got {:?}",
+        med_sel
+    );
+
+    let mut excel_tests = Vec::new();
+    let mut excel_cache = TimingCache::new();
+    for i in 0..20 {
+        let key = format!("tests/pandas/test_p_{i:02}.py");
+        excel_tests.push(make_test(&key, &["pandas"], "", false));
+        excel_cache.insert(key, 1.2);
+    }
+    for i in 0..20 {
+        let key = format!("tests/polars/test_l_{i:02}.py");
+        excel_tests.push(make_test(&key, &["polars"], "", false));
+        excel_cache.insert(key, 0.65);
+    }
+    excel_cache.insert(WORKER_STARTUP_KEY.to_string(), 1.48);
+    excel_cache.insert(BASE_COLLECTION_KEY.to_string(), 0.10);
+    excel_cache.insert(format!("{IMPORT_COST_PREFIX}pandas"), 1.60);
+    excel_cache.insert(format!("{IMPORT_COST_PREFIX}polars"), 1.20);
+    let excel_sel = choose_worker_count(&excel_tests, &excel_cache, None, 12, true);
+    assert!(
+        excel_sel.jobs >= 6 && excel_sel.jobs <= 10,
+        "heavy-import excel-scale suite should scale into 6..=10w instead of shrinking to 4w, got {:?}",
+        excel_sel
+    );
+}
+
+#[test]
+fn choose_worker_count_should_preserve_modest_worker_counts_for_small_and_heavy_import_suites() {
+    // Issue #237: small pure-Python suites (~3s test work) and small heavy-import suites
+    // must avoid over-spawning all 12 logical cores.
+    let small_tests: Vec<TestFile> = (0..22)
+        .map(|i| make_test(&format!("tests/test_{i:02}.py"), &["flask"], "", false))
+        .collect();
+    let mut small_cache = TimingCache::new();
+    for t in &small_tests {
+        small_cache.insert(t.key.clone(), 0.14);
+    }
+    small_cache.insert(WORKER_STARTUP_KEY.to_string(), 0.42);
+    small_cache.insert(BASE_COLLECTION_KEY.to_string(), 0.07);
+    let small_sel = choose_worker_count(&small_tests, &small_cache, None, 12, true);
+    assert!(
+        (3..=6).contains(&small_sel.jobs),
+        "small suite should pick 3..=6 workers on 12-core Windows, got {:?}",
+        small_sel
+    );
+
+    let synth_tests: Vec<TestFile> = (0..10)
+        .map(|i| {
+            make_test(
+                &format!("tests/heavy/test_h_{i:02}.py"),
+                &["heavy"],
+                "",
+                false,
+            )
+        })
+        .chain((0..10).map(|i| make_test(&format!("tests/unit/test_u_{i:02}.py"), &[], "", false)))
+        .collect();
+    let mut synth_cache = TimingCache::new();
+    for t in &synth_tests {
+        synth_cache.insert(t.key.clone(), 0.16);
+    }
+    synth_cache.insert(WORKER_STARTUP_KEY.to_string(), 0.38);
+    synth_cache.insert(BASE_COLLECTION_KEY.to_string(), 0.02);
+    synth_cache.insert(format!("{IMPORT_COST_PREFIX}heavy"), 0.50);
+    let synth_sel = choose_worker_count(&synth_tests, &synth_cache, None, 12, true);
+    assert!(
+        (3..=6).contains(&synth_sel.jobs),
+        "small heavy-import suite should avoid 12w oversubscription, got {:?}",
+        synth_sel
+    );
 }
