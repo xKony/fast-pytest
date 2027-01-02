@@ -1152,25 +1152,36 @@ def test_popup_two():
             tk_repo / "app_gui" / "tk_helper.py",
             """import tkinter as tk
 
-def create_label_text(text: str) -> str:
+def open_root() -> tk.Tk:
     root = tk.Tk()
     root.withdraw()
+    return root
+
+def create_label_text(root: tk.Tk, text: str) -> str:
+    lbl = tk.Label(root, text=text)
+    root.update_idletasks()
     try:
-        lbl = tk.Label(root, text=text)
-        root.update_idletasks()
         return str(lbl.cget("text"))
     finally:
-        root.destroy()
+        lbl.destroy()
 """,
         )
         write_file(
             tk_repo / "tests" / "gui" / "conftest.py",
             """import pytest
-from app_gui.tk_helper import create_label_text
+from app_gui.tk_helper import create_label_text, open_root
+
+@pytest.fixture(scope="session")
+def tk_root():
+    root = open_root()
+    try:
+        yield root
+    finally:
+        root.destroy()
 
 @pytest.fixture
-def tk_label():
-    return create_label_text
+def tk_label(tk_root):
+    return lambda text: create_label_text(tk_root, text)
 """,
         )
         for idx in range(2):
@@ -1196,10 +1207,12 @@ def test_uses_qtbot_without_qt_import(qtbot):
             tk_repo / "tests" / "test_unit_plain.py",
             "def test_plain():\n    assert 1 + 1 == 2\n",
         )
+        tk_live_dry_env = live_env.copy()
+        tk_live_dry_env["DISPLAY"] = tk_live_dry_env.get("DISPLAY") or ":0"
         res_tk_dry = run_cmd(
             [str(binary), "-j", "4", "--dry-run", "--pytest", pytest_override],
             tk_repo,
-            env=live_env,
+            env=tk_live_dry_env,
         )
         assert "grouped 3 GUI test file(s)" in res_tk_dry.stdout, res_tk_dry.stdout
         assert "tkinter" in res_tk_dry.stdout, res_tk_dry.stdout
