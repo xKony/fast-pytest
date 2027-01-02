@@ -25,6 +25,7 @@ fn work_queue_should_match_linear_scan_oracle_across_randomized_scenarios() {
         pure_cold_scale: f64,
         import_cold_scale: f64,
         cold_calibration_enabled: bool,
+        cold_samples: usize,
         batch_overhead_secs: f64,
     }
 
@@ -53,6 +54,7 @@ fn work_queue_should_match_linear_scan_oracle_across_randomized_scenarios() {
                 pure_cold_scale: 1.0,
                 import_cold_scale: 1.0,
                 cold_calibration_enabled: q.cold_calibration_enabled,
+                cold_samples: q.pure_cold_samples + q.import_cold_samples,
                 batch_overhead_secs: DEFAULT_BATCH_OVERHEAD_SECS,
             }
         }
@@ -161,7 +163,11 @@ fn work_queue_should_match_linear_scan_oracle_across_randomized_scenarios() {
             let seed_conftest = seed.conftest_id;
             let is_pure = seed_weight <= 0.0;
             let max_batch_units = if self.cold_calibration_enabled {
-                crate::scheduler::dispatch::COLD_MAX_BATCH_UNITS
+                if self.cold_samples == 0 {
+                    crate::scheduler::dispatch::COLD_INITIAL_MAX_BATCH_UNITS
+                } else {
+                    crate::scheduler::dispatch::COLD_MAX_BATCH_UNITS
+                }
             } else {
                 usize::MAX
             };
@@ -288,6 +294,7 @@ fn work_queue_should_match_linear_scan_oracle_across_randomized_scenarios() {
         queue.record_cold_duration_sample(false, imp_est, imp_obs);
         oracle.pure_cold_scale = queue.pure_cold_scale;
         oracle.import_cold_scale = queue.import_cold_scale;
+        oracle.cold_samples = queue.pure_cold_samples + queue.import_cold_samples;
         queue.record_batch_overhead(0.18);
         oracle.batch_overhead_secs = queue.batch_overhead_secs;
 

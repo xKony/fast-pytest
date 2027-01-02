@@ -29,7 +29,7 @@ use super::protocol::{
     parse_done_line, parse_session_done_line, read_worker_output, recv_done_line,
     recv_protocol_line, ProtocolRead, WorkerChild,
 };
-use super::record_filtered_durations;
+use super::{extract_clean_file_collect_durations, record_filtered_durations, WorkerScript};
 
 /// Handle to a live warm Python worker retained after parallel work drains so the serial
 /// lane can run without spawning a cold Python + pytest process.
@@ -146,6 +146,7 @@ impl WarmWorker {
         }
 
         let mut collection_samples = Vec::new();
+        let mut file_collect_durations = BTreeMap::new();
         if !exec.incomplete_timings
             && exec.outcome != RunOutcome::NoTests
             && config.record_timings
@@ -158,9 +159,17 @@ impl WarmWorker {
                 .collect();
             new_imports.sort_unstable();
             new_imports.dedup();
+            let adjusted_collect_secs = extract_clean_file_collect_durations(
+                files,
+                &exec.mod_collect_durations,
+                ctx.affinity_by_file,
+                Some(&self.warmed_imports),
+                exec.collection_secs,
+                &mut file_collect_durations,
+            );
             collection_samples.push(CollectionSample {
                 imports: new_imports,
-                secs: exec.collection_secs,
+                secs: adjusted_collect_secs,
             });
         }
 
@@ -181,6 +190,7 @@ impl WarmWorker {
             collection_error: exec.collection_error,
             incomplete_timings: exec.incomplete_timings,
             file_durations: exec.file_durations,
+            file_collect_durations,
             test_durations: exec.test_durations,
             param_durations: exec.param_durations,
             invalidated_param_bases: exec.invalidated_param_bases,
@@ -353,6 +363,7 @@ impl WarmWorker {
             had_plugin_payload,
             collection_secs: done.collection_secs,
             file_durations,
+            mod_collect_durations: done.mod_collect_durations,
             test_durations,
             param_durations,
             invalidated_param_bases,
@@ -384,6 +395,7 @@ struct BatchExecResult {
     had_plugin_payload: bool,
     collection_secs: f64,
     file_durations: BTreeMap<String, f64>,
+    mod_collect_durations: BTreeMap<String, f64>,
     test_durations: BTreeMap<String, f64>,
     param_durations: BTreeMap<String, f64>,
     invalidated_param_bases: BTreeSet<String>,
@@ -402,6 +414,7 @@ fn empty_aborted_shard_result(label: String) -> ShardResult {
         collection_error: false,
         incomplete_timings: true,
         file_durations: BTreeMap::new(),
+        file_collect_durations: BTreeMap::new(),
         test_durations: BTreeMap::new(),
         param_durations: BTreeMap::new(),
         invalidated_param_bases: BTreeSet::new(),
@@ -498,7 +511,7 @@ pub(super) fn spawn_warm_worker(
     worker_label: &str,
     file_prefix: &str,
     python_cmd: &PythonWorkerCmd,
-    script_path: &Path,
+    worker_script: &WorkerScript,
     ctx: &RunContext<'_>,
 ) -> Result<Option<(Box<WarmWorker>, f64)>, String> {
     let config = ctx.config;
@@ -573,7 +586,7 @@ pub(super) fn spawn_warm_worker(
     let spawn_start = Instant::now();
     let mut cmd = Command::new(&python_cmd.program);
     cmd.args(&python_cmd.prefix_args);
-    cmd.arg(script_path);
+    worker_script.apply_to_command(&mut cmd);
     cmd.current_dir(&config.root);
     cmd.env("PYTEST_SHARD_ID", worker_id.to_string());
     cmd.env("PYTEST_SHARD_COUNT", worker_count.to_string());
@@ -759,7 +772,7 @@ pub(crate) fn run_static_bucket_warm(
     files: &[String],
     junit_path: &Path,
     python_cmd: &PythonWorkerCmd,
-    script_path: &Path,
+    worker_script: &WorkerScript,
     ctx: &RunContext<'_>,
 ) -> Result<(ShardResult, Option<WarmWorker>), String> {
     let label = format!("shard-{bucket_id}");
@@ -777,7 +790,7 @@ pub(crate) fn run_static_bucket_warm(
         &label,
         &format!("static-{bucket_id}"),
         python_cmd,
-        script_path,
+        worker_script,
         ctx,
     )?
     else {
@@ -820,15 +833,24 @@ pub(crate) fn run_static_bucket_warm(
 
     let (bucket_imports, all_known) = collect_batch_affinity_imports(files, ctx.affinity_by_file);
     let mut collection_samples = Vec::new();
+    let mut file_collect_durations = BTreeMap::new();
     if !exec.incomplete_timings
         && exec.outcome != RunOutcome::NoTests
         && ctx.config.record_timings
         && exec.had_plugin_payload
         && all_known
     {
+        let adjusted_collect_secs = extract_clean_file_collect_durations(
+            files,
+            &exec.mod_collect_durations,
+            ctx.affinity_by_file,
+            None,
+            exec.collection_secs,
+            &mut file_collect_durations,
+        );
         collection_samples.push(CollectionSample {
             imports: bucket_imports.clone(),
-            secs: exec.collection_secs,
+            secs: adjusted_collect_secs,
         });
     }
     // Keep sys.modules warmth across the subsequent serial run even if a test failed.
@@ -875,6 +897,7 @@ pub(crate) fn run_static_bucket_warm(
             collection_error: exec.collection_error,
             incomplete_timings: exec.incomplete_timings,
             file_durations: exec.file_durations,
+            file_collect_durations,
             test_durations: exec.test_durations,
             param_durations: exec.param_durations,
             invalidated_param_bases: exec.invalidated_param_bases,

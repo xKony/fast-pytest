@@ -255,6 +255,7 @@ mod tests {
             fixture_groups: Vec::new(),
             split_safe: !is_serial,
             parametrize_range_hint: 0,
+            cold_cost_hint_ms: 0,
         }
     }
 

@@ -112,43 +112,59 @@ fn estimate_target_bucket_secs_interned(
     worker_count: usize,
     lib_test_secs: &mut [f64],
 ) -> f64 {
-    let test_total_est: f64 = work_units.iter().map(|u| u.estimated_secs).sum();
-    if ctx.positive_cost_imports.is_empty() {
-        return (test_total_est / worker_count as f64).max(0.1);
-    }
+    let mut test_total_est: f64 = work_units.iter().map(|u| u.estimated_secs).sum();
+    let mut est_total_import_secs = 0.0_f64;
+    if !ctx.positive_cost_imports.is_empty() {
+        lib_test_secs.fill(0.0);
+        for unit in work_units {
+            for &imp_id in ctx.unit_import_ids(unit) {
+                if ctx.import_costs[imp_id].is_some() {
+                    lib_test_secs[imp_id] += unit.estimated_secs;
+                }
+            }
+        }
 
-    lib_test_secs.fill(0.0);
-    for unit in work_units {
-        for &imp_id in ctx.unit_import_ids(unit) {
-            if ctx.import_costs[imp_id].is_some() {
-                lib_test_secs[imp_id] += unit.estimated_secs;
+        let mut unique_import_secs = 0.0_f64;
+        for &(imp_id, cost) in &ctx.positive_cost_imports {
+            if lib_test_secs[imp_id] > 0.0 {
+                unique_import_secs += cost;
+            }
+        }
+        if unique_import_secs > 0.0 {
+            let initial_avg =
+                ((test_total_est + unique_import_secs) / worker_count as f64).max(0.01);
+            for &(imp_id, cost) in &ctx.positive_cost_imports {
+                let lib_secs = lib_test_secs[imp_id];
+                if lib_secs > 0.0 {
+                    let per_shard_cap = (initial_avg - cost).max(0.01);
+                    let min_shards = (lib_secs / per_shard_cap)
+                        .ceil()
+                        .clamp(1.0, worker_count as f64);
+                    est_total_import_secs += min_shards * cost;
+                }
             }
         }
     }
 
-    let mut unique_import_secs = 0.0_f64;
-    for &(imp_id, cost) in &ctx.positive_cost_imports {
-        if lib_test_secs[imp_id] > 0.0 {
-            unique_import_secs += cost;
+    // Water-fill past unsplit outlier units that each occupy a full bucket on their own so
+    // their excess duration does not inflate the fair-share target for the remaining
+    // buckets and starve trailing shards (#235).
+    let mut rem_workers = worker_count;
+    let mut rem_units = work_units;
+    let mut avg = ((test_total_est + est_total_import_secs) / rem_workers as f64).max(0.01);
+    while rem_workers > 1 && rem_units.len() > rem_workers {
+        let head = &rem_units[0];
+        let head_load = head.estimated_secs + head.empty_import_secs;
+        if head_load <= avg {
+            break;
         }
+        test_total_est = (test_total_est - head.estimated_secs).max(0.0);
+        est_total_import_secs = (est_total_import_secs - head.empty_import_secs).max(0.0);
+        rem_workers -= 1;
+        rem_units = &rem_units[1..];
+        avg = ((test_total_est + est_total_import_secs) / rem_workers as f64).max(0.01);
     }
-    if unique_import_secs <= 0.0 {
-        return (test_total_est / worker_count as f64).max(0.1);
-    }
-
-    let initial_avg = ((test_total_est + unique_import_secs) / worker_count as f64).max(0.1);
-    let mut est_total_import_secs = 0.0_f64;
-    for &(imp_id, cost) in &ctx.positive_cost_imports {
-        let lib_secs = lib_test_secs[imp_id];
-        if lib_secs > 0.0 {
-            let per_shard_cap = (initial_avg - cost).max(0.1);
-            let min_shards = (lib_secs / per_shard_cap)
-                .ceil()
-                .clamp(1.0, worker_count as f64);
-            est_total_import_secs += min_shards * cost;
-        }
-    }
-    ((test_total_est + est_total_import_secs) / worker_count as f64).max(0.1)
+    avg
 }
 
 fn run_pack_interned(

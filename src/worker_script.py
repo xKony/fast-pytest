@@ -1,7 +1,5 @@
 import json
 import os
-from pathlib import Path
-import re
 import sys
 import time
 
@@ -232,13 +230,18 @@ def _item_matches_nodeid_filter(nodeid: str, nodeid_filter, normalize_file=None)
     return False
 
 
-_NEGATED_MARK_RE = re.compile(r"^\s*not\s+([A-Za-z_][A-Za-z0-9_]*)\s*$")
+_NEGATED_MARK_RE = None
 
 
 def _parse_negated_markexpr(expr: str) -> frozenset:
     """Parse `-m` expressions that are strictly conjunctions of `not <ident>` clauses."""
     if not expr or not expr.strip():
         return frozenset()
+    import re
+
+    global _NEGATED_MARK_RE
+    if _NEGATED_MARK_RE is None:
+        _NEGATED_MARK_RE = re.compile(r"^\s*not\s+([A-Za-z_][A-Za-z0-9_]*)\s*$")
     text = expr.strip()
     while text.startswith("(") and text.endswith(")"):
         inner = text[1:-1].strip()
@@ -426,6 +429,71 @@ def _load_param_guards() -> dict:
     return guards
 
 
+_CONFTEST_IGNORE_SCAN_CACHE = {}
+
+
+def _conftest_may_ignore(directory: str) -> bool:
+    cached = _CONFTEST_IGNORE_SCAN_CACHE.get(directory)
+    if cached is not None:
+        return cached
+    conftest = os.path.join(directory, "conftest.py")
+    if not os.path.isfile(conftest):
+        _CONFTEST_IGNORE_SCAN_CACHE[directory] = False
+        return False
+    try:
+        with open(conftest, "r", encoding="utf-8", errors="ignore") as fh:
+            src = fh.read()
+    except OSError:
+        _CONFTEST_IGNORE_SCAN_CACHE[directory] = True
+        return True
+    may_ignore = (
+        "pytest_ignore_collect" in src
+        or "collect_ignore" in src
+        or " import *" in src
+    )
+    _CONFTEST_IGNORE_SCAN_CACHE[directory] = may_ignore
+    return may_ignore
+
+
+def _needs_ignore_filtering(session, config, raw_args, base_dir: str, root: str) -> bool:
+    try:
+        if config.getoption("ignore", None) or config.getoption("ignore_glob", None):
+            return True
+    except Exception:
+        return True
+    pm = getattr(config, "pluginmanager", None)
+    hook = getattr(pm, "hook", None) if pm is not None else None
+    ig_hook = getattr(hook, "pytest_ignore_collect", None) if hook is not None else None
+    if ig_hook is None:
+        return True
+    for impl in ig_hook.get_hookimpls():
+        mod = getattr(impl.plugin, "__module__", None) or getattr(impl.plugin, "__name__", "")
+        if not str(mod).startswith("_pytest."):
+            return True
+    # Check unique ancestor directories (from target dir up to root) for any conftest.py
+    # that defines pytest_ignore_collect, collect_ignore(_glob), or star-imports (#236).
+    checked_dirs = set()
+    root_norm = os.path.normcase(os.path.normpath(root))
+    for arg in raw_args:
+        raw_path = arg.split("::", 1)[0]
+        cand = os.path.abspath(os.path.join(base_dir, raw_path))
+        cur = os.path.dirname(cand)
+        while cur:
+            key = os.path.normcase(cur)
+            if key in checked_dirs:
+                break
+            checked_dirs.add(key)
+            if _conftest_may_ignore(cur):
+                return True
+            if key == root_norm:
+                break
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+    return False
+
+
 def _filter_ignored_args_list(session, raw_args, explicit_files) -> list:
     # Fast-pytest invokes pytest with individual discovered files, which makes them
     # initial paths and bypasses pytest_ignore_collect for directory-root discovery.
@@ -450,6 +518,10 @@ def _filter_ignored_args_list(session, raw_args, explicit_files) -> list:
 
     root = os.path.abspath(str(rootpath))
     base_dir = os.path.abspath(str(inv_dir))
+    if not _needs_ignore_filtering(session, config, raw_args, base_dir, root):
+        return list(raw_args)
+    from pathlib import Path
+
     ignore_cache = {}
     kept = []
 
@@ -794,6 +866,7 @@ class _TimingPlugin:
         self.collection_secs = 0.0
         self._mod_collect_t0 = {}
         self._mod_first_item_ts = {}
+        self._mod_import_secs = {}
         self._mod_item_gen_secs = {}
         self._mod_item_counts = {}
         self._total_import_secs = 0.0
@@ -1046,9 +1119,11 @@ class _TimingPlugin:
             t0 = self._mod_collect_t0.pop(nid, t1)
             fi = self._mod_first_item_ts.pop(nid, None)
             if fi is None:
-                self._total_import_secs += max(0.0, t1 - t0)
+                mod_imp = max(0.0, t1 - t0)
+                self._total_import_secs += mod_imp
             else:
-                self._total_import_secs += max(0.0, fi - t0)
+                mod_imp = max(0.0, fi - t0)
+                self._total_import_secs += mod_imp
                 item_gen = max(0.0, t1 - fi)
                 self._total_item_gen_secs += item_gen
                 if self.record_timings and item_gen > 0.0:
@@ -1056,6 +1131,11 @@ class _TimingPlugin:
                     self._mod_item_gen_secs[file_key] = (
                         self._mod_item_gen_secs.get(file_key, 0.0) + item_gen
                     )
+            if self.record_timings and mod_imp > 0.0:
+                file_key = self._normalize_file_key(nid)
+                self._mod_import_secs[file_key] = (
+                    self._mod_import_secs.get(file_key, 0.0) + mod_imp
+                )
             self._last_mod_collect_end = t1
         elif self._stream is not None and isinstance(
             collector, self._stream.pytest_mod.Directory
@@ -1232,7 +1312,8 @@ class _TimingPlugin:
                         if bucket is None:
                             bucket = {}
                             self._param_by_base[base_node] = bucket
-                        bucket[param_node] = bucket.get(param_node, 0.0) + dur
+                        param_suffix = param_node[len(base_node) :]
+                        bucket[param_suffix] = bucket.get(param_suffix, 0.0) + dur
 
         if when == "call":
             if outcome == "rerun":
@@ -1289,17 +1370,23 @@ class _TimingPlugin:
                     # Emit all observed instances when a parametrized base node was split
                     # across shards so Rust aggregates the complete set without dropping
                     # single-instance shards (#193).
-                    slow_params.update(instances)
+                    for suffix, dur in instances.items():
+                        slow_params[f"{base_node}{suffix}"] = dur
                     continue
                 total_dur = self.test_durations.get(base_node, 0.0)
                 if _is_worth_caching_params(total_dur, instances):
-                    slow_params.update(instances)
+                    for suffix, dur in instances.items():
+                        slow_params[f"{base_node}{suffix}"] = dur
         payload = {
             "c": self.counts,
             "f": self.file_durations,
             "t": self.test_durations,
             "collect": round(self.collection_secs, 6),
         }
+        if self._mod_import_secs:
+            payload["mc"] = {
+                k: round(v, 6) for k, v in self._mod_import_secs.items()
+            }
         if slow_params:
             payload["p"] = slow_params
         if self._param_invalidated:
@@ -1667,7 +1754,9 @@ def _main() -> None:
 
 
 def _run_oneshot(argv) -> int:
-    summary_path = argv[1]
+    mode = argv[0]
+    summary_target = argv[1]
+    use_marker = mode == "--oneshot-marker"
     idx = 2
     record_timings = True
     if idx < len(argv) and argv[idx] == "--no-timings":
@@ -1694,27 +1783,51 @@ def _run_oneshot(argv) -> int:
         sys.path.insert(0, initial_cwd)
 
     explicit_files = _load_explicit_targets()
+    saved_out_fd = os.dup(1) if use_marker else -1
 
     import pytest
 
-    exit_code, active_plugin, _ = _invoke_pytest(
-        pytest, args, record_timings, explicit_files=explicit_files
-    )
-    if active_plugin is not None:
-        payload = json.dumps(
-            active_plugin.to_payload(),
-            separators=(",", ":"),
-            ensure_ascii=False,
+    try:
+        exit_code, active_plugin, _ = _invoke_pytest(
+            pytest, args, record_timings, explicit_files=explicit_files
         )
-        try:
-            with open(summary_path, "w", encoding="utf-8") as fh:
-                fh.write(payload)
-        except OSError as exc:
-            sys.stderr.write(f"fast-pytest: failed writing timing summary: {exc}\n")
+        if active_plugin is not None:
+            payload = json.dumps(
+                active_plugin.to_payload(),
+                separators=(",", ":"),
+                ensure_ascii=False,
+            )
+            if use_marker:
+                for stream in (sys.stdout, sys.stderr):
+                    try:
+                        stream.flush()
+                    except Exception:
+                        pass
+                encoded = f"\n{summary_target}{payload}\n".encode("utf-8")
+                view = memoryview(encoded)
+                written = 0
+                while written < len(encoded):
+                    written += os.write(saved_out_fd, view[written:])
+            else:
+                try:
+                    with open(summary_target, "w", encoding="utf-8") as fh:
+                        fh.write(payload)
+                except OSError as exc:
+                    sys.stderr.write(f"fast-pytest: failed writing timing summary: {exc}\n")
+    finally:
+        if saved_out_fd >= 0:
+            try:
+                os.close(saved_out_fd)
+            except OSError:
+                pass
     return exit_code
 
 
-if __name__ == "__main__":
-    if len(sys.argv) >= 2 and sys.argv[1] == "--oneshot":
+def _entry() -> None:
+    if len(sys.argv) >= 2 and sys.argv[1] in ("--oneshot", "--oneshot-marker"):
         sys.exit(_run_oneshot(sys.argv[1:]))
     _main()
+
+
+if __name__ == "__main__":
+    _entry()

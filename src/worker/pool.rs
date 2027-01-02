@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::Write;
-use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Mutex};
 use std::thread;
@@ -23,8 +22,8 @@ use super::protocol::{
     encode_run_batch_request, encode_run_request, encode_stream_start_request, format_batch_label,
     format_stderr_suffix, parse_done_line, read_worker_output, recv_done_line, ProtocolRead,
 };
-use super::record_filtered_durations;
 use super::warm::{finish_stream_session, spawn_warm_worker, WarmWorker};
+use super::{extract_clean_file_collect_durations, record_filtered_durations, WorkerScript};
 
 fn args_support_streaming(extra_pytest_args: &[String], config_extra_args: &[String]) -> bool {
     for args in [extra_pytest_args, config_extra_args] {
@@ -107,7 +106,7 @@ pub(crate) fn run_dynamic_pool<F>(
     work_units: &[WorkUnit],
     worker_count: usize,
     python_cmd: &PythonWorkerCmd,
-    script_path: &Path,
+    worker_script: &WorkerScript,
     options: DynamicPoolOptions<'_>,
     ctx: &RunContext<'_>,
     mut on_worker_finish: F,
@@ -142,7 +141,7 @@ where
                     queue_ref,
                     enable_cold_calibration,
                     python_cmd,
-                    script_path,
+                    worker_script,
                     ctx,
                 );
                 let _ = tx_clone.send(res);
@@ -218,7 +217,7 @@ fn run_persistent_worker(
     queue: &Mutex<WorkQueue>,
     enable_cold_calibration: bool,
     python_cmd: &PythonWorkerCmd,
-    script_path: &Path,
+    worker_script: &WorkerScript,
     ctx: &RunContext<'_>,
 ) -> Result<WorkerRunOutcome, String> {
     let config = ctx.config;
@@ -236,7 +235,7 @@ fn run_persistent_worker(
         &worker_label,
         &format!("w{worker_id}"),
         python_cmd,
-        script_path,
+        worker_script,
         ctx,
     )?
     else {
@@ -280,6 +279,7 @@ fn run_persistent_worker(
     let mut combined_stderr = String::new();
     let mut total_counts = TestCounts::default();
     let mut file_durations = BTreeMap::new();
+    let mut file_collect_durations = BTreeMap::new();
     let mut test_durations = BTreeMap::new();
     let mut param_durations = BTreeMap::new();
     let mut invalidated_param_bases = BTreeSet::new();
@@ -606,9 +606,17 @@ fn run_persistent_worker(
                 &mut param_durations,
             );
             if had_plugin_payload {
+                let adjusted_collect_secs = extract_clean_file_collect_durations(
+                    &batch_targets,
+                    &done.mod_collect_durations,
+                    ctx.affinity_by_file,
+                    Some(&warmed_imports),
+                    done.collection_secs,
+                    &mut file_collect_durations,
+                );
                 collection_samples.push(CollectionSample {
                     imports: batch_new_imports.clone(),
-                    secs: done.collection_secs,
+                    secs: adjusted_collect_secs,
                 });
             }
         }
@@ -697,6 +705,7 @@ fn run_persistent_worker(
     let outcome = RunOutcome::aggregate(&unit_outcomes);
     if aborted {
         file_durations.clear();
+        file_collect_durations.clear();
         test_durations.clear();
         param_durations.clear();
         collection_samples.clear();
@@ -731,6 +740,7 @@ fn run_persistent_worker(
             collection_error: has_collection_error,
             incomplete_timings: aborted || has_collection_error || worker_errored,
             file_durations,
+            file_collect_durations,
             test_durations,
             param_durations,
             invalidated_param_bases,

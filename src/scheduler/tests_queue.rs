@@ -647,6 +647,24 @@ fn work_queue_cold_calibration_should_keep_pure_and_import_scales_separate() {
 }
 
 #[test]
+fn work_queue_cold_mode_should_taper_initial_uncalibrated_batch_before_samples_arrive() {
+    let units: Vec<WorkUnit> = (0..12)
+        .map(|i| unit(&format!("tests/test_{i:02}.py"), 0.05, &[], ""))
+        .collect();
+    let mut queue = WorkQueue::new(units, 2);
+    queue.enable_cold_calibration();
+
+    // Before any cold calibration sample arrives, initial batches cap at 4 units (#192).
+    let first = queue.pop_batch(0).expect("initial batch");
+    assert_eq!(first.units.len(), 4);
+
+    // Once a calibration sample arrives, batches expand up to COLD_MAX_BATCH_UNITS (8).
+    queue.record_cold_duration_sample(true, 0.20, 0.08);
+    let second = queue.pop_batch(0).expect("calibrated batch");
+    assert_eq!(second.units.len(), 8);
+}
+
+#[test]
 fn work_queue_cold_calibration_should_classify_ubiquitous_import_batch_as_pure() {
     let mut units = Vec::new();
     for i in 0..4 {

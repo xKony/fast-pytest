@@ -15,7 +15,7 @@ use crate::reports::{finalize_coverage, write_merged_junit_xml, TestCounts};
 use crate::scheduler::{select_serial_bucket, SchedulerMode};
 use crate::worker::{
     resolve_python_worker_cmd, run_dynamic_pool, run_static_bucket_warm, write_worker_script,
-    DynamicPoolOptions, PythonWorkerCmd, WarmWorker,
+    DynamicPoolOptions, PythonWorkerCmd, WarmWorker, WorkerScript,
 };
 
 use super::pytest_args::{
@@ -32,6 +32,7 @@ pub(super) struct RunAccumulator {
     pub(super) outcomes: Vec<RunOutcome>,
     pub(super) counts: TestCounts,
     pub(super) updated_timings: TimingCache,
+    pub(super) updated_file_collect_timings: TimingCache,
     pub(super) updated_test_timings: TimingCache,
     pub(super) updated_param_timings: TimingCache,
     pub(super) invalidated_param_bases: BTreeSet<String>,
@@ -49,6 +50,7 @@ impl RunAccumulator {
             outcomes: Vec::with_capacity(total_shards),
             counts: TestCounts::default(),
             updated_timings: BTreeMap::new(),
+            updated_file_collect_timings: BTreeMap::new(),
             updated_test_timings: BTreeMap::new(),
             updated_param_timings: BTreeMap::new(),
             invalidated_param_bases: BTreeSet::new(),
@@ -70,6 +72,9 @@ impl RunAccumulator {
             for (k, v) in sr.file_durations {
                 *self.updated_timings.entry(k).or_insert(0.0) += v;
             }
+            for (k, v) in sr.file_collect_durations {
+                self.updated_file_collect_timings.insert(k, v);
+            }
             for (k, v) in sr.test_durations {
                 *self.updated_test_timings.entry(k).or_insert(0.0) += v;
             }
@@ -89,6 +94,9 @@ impl RunAccumulator {
         self.counts.merge(&other.counts);
         for (k, v) in other.updated_timings {
             *self.updated_timings.entry(k).or_insert(0.0) += v;
+        }
+        for (k, v) in other.updated_file_collect_timings {
+            self.updated_file_collect_timings.insert(k, v);
         }
         for (k, v) in other.updated_test_timings {
             *self.updated_test_timings.entry(k).or_insert(0.0) += v;
@@ -118,6 +126,8 @@ impl RunAccumulator {
     fn drop_failed_timings(&mut self) {
         if !self.failed_files.is_empty() {
             self.updated_timings
+                .retain(|k, _| !self.failed_files.contains(k));
+            self.updated_file_collect_timings
                 .retain(|k, _| !self.failed_files.contains(k));
             self.updated_test_timings
                 .retain(|k, _| !self.failed_files.contains(target_file_key(k)));
@@ -229,17 +239,17 @@ where
         None => resolve_python_worker_cmd(&config.pytest_cmd),
     };
     let need_script = python_cmd.is_some() && (lane_count > 0 || !plan.serial_files.is_empty());
-    let script_path = if need_script {
+    let worker_script = if need_script {
         Some(write_worker_script(temp_dir.path())?)
     } else {
         None
     };
     let static_plugin = python_cmd
         .as_ref()
-        .zip(script_path.as_deref())
-        .map(|(cmd, path)| StaticPlugin {
+        .zip(worker_script.as_ref())
+        .map(|(cmd, script)| StaticPlugin {
             python_cmd: cmd,
-            script_path: path,
+            worker_script: script,
         });
     let param_guards_path = if need_script && !plan.expected_param_sets.is_empty() {
         Some(write_param_guards_file(
@@ -275,7 +285,7 @@ where
             && config.scheduler == SchedulerMode::Dynamic
             && dynamic_plan_fallback(plan).is_none();
         if let (true, Some(py_cmd), Some(script)) =
-            (use_dynamic, python_cmd.as_ref(), script_path.as_deref())
+            (use_dynamic, python_cmd.as_ref(), worker_script.as_ref())
         {
             serial_worker = run_dynamic_lanes(
                 DynamicLaneArgs {
@@ -379,6 +389,7 @@ where
         outcome,
         counts: acc.counts,
         updated_timings: acc.updated_timings,
+        updated_file_collect_timings: acc.updated_file_collect_timings,
         updated_test_timings: acc.updated_test_timings,
         updated_param_timings: acc.updated_param_timings,
         invalidated_param_bases: acc.invalidated_param_bases,
@@ -421,7 +432,7 @@ struct DynamicLaneArgs<'a> {
     has_gui_lane: bool,
     gui_lane_files: &'a [String],
     py_cmd: &'a PythonWorkerCmd,
-    script: &'a std::path::Path,
+    script: &'a WorkerScript,
 }
 
 fn run_dynamic_lanes(
@@ -578,7 +589,7 @@ fn run_static_lanes(
                         &bucket.files,
                         &junit_path,
                         plugin.python_cmd,
-                        plugin.script_path,
+                        plugin.worker_script,
                         ctx,
                     )
                 } else {

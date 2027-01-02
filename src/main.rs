@@ -22,9 +22,9 @@ use std::time::Instant;
 
 use cache::{
     config_addopts_fingerprint, has_non_cacheable_config_flags, has_partial_run_flags, load_cache,
-    merge_param_timings, merge_run_timings, save_cache, set_cache_config_addopts_fp,
-    sync_cache_config_addopts, target_file_key, update_import_costs_excluding,
-    update_startup_overhead, update_worker_startup,
+    merge_file_collect_timings, merge_param_timings, merge_run_timings, save_cache,
+    set_cache_config_addopts_fp, sync_cache_config_addopts, target_file_key,
+    update_import_costs_excluding, update_startup_overhead, update_worker_startup,
 };
 use changed::{discover_changed_tests_detailed, ChangedDiscoveryOptions};
 use cli::{
@@ -33,7 +33,7 @@ use cli::{
 };
 use discovery::{
     available_cores, detect_local_test_packages, discover_test_files_with_overrides,
-    relative_to_root,
+    extract_simple_k_terms, filter_tests_by_k_terms, relative_to_root, split_node_id_target,
 };
 use gui::{apply_live_display_gui_guard, DisplayEnv};
 use planner::choose_workers_and_build_plan;
@@ -171,7 +171,62 @@ fn run() -> Result<ExitCode, String> {
         }
     }
 
+    let env_addopts_raw = env::var("PYTEST_ADDOPTS").ok();
+    let env_addopts_args = env_addopts_raw
+        .as_deref()
+        .map(split_ini_args)
+        .unwrap_or_default();
+    let mut k_prefilter_skipped = 0usize;
+    let has_explicit_file_or_node_target = opts.search_paths.iter().any(|p| {
+        p.is_file()
+            || p.to_str()
+                .is_some_and(|s| split_node_id_target(s).1.is_some())
+    });
+    if !tests.is_empty() && !has_explicit_file_or_node_target {
+        let initial_cmd_args = opts
+            .pytest_cmd
+            .as_ref()
+            .map(pytest_cmd_extra_args)
+            .unwrap_or_default();
+        let (_, prefilter_cfg, _) = resolve_effective_pytest_config(
+            &opts.root,
+            opts.cached_pyproject.as_deref(),
+            &env_addopts_args,
+            &initial_cmd_args,
+            &opts.extra_pytest_args,
+        );
+        if let Some(k_terms) = extract_simple_k_terms(&[
+            prefilter_cfg.addopts.as_slice(),
+            env_addopts_args.as_slice(),
+            initial_cmd_args.as_slice(),
+            opts.extra_pytest_args.as_slice(),
+        ]) {
+            let (filtered, skipped) = filter_tests_by_k_terms(&opts.root, tests, &k_terms);
+            tests = filtered;
+            k_prefilter_skipped = skipped;
+        }
+    }
+
     if tests.is_empty() {
+        if k_prefilter_skipped > 0 {
+            if opts.dry_run || opts.verbose {
+                println!(
+                    "  -k pre-filter: skipped {} non-matching file(s)",
+                    k_prefilter_skipped
+                );
+            }
+            if !opts.dry_run {
+                if let Some(ref junit_output) = opts.junit_output {
+                    reports::write_merged_junit_xml(&[], junit_output)?;
+                }
+            }
+            println!(
+                "fast-pytest: {} in {:.2}s wall time",
+                RunOutcome::NoTests.verdict(),
+                plan_start.elapsed().as_secs_f64()
+            );
+            return Ok(ExitCode::from(RunOutcome::NoTests.exit_code()));
+        }
         if opts.changed {
             println!("fast-pytest: no affected test files to run.");
         } else {
@@ -257,6 +312,12 @@ fn run() -> Result<ExitCode, String> {
 
     let total_workers = plan.parallel_buckets.len() + usize::from(plan.has_gui_lane());
     if opts.dry_run || opts.verbose {
+        if k_prefilter_skipped > 0 {
+            println!(
+                "  -k pre-filter: skipped {} non-matching file(s)",
+                k_prefilter_skipped
+            );
+        }
         println!("  workers: {}", worker_selection.describe());
         println!(
             "  scheduler: {}",
@@ -273,11 +334,6 @@ fn run() -> Result<ExitCode, String> {
 
     let mut pytest_cmd = resolved_pytest_cmd.unwrap_or_else(|| detect_pytest_cmd(&opts.root));
 
-    let env_addopts_raw = env::var("PYTEST_ADDOPTS").ok();
-    let env_addopts_args = env_addopts_raw
-        .as_deref()
-        .map(split_ini_args)
-        .unwrap_or_default();
     let cmd_pytest_args = pytest_cmd_extra_args(&pytest_cmd);
     let (combined_overrides, effective_cfg, selected_root_config) = resolve_effective_pytest_config(
         &opts.root,
@@ -421,6 +477,7 @@ fn run() -> Result<ExitCode, String> {
 
     if record_timings
         && (!summary.updated_timings.is_empty()
+            || !summary.updated_file_collect_timings.is_empty()
             || !summary.updated_test_timings.is_empty()
             || !summary.updated_param_timings.is_empty()
             || !summary.invalidated_param_bases.is_empty()
@@ -433,6 +490,9 @@ fn run() -> Result<ExitCode, String> {
             &summary.updated_timings,
             &summary.updated_test_timings,
         );
+        if !summary.updated_file_collect_timings.is_empty() {
+            merge_file_collect_timings(&mut timing_cache, &summary.updated_file_collect_timings);
+        }
         let updated_file_keys: std::collections::HashSet<&str> = summary
             .updated_test_timings
             .keys()

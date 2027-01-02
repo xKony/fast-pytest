@@ -21,6 +21,7 @@ pub(super) fn make_test(key: &str, imports: &[&str], conftest: &str, serial: boo
         fixture_groups: Vec::new(),
         split_safe: !serial,
         parametrize_range_hint: 0,
+        cold_cost_hint_ms: 0,
     }
 }
 
@@ -41,6 +42,7 @@ pub(super) fn make_splittable_test(
         fixture_groups: Vec::new(),
         split_safe,
         parametrize_range_hint: 0,
+        cold_cost_hint_ms: 0,
     }
 }
 
@@ -178,6 +180,10 @@ fn estimate_file_duration_should_use_realistic_cold_defaults_and_flag_cold_plan(
     let mut heavy_param = make_test("tests/test_stress.py", &["click"], "", false);
     heavy_param.parametrize_range_hint = 30_000;
     assert!((estimate_file_duration(&heavy_param, &empty) - 3.03).abs() < 1e-9);
+
+    let mut heavy_server = make_test("tests/test_serving.py", &["werkzeug"], "", false);
+    heavy_server.cold_cost_hint_ms = 1_200;
+    assert!((estimate_file_duration(&heavy_server, &empty) - 1.23).abs() < 1e-9);
 
     let cold_plan = build_plan(&[pure.clone(), one_imp], &empty, 2);
     assert!(cold_plan.has_cold_estimates);

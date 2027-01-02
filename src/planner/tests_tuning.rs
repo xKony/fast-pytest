@@ -627,3 +627,94 @@ fn import_cost_model_should_exclude_local_test_packages_from_coverage_denominato
         selection
     );
 }
+
+#[test]
+fn choose_worker_count_should_not_shrink_medium_or_large_suites_under_high_startup() {
+    // Issue #237: medium pure-Python suite (~11s test work, 1.07s startup on battery)
+    // and heavy-import excel-style suite (~37s test work, 1.48s startup) on 12 logical
+    // cores must not shrink down to 4 workers below the 6-worker cold default.
+    let med_tests: Vec<TestFile> = (0..60)
+        .map(|i| make_test(&format!("tests/test_{i:03}.py"), &[], "", false))
+        .collect();
+    let mut med_cache = TimingCache::new();
+    for t in &med_tests {
+        med_cache.insert(t.key.clone(), 0.18);
+    }
+    med_cache.insert(WORKER_STARTUP_KEY.to_string(), 1.07);
+    med_cache.insert(BASE_COLLECTION_KEY.to_string(), 0.25);
+    let med_sel = choose_worker_count(&med_tests, &med_cache, None, 12, true);
+    assert!(
+        med_sel.jobs >= 6,
+        "medium suite should not shrink below cold default (6w), got {:?}",
+        med_sel
+    );
+
+    let mut excel_tests = Vec::new();
+    let mut excel_cache = TimingCache::new();
+    for i in 0..20 {
+        let key = format!("tests/pandas/test_p_{i:02}.py");
+        excel_tests.push(make_test(&key, &["pandas"], "", false));
+        excel_cache.insert(key, 1.2);
+    }
+    for i in 0..20 {
+        let key = format!("tests/polars/test_l_{i:02}.py");
+        excel_tests.push(make_test(&key, &["polars"], "", false));
+        excel_cache.insert(key, 0.65);
+    }
+    excel_cache.insert(WORKER_STARTUP_KEY.to_string(), 1.48);
+    excel_cache.insert(BASE_COLLECTION_KEY.to_string(), 0.10);
+    excel_cache.insert(format!("{IMPORT_COST_PREFIX}pandas"), 1.60);
+    excel_cache.insert(format!("{IMPORT_COST_PREFIX}polars"), 1.20);
+    let excel_sel = choose_worker_count(&excel_tests, &excel_cache, None, 12, true);
+    assert!(
+        excel_sel.jobs >= 6 && excel_sel.jobs <= 10,
+        "heavy-import excel-scale suite should scale into 6..=10w instead of shrinking to 4w, got {:?}",
+        excel_sel
+    );
+}
+
+#[test]
+fn choose_worker_count_should_preserve_modest_worker_counts_for_small_and_heavy_import_suites() {
+    // Issue #237: small pure-Python suites (~3s test work) and small heavy-import suites
+    // must avoid over-spawning all 12 logical cores.
+    let small_tests: Vec<TestFile> = (0..22)
+        .map(|i| make_test(&format!("tests/test_{i:02}.py"), &["flask"], "", false))
+        .collect();
+    let mut small_cache = TimingCache::new();
+    for t in &small_tests {
+        small_cache.insert(t.key.clone(), 0.14);
+    }
+    small_cache.insert(WORKER_STARTUP_KEY.to_string(), 0.42);
+    small_cache.insert(BASE_COLLECTION_KEY.to_string(), 0.07);
+    let small_sel = choose_worker_count(&small_tests, &small_cache, None, 12, true);
+    assert!(
+        (3..=6).contains(&small_sel.jobs),
+        "small suite should pick 3..=6 workers on 12-core Windows, got {:?}",
+        small_sel
+    );
+
+    let synth_tests: Vec<TestFile> = (0..10)
+        .map(|i| {
+            make_test(
+                &format!("tests/heavy/test_h_{i:02}.py"),
+                &["heavy"],
+                "",
+                false,
+            )
+        })
+        .chain((0..10).map(|i| make_test(&format!("tests/unit/test_u_{i:02}.py"), &[], "", false)))
+        .collect();
+    let mut synth_cache = TimingCache::new();
+    for t in &synth_tests {
+        synth_cache.insert(t.key.clone(), 0.16);
+    }
+    synth_cache.insert(WORKER_STARTUP_KEY.to_string(), 0.38);
+    synth_cache.insert(BASE_COLLECTION_KEY.to_string(), 0.02);
+    synth_cache.insert(format!("{IMPORT_COST_PREFIX}heavy"), 0.50);
+    let synth_sel = choose_worker_count(&synth_tests, &synth_cache, None, 12, true);
+    assert!(
+        (3..=6).contains(&synth_sel.jobs),
+        "small heavy-import suite should avoid 12w oversubscription, got {:?}",
+        synth_sel
+    );
+}

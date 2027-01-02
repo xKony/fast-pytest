@@ -28,6 +28,7 @@ pub(super) struct CachedTestMeta {
     pub(super) split_safe: bool,
     pub(super) uses_qt_fixture: bool,
     pub(super) parametrize_range_hint: usize,
+    pub(super) cold_cost_hint_ms: u32,
 }
 
 #[derive(Clone)]
@@ -102,6 +103,10 @@ fn serialize_changed_graph_cache(files: &BTreeMap<String, ChangedGraphFileEntry>
                 });
                 out.push_str(", \"parametrize_range_hint\": ");
                 let _ = write!(out, "{}", meta.parametrize_range_hint);
+                if meta.cold_cost_hint_ms > 0 {
+                    out.push_str(", \"cold_cost_hint_ms\": ");
+                    let _ = write!(out, "{}", meta.cold_cost_hint_ms);
+                }
                 out.push_str(", \"test_nodes\": ");
                 write_string_array(&mut out, meta.test_nodes.iter().map(String::as_str));
                 out.push_str(", \"fixture_groups\": [");
@@ -242,6 +247,7 @@ fn parse_cached_test_meta(parser: &mut FlatJsonParser<'_>) -> Option<CachedTestM
     let mut split_safe = None;
     let mut uses_qt_fixture = None;
     let mut parametrize_range_hint = None;
+    let mut cold_cost_hint_ms = 0u32;
     let mut test_nodes = None;
     let mut fixture_groups = None;
     loop {
@@ -265,6 +271,10 @@ fn parse_cached_test_meta(parser: &mut FlatJsonParser<'_>) -> Option<CachedTestM
                 let raw = parser.parse_number_token();
                 parametrize_range_hint = Some(raw.parse::<usize>().ok()?);
             }
+            "cold_cost_hint_ms" => {
+                let raw = parser.parse_number_token();
+                cold_cost_hint_ms = raw.parse::<u32>().ok()?;
+            }
             "test_nodes" => test_nodes = Some(parse_string_collection(parser)?),
             "fixture_groups" => fixture_groups = Some(parse_string_groups(parser)?),
             _ => return None,
@@ -283,6 +293,7 @@ fn parse_cached_test_meta(parser: &mut FlatJsonParser<'_>) -> Option<CachedTestM
         split_safe: split_safe?,
         uses_qt_fixture: uses_qt_fixture?,
         parametrize_range_hint: parametrize_range_hint?,
+        cold_cost_hint_ms,
     })
 }
 
@@ -491,6 +502,7 @@ mod tests {
                     split_safe: false,
                     uses_qt_fixture: true,
                     parametrize_range_hint: 512,
+                    cold_cost_hint_ms: 900,
                 }),
                 conftest_meta: Some(ConftestMetadata {
                     blocks_splitting: true,

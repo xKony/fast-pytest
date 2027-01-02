@@ -31,6 +31,11 @@ const AUTO_STATIC_MAX_IMBALANCE: f64 = 1.25;
 /// to pick static shards over dynamic work-stealing.
 const AUTO_STATIC_MAX_SPREAD: f64 = 1.50;
 
+/// Minimum absolute spread (seconds) between the heaviest and lightest static shard
+/// required before relative skew ratios switch a warm suite from `static` to `dynamic`.
+/// Below this threshold, dynamic work-stealing overhead exceeds any recoverable skew.
+const AUTO_STATIC_MIN_SKEW_SECS: f64 = 0.25;
+
 /// Execution scheduler strategy for parallel tests.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum SchedulerMode {
@@ -153,7 +158,11 @@ pub fn resolve_scheduler_mode(
                 .map(|b| b.projected_secs())
                 .fold(f64::INFINITY, f64::min);
 
-            if avg_est <= 0.0 || max_est > avg_est * AUTO_STATIC_MAX_IMBALANCE {
+            let abs_spread = max_est - min_est;
+            if avg_est <= 0.0
+                || (abs_spread >= AUTO_STATIC_MIN_SKEW_SECS
+                    && max_est > avg_est * AUTO_STATIC_MAX_IMBALANCE)
+            {
                 let ratio = if avg_est > 0.0 {
                     max_est / avg_est
                 } else {
@@ -167,7 +176,10 @@ pub fn resolve_scheduler_mode(
                 };
             }
 
-            if min_est <= 0.0 || max_est > min_est * AUTO_STATIC_MAX_SPREAD {
+            if min_est <= 0.0
+                || (abs_spread >= AUTO_STATIC_MIN_SKEW_SECS
+                    && max_est > min_est * AUTO_STATIC_MAX_SPREAD)
+            {
                 let spread = if min_est > 0.0 {
                     max_est / min_est
                 } else {

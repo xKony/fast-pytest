@@ -2512,6 +2512,7 @@ collect_ignore_glob = ["test_glob_*.py"]
         run_param_drift_with_addopts_mark_regression(
             binary, pytest_override, tmp_dir
         )
+        run_k_prefilter_regression(binary, pytest_override, tmp_dir)
 
         print("All E2E tests passed!")
     finally:
@@ -4581,6 +4582,123 @@ def run_param_drift_with_addopts_mark_regression(
         repo,
     )
     assert "test_work[p0]" in dry3.stdout, dry3.stdout
+
+
+def run_k_prefilter_regression(
+    binary: Path,
+    pytest_override: str,
+    tmp_dir: Path,
+) -> None:
+    """Issue #186: conservative -k file pre-filtering skips unrelated files while
+    preserving zero false negatives for inherited classes, external parametrize IDs,
+    markers, dynamic generation, and `not` expressions."""
+    print("Conservative -k file pre-filtering regression (#186)...")
+    repo = tmp_dir / "k-prefilter-repo"
+    write_file(
+        repo / "pytest.ini",
+        "[pytest]\nmarkers =\n    needle_mark: marker matching -k\n",
+    )
+    write_file(
+        repo / "helpers.py",
+        "import pytest\n"
+        "CASES = [pytest.param(1, id='needle_case')]\n"
+        "class BaseSuite:\n"
+        "    def test_inherited_needle(self):\n"
+        "        assert True\n",
+    )
+    write_file(
+        repo / "tests" / "test_direct.py",
+        "def test_needle_direct():\n    assert True\n\n"
+        "def test_other_in_direct():\n    assert True\n",
+    )
+    write_file(
+        repo / "tests" / "test_unrelated_a.py",
+        "def test_alpha():\n    assert True\n",
+    )
+    write_file(
+        repo / "tests" / "test_unrelated_b.py",
+        "import pytest\n"
+        "@pytest.mark.parametrize('v', [1, 2])\n"
+        "def test_beta(v):\n    assert v > 0\n",
+    )
+    write_file(
+        repo / "tests" / "test_inherited.py",
+        "from helpers import BaseSuite\n\n"
+        "class TestChild(BaseSuite):\n    pass\n",
+    )
+    write_file(
+        repo / "tests" / "test_ext_param.py",
+        "import pytest\nfrom helpers import CASES\n\n"
+        "@pytest.mark.parametrize('x', CASES)\n"
+        "def test_param(x):\n    assert x == 1\n",
+    )
+    write_file(
+        repo / "tests" / "test_marked.py",
+        "import pytest\n\n"
+        "@pytest.mark.needle_mark\n"
+        "def test_marked_fn():\n    assert True\n",
+    )
+    write_file(
+        repo / "tests" / "test_dynamic.py",
+        "def pytest_generate_tests(metafunc):\n"
+        "    if 'dyn' in metafunc.fixturenames:\n"
+        "        metafunc.parametrize('dyn', [1], ids=['needle_dyn'])\n\n"
+        "def test_gen(dyn):\n    assert dyn == 1\n",
+    )
+
+    dry = run_cmd(
+        [
+            str(binary),
+            "--no-cache",
+            "--dry-run",
+            "--pytest",
+            pytest_override,
+            "--",
+            "-k",
+            "needle",
+        ],
+        repo,
+    )
+    assert "-k pre-filter: skipped 2 non-matching file(s)" in dry.stdout, dry.stdout
+    assert "test_unrelated_a.py" not in dry.stdout, dry.stdout
+    assert "test_unrelated_b.py" not in dry.stdout, dry.stdout
+
+    res = run_cmd(
+        [
+            str(binary),
+            "--no-cache",
+            "-j",
+            "2",
+            "--pytest",
+            pytest_override,
+            "--",
+            "-k",
+            "needle",
+        ],
+        repo,
+    )
+    # All 5 matching tests (direct, inherited, ext_param, marked, dynamic) must run!
+    assert "PASSED (5 passed" in res.stdout, (res.stdout, res.stderr)
+
+    # Negated `-k "not needle"` must fall back to full collection and run all 4 non-needle tests.
+    res_not = run_cmd(
+        [
+            str(binary),
+            "--no-cache",
+            "-j",
+            "2",
+            "--pytest",
+            pytest_override,
+            "--",
+            "-k",
+            "not needle",
+        ],
+        repo,
+    )
+    assert "PASSED (4 passed, 5 deselected)" in res_not.stdout, (
+        res_not.stdout,
+        res_not.stderr,
+    )
 
 
 if __name__ == "__main__":

@@ -22,6 +22,10 @@ pub(crate) struct AnalyzedPythonFile {
     /// Sum of literal integer counts from `parametrize(..., range(N))` decorators
     /// so cold-start estimates reflect collection-heavy stress/parametrized files.
     pub(crate) parametrize_range_hint: usize,
+    /// General cold-start cost hint (milliseconds) derived from static runtime cues
+    /// (subprocess/network/TLS imports, password KDFs, threading) so
+    /// heavy low-test-count files bubble near the top of LPT on cold runs (#192).
+    pub(crate) cold_cost_hint_ms: u32,
 }
 
 /// Analyze imports, serial marker, fixture scopes, and split-safe test nodes in a single lexer pass.
@@ -59,6 +63,10 @@ fn analyze_python_source_inner(
     let check_qt_fixture =
         source.contains("qtbot") || source.contains("qapp") || source.contains("qtmodeltester");
     let check_param_range = source.contains("parametrize") && source.contains("range(");
+    let has_kdf_cue = source.contains("pbkdf2")
+        || source.contains("scrypt")
+        || source.contains("bcrypt")
+        || source.contains("argon2");
     let maybe_positional_scoped_fixture = !serial_pattern_matched
         && source.contains("fixture")
         && (source.contains("\"module\"")
@@ -135,17 +143,75 @@ fn analyze_python_source_inner(
         (BTreeSet::new(), Vec::new(), false)
     };
 
+    let import_targets = import_extractor
+        .map(ImportTargetExtractor::finish)
+        .unwrap_or_default();
+    let cold_cost_hint_ms = compute_cold_cost_hint_ms(&import_targets, has_kdf_cue);
+
     AnalyzedPythonFile {
-        import_targets: import_extractor
-            .map(ImportTargetExtractor::finish)
-            .unwrap_or_default(),
+        import_targets,
         is_serial: found_serial,
         test_nodes,
         fixture_groups,
         split_safe,
         uses_qt_fixture: qt_scanner.found,
         parametrize_range_hint,
+        cold_cost_hint_ms,
     }
+}
+
+/// Compute a bounded cold-start duration hint (milliseconds) from general structural
+/// runtime-cost signals (subprocess/network/TLS imports, password KDFs, threading) so
+/// slow low-test-count files are prioritized ahead of fast unit files on cold runs (#192).
+fn compute_cold_cost_hint_ms(import_targets: &BTreeSet<String>, has_kdf_cue: bool) -> u32 {
+    let mut has_process_or_server = false;
+    let mut has_network = false;
+    let mut has_tls = false;
+    let mut has_concurrency = false;
+
+    for target in import_targets {
+        let top = target.split('.').next().unwrap_or(target.as_str());
+        match top {
+            "subprocess" | "multiprocessing" | "socketserver" => has_process_or_server = true,
+            "socket" | "smtplib" | "ftplib" | "xmlrpc" => has_network = true,
+            "ssl" => has_tls = true,
+            "threading" => has_concurrency = true,
+            "http" => {
+                if target == "http.server" || target.starts_with("http.server.") {
+                    has_process_or_server = true;
+                } else if target == "http.client" || target.starts_with("http.client.") {
+                    has_network = true;
+                }
+            }
+            "urllib" if target == "urllib.request" || target.starts_with("urllib.request.") => {
+                has_network = true;
+            }
+            "concurrent"
+                if target == "concurrent.futures" || target.starts_with("concurrent.futures.") =>
+            {
+                has_concurrency = true;
+            }
+            _ => {}
+        }
+    }
+
+    let mut ms = 0u32;
+    if has_process_or_server {
+        ms += 800;
+    }
+    if has_network {
+        ms += 700;
+    }
+    if has_tls {
+        ms += 500;
+    }
+    if has_concurrency {
+        ms += 250;
+    }
+    if has_kdf_cue {
+        ms += 900;
+    }
+    ms.min(3_000)
 }
 
 /// Extract the sum of positive integer literals from `range(N)` calls appearing on a

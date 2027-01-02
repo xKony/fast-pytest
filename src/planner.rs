@@ -5,9 +5,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::cache::{
-    cached_import_costs, cached_param_count_for_base, cached_param_durations_for_base,
-    cached_test_durations_for_file, has_cached_param_durations_for_file,
-    param_file_fingerprint_matches, TimingCache,
+    cached_file_collect_secs, cached_import_costs, cached_median_file_collect_secs,
+    cached_param_count_for_base, cached_param_durations_for_base, cached_test_durations_for_file,
+    has_cached_param_durations_for_file, param_file_fingerprint_matches, TimingCache,
 };
 use crate::discovery::TestFile;
 
@@ -421,6 +421,7 @@ fn build_plan_internal<'a>(
     let mut serial_files = Vec::new();
     let mut serial_import_set: BTreeSet<&str> = BTreeSet::new();
     let mut parallel_tests: Vec<(&TestFile, f64)> = Vec::new();
+    let fallback_collect_secs = cached_median_file_collect_secs(cache);
 
     for test in tests {
         if test.is_serial {
@@ -431,7 +432,7 @@ fn build_plan_internal<'a>(
         } else if test.is_gui_serial {
             gui_files.push(test.key.clone());
         } else {
-            let est = estimate_file_duration(test, cache);
+            let est = estimate_file_duration_with_collect(test, cache, fallback_collect_secs);
             parallel_tests.push((test, est));
         }
     }
@@ -914,9 +915,19 @@ fn verified_split_nodes<'a>(
     }
 }
 
+#[cfg(test)]
 fn estimate_file_duration(test: &TestFile, cache: &TimingCache) -> f64 {
+    estimate_file_duration_with_collect(test, cache, cached_median_file_collect_secs(cache))
+}
+
+pub(super) fn estimate_file_duration_with_collect(
+    test: &TestFile,
+    cache: &TimingCache,
+    fallback_collect_secs: f64,
+) -> f64 {
     if let Some(&secs) = cache.get(&test.key) {
-        return secs.max(0.05);
+        let collect = cached_file_collect_secs(cache, &test.key).unwrap_or(fallback_collect_secs);
+        return (secs + collect).max(0.01);
     }
     // Cold-start heuristic anchored on statically discovered test count and literal
     // `parametrize(..., range(N))` counts so LPT isolates large or collection-heavy
@@ -928,5 +939,6 @@ fn estimate_file_duration(test: &TestFile, cache: &TimingCache) -> f64 {
     };
     let per_test = (test.test_nodes.len() as f64) * 0.015;
     let param_overhead = (test.parametrize_range_hint as f64) * 0.0001;
-    (base + per_test + param_overhead).max(0.02)
+    let cold_hint = f64::from(test.cold_cost_hint_ms) / 1000.0;
+    (base + per_test + param_overhead + cold_hint).max(0.02)
 }

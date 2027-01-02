@@ -19,8 +19,13 @@ pub(super) const BATCH_FACTOR: f64 = 2.0;
 /// streaming collection round-trips while still allowing tight work-stealing near the tail.
 pub(super) const MIN_BATCH_SECS: f64 = 0.75;
 
-/// Upper bound on units per batch before per-file timings are cached, preventing
-/// underestimated outlier files from stranding a large tail on one worker.
+/// Upper bound on units in initial uncalibrated cold batches before any worker reports
+/// back actual durations, preventing underestimated heavy files from being buried behind
+/// a large initial batch (#192).
+pub(super) const COLD_INITIAL_MAX_BATCH_UNITS: usize = 4;
+
+/// Upper bound on units per batch in cold mode after calibration samples arrive, keeping
+/// streaming collection round-trips low on lightweight suites (#180) while limiting tail risk.
 pub(super) const COLD_MAX_BATCH_UNITS: usize = 8;
 
 #[derive(Clone, Copy)]
@@ -278,7 +283,11 @@ impl WorkQueue {
 
         let seed = self.pop_next_entry(worker_id)?;
         let max_batch_units = if self.cold_calibration_enabled {
-            COLD_MAX_BATCH_UNITS
+            if self.pure_cold_samples + self.import_cold_samples == 0 {
+                COLD_INITIAL_MAX_BATCH_UNITS
+            } else {
+                COLD_MAX_BATCH_UNITS
+            }
         } else {
             usize::MAX
         };

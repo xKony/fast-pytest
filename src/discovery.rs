@@ -2,6 +2,7 @@ mod analysis;
 mod collect_ignore;
 mod conftest;
 mod fixture_groups;
+mod k_filter;
 mod paths;
 mod resolver;
 #[cfg(test)]
@@ -18,6 +19,7 @@ pub(crate) use conftest::{
     analyze_conftest, analyze_conftest_with_imports, find_nearest_conftest, has_ancestor_in,
     ConftestIgnoreRules, ConftestMetadata,
 };
+pub use k_filter::{extract_simple_k_terms, filter_tests_by_k_terms};
 pub(crate) use paths::{
     dir_is_pruned_from_root, matches_python_files, relative_to_root, split_node_id_target,
 };
@@ -105,6 +107,8 @@ pub struct TestFile {
     /// Sum of literal integer counts from `parametrize(..., range(N))` decorators
     /// used only to improve cold-start duration estimation.
     pub parametrize_range_hint: usize,
+    /// General cold-start cost hint (milliseconds) from static slow-runtime cues (#192).
+    pub cold_cost_hint_ms: u32,
 }
 
 /// Discover test files under `root` using forwarded pytest CLI config overrides.
@@ -261,6 +265,7 @@ pub fn discover_test_files_with_config(
                     fixture_groups: analysis.fixture_groups,
                     split_safe,
                     parametrize_range_hint: analysis.parametrize_range_hint,
+                    cold_cost_hint_ms: analysis.cold_cost_hint_ms,
                 },
                 analysis.import_targets,
             ))

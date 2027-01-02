@@ -191,6 +191,7 @@ fn analyze_candidate(
                     split_safe: analysis.split_safe,
                     uses_qt_fixture: analysis.uses_qt_fixture,
                     parametrize_range_hint: analysis.parametrize_range_hint,
+                    cold_cost_hint_ms: analysis.cold_cost_hint_ms,
                 });
             } else if needs_imports {
                 import_targets = Some(extract_import_targets(&src, &cand.key));
@@ -236,6 +237,7 @@ fn analyze_candidate(
             parametrize_range_hint: raw_test_meta
                 .as_ref()
                 .map_or(0, |m| m.parametrize_range_hint),
+            cold_cost_hint_ms: raw_test_meta.as_ref().map_or(0, |m| m.cold_cost_hint_ms),
         })
     } else {
         raw_test_meta.clone()
@@ -667,6 +669,7 @@ pub fn discover_changed_tests_detailed(
             fixture_groups: item.meta.fixture_groups.clone(),
             split_safe: item.split_safe,
             parametrize_range_hint: item.meta.parametrize_range_hint,
+            cold_cost_hint_ms: item.meta.cold_cost_hint_ms,
         }
     });
 

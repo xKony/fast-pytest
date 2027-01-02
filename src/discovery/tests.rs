@@ -700,6 +700,7 @@ fn detect_local_test_packages_should_match_top_level_test_dirs_only() {
         fixture_groups: Vec::new(),
         split_safe: true,
         parametrize_range_hint: 0,
+        cold_cost_hint_ms: 0,
     };
     let excluded = super::detect_local_test_packages(
         root,

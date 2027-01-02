@@ -20,7 +20,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::process::{ManagedChild, TempDir};
-use crate::worker::{write_worker_script, PythonWorkerCmd};
+use crate::worker::{write_worker_script, PythonWorkerCmd, WorkerScript};
 
 /// Idle duration after which the standby pool shuts itself down automatically.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -809,7 +809,7 @@ struct PoolShared {
     root: PathBuf,
     program: PathBuf,
     prefix_args: Vec<String>,
-    script_path: PathBuf,
+    worker_script: WorkerScript,
     state: Mutex<PoolState>,
     state_cv: Condvar,
 }
@@ -866,9 +866,9 @@ impl PoolShared {
 
     fn spawn_one_standby(&self) {
         let mut cmd = Command::new(&self.program);
-        cmd.args(&self.prefix_args)
-            .arg(&self.script_path)
-            .current_dir(&self.root)
+        cmd.args(&self.prefix_args);
+        self.worker_script.apply_to_command(&mut cmd);
+        cmd.current_dir(&self.root)
             .env("PYTHONUTF8", "1")
             .env("FAST_PYTEST_POOL_STANDBY", "1")
             .stdin(Stdio::piped())
@@ -1049,7 +1049,7 @@ pub fn run_pool_daemon(raw_args: &[String]) -> Result<(), String> {
     let prefix_args = raw_args[4..].to_vec();
 
     let temp_dir = TempDir::create()?;
-    let script_path = write_worker_script(temp_dir.path())?;
+    let worker_script = write_worker_script(temp_dir.path())?;
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| format!("failed to bind standby pool listener: {e}"))?;
     listener
@@ -1068,7 +1068,7 @@ pub fn run_pool_daemon(raw_args: &[String]) -> Result<(), String> {
         root,
         program,
         prefix_args,
-        script_path,
+        worker_script,
         state: Mutex::new(PoolState {
             ready: VecDeque::new(),
             in_flight: 0,
@@ -1293,7 +1293,7 @@ mod tests {
             root: td.path().to_path_buf(),
             program: PathBuf::new(),
             prefix_args: Vec::new(),
-            script_path: PathBuf::new(),
+            worker_script: WorkerScript::default(),
             state: Mutex::new(PoolState {
                 ready: VecDeque::from([spawn_test_echo_standby()]),
                 in_flight: 0,
@@ -1369,7 +1369,7 @@ mod tests {
             root: td.path().to_path_buf(),
             program: PathBuf::new(),
             prefix_args: Vec::new(),
-            script_path: PathBuf::new(),
+            worker_script: WorkerScript::default(),
             state: Mutex::new(PoolState {
                 ready: VecDeque::from([spawn_test_echo_standby()]),
                 in_flight: 0,

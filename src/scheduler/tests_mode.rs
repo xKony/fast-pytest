@@ -39,6 +39,7 @@ fn test_file(key: &str) -> TestFile {
         fixture_groups: Vec::new(),
         split_safe: true,
         parametrize_range_hint: 0,
+        cold_cost_hint_ms: 0,
     }
 }
 
@@ -88,6 +89,7 @@ fn resolve_scheduler_mode_should_pick_static_on_cold_homogeneous_suite() {
             fixture_groups: Vec::new(),
             split_safe: true,
             parametrize_range_hint: 0,
+            cold_cost_hint_ms: 0,
         })
         .collect();
     let plan = plan_with_loads(&[0.5, 0.5], 6);
@@ -115,6 +117,7 @@ fn resolve_scheduler_mode_should_pick_dynamic_on_cold_diverse_suite() {
             fixture_groups: Vec::new(),
             split_safe: true,
             parametrize_range_hint: 0,
+            cold_cost_hint_ms: 0,
         })
         .collect();
     let plan = plan_with_loads(&[0.5, 0.5], 8);
@@ -146,6 +149,7 @@ fn resolve_scheduler_mode_should_ignore_single_file_fixture_imports_on_cold_run(
                 fixture_groups: Vec::new(),
                 split_safe: true,
                 parametrize_range_hint: 0,
+                cold_cost_hint_ms: 0,
             }
         })
         .collect();
@@ -195,6 +199,7 @@ fn resolve_scheduler_mode_should_pick_dynamic_on_cold_disjoint_import_clusters()
         fixture_groups: Vec::new(),
         split_safe: true,
         parametrize_range_hint: 0,
+        cold_cost_hint_ms: 0,
     };
     let tests = vec![
         make("tests/p1.py", "pandas"),
@@ -325,6 +330,22 @@ fn resolve_scheduler_mode_should_pick_dynamic_when_max_min_spread_exceeds_thresh
 }
 
 #[test]
+fn resolve_scheduler_mode_should_keep_static_when_tiny_shard_spread_is_below_floor() {
+    let tests: Vec<TestFile> = (0..4)
+        .map(|i| test_file(&format!("tests/test_{i}.py")))
+        .collect();
+    let mut cache = TimingCache::new();
+    for t in &tests {
+        cache.insert(t.key.clone(), 0.01);
+    }
+    // 0.05s vs 0.03s is a 1.67x ratio, but only a 20ms absolute spread — not worth dynamic overhead.
+    let plan = plan_with_loads(&[0.05, 0.03], 4);
+
+    let sel = resolve_scheduler_mode(SchedulerMode::Auto, &tests, &cache, &plan, 2);
+    assert_eq!(sel.mode, SchedulerMode::Static);
+}
+
+#[test]
 fn resolve_scheduler_mode_should_respect_explicit_override() {
     let tests = vec![test_file("tests/test_0.py")];
     let plan = plan_with_loads(&[1.0, 1.0], 4);
@@ -414,6 +435,7 @@ fn resolve_scheduler_mode_should_pick_dynamic_when_heavy_import_mix_is_skewed_wi
             test_nodes: BTreeSet::new(),
             fixture_groups: Vec::new(),
             parametrize_range_hint: 0,
+            cold_cost_hint_ms: 0,
         });
         cache.insert(key, 1.0);
     }

@@ -10,6 +10,7 @@ use crate::reports::{CoverageConfig, TestCounts};
 use crate::scheduler::SchedulerMode;
 use crate::worker::{
     pytest_cmd_extra_args, resolve_python_worker_cmd, PythonWorkerCmd, ThreadsPerWorker,
+    WorkerScript,
 };
 
 mod orchestrate;
@@ -243,6 +244,7 @@ pub struct ShardResult {
     /// fail-fast) or was aborted, so its targets' timings must be discarded.
     pub incomplete_timings: bool,
     pub file_durations: BTreeMap<String, f64>,
+    pub file_collect_durations: BTreeMap<String, f64>,
     pub test_durations: BTreeMap<String, f64>,
     pub param_durations: BTreeMap<String, f64>,
     /// Parametrized base nodes invalidated at runtime by param-set drift detection (#193).
@@ -264,6 +266,7 @@ pub struct RunSummary {
     pub outcome: RunOutcome,
     pub counts: TestCounts,
     pub updated_timings: TimingCache,
+    pub updated_file_collect_timings: TimingCache,
     pub updated_test_timings: TimingCache,
     pub updated_param_timings: TimingCache,
     /// Parametrized base nodes invalidated at runtime by param-set drift detection (#193).
@@ -279,7 +282,7 @@ pub struct RunSummary {
 /// Resolved Python interpreter and embedded plugin script for one-shot static shards.
 pub(super) struct StaticPlugin<'a> {
     pub python_cmd: &'a PythonWorkerCmd,
-    pub script_path: &'a Path,
+    pub worker_script: &'a WorkerScript,
 }
 
 /// Shared execution context passed across static shards and dynamic workers.

@@ -6,9 +6,10 @@ use std::sync::Arc;
 
 use crate::gui::classify_gui_import_target;
 
-#[cfg(test)]
-pub(crate) use lexer::for_each_logical_code_line;
-pub(crate) use lexer::{for_each_logical_code_line_with_all_strings, split_unquoted_semicolons};
+pub(crate) use lexer::{
+    for_each_logical_code_line, for_each_logical_code_line_with_all_strings,
+    split_unquoted_semicolons,
+};
 pub use stdlib::is_stdlib;
 
 /// Canonical Python module path derived from a normalized relative `.py` file key.

@@ -134,6 +134,7 @@ pub(crate) struct TimingPayload {
     pub collection_secs: f64,
     pub counts: Option<TestCounts>,
     pub file_durations: BTreeMap<String, f64>,
+    pub mod_collect_durations: BTreeMap<String, f64>,
     pub test_durations: BTreeMap<String, f64>,
     pub param_durations: BTreeMap<String, f64>,
     pub invalidated_param_bases: BTreeSet<String>,
@@ -170,6 +171,7 @@ pub(super) struct DonePayload {
     pub(super) collection_secs: f64,
     pub(super) counts: Option<TestCounts>,
     pub(super) file_durations: BTreeMap<String, f64>,
+    pub(super) mod_collect_durations: BTreeMap<String, f64>,
     pub(super) test_durations: BTreeMap<String, f64>,
     pub(super) param_durations: BTreeMap<String, f64>,
     pub(super) invalidated_param_bases: BTreeSet<String>,
@@ -229,6 +231,7 @@ pub(super) fn parse_done_line(line: &str) -> Option<DonePayload> {
         collection_secs: timing.collection_secs,
         counts: timing.counts,
         file_durations: timing.file_durations,
+        mod_collect_durations: timing.mod_collect_durations,
         test_durations: timing.test_durations,
         param_durations: timing.param_durations,
         invalidated_param_bases: timing.invalidated_param_bases,
@@ -268,6 +271,9 @@ pub(crate) fn parse_timing_payload_json(json: &str) -> Option<TimingPayload> {
             }
             "f" => {
                 out.file_durations = parser.parse_f64_map()?;
+            }
+            "mc" => {
+                out.mod_collect_durations = parser.parse_f64_map()?;
             }
             "t" => {
                 out.test_durations = parser.parse_f64_map()?;

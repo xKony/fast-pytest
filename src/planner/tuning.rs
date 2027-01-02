@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use crate::cache::{
-    cached_base_collection, cached_import_costs, cached_startup_overhead, cached_worker_startup,
-    TimingCache,
+    cached_base_collection, cached_import_costs, cached_median_file_collect_secs,
+    cached_startup_overhead, cached_worker_startup, TimingCache,
 };
 use crate::discovery::TestFile;
 
@@ -12,8 +12,8 @@ use super::intern::{
 };
 use super::packing::{score_work_units_interned, PackScratch};
 use super::{
-    estimate_file_duration, split_cutoff_secs, verified_split_candidate, FileProfile, JobsSource,
-    SplitCandidate, SplitOptions, WorkerSelection,
+    estimate_file_duration_with_collect, split_cutoff_secs, verified_split_candidate, FileProfile,
+    JobsSource, SplitCandidate, SplitOptions, WorkerSelection,
 };
 
 /// Fallback per-worker startup overhead (seconds) when the cache does not yet record
@@ -21,10 +21,39 @@ use super::{
 pub(super) const DEFAULT_WINDOWS_STARTUP_SECS: f64 = 0.60;
 const DEFAULT_UNIX_STARTUP_SECS: f64 = 0.35;
 
-/// Additional fractional startup/contention cost per extra concurrent worker.
-/// Windows process spawning and AV/import-lock contention is heavier than Unix.
-const WINDOWS_CONTENTION_FACTOR: f64 = 0.35;
-const UNIX_CONTENTION_FACTOR: f64 = 0.20;
+/// Additional fractional startup/contention cost per extra concurrent worker up to
+/// physical core saturation. Python workers spawn concurrently across cores, so marginal
+/// per-worker spawn contention is modest until logical SMT threads begin contending (#237).
+const WINDOWS_CONTENTION_FACTOR: f64 = 0.14;
+const UNIX_CONTENTION_FACTOR: f64 = 0.08;
+
+/// Fractional disk/import-lock contention applied to duplicated third-party library
+/// imports across concurrent workers (distinct from `max_projected`, which already
+/// includes each worker's own cold import time).
+const WINDOWS_IMPORT_CONTENTION_FACTOR: f64 = 0.08;
+const UNIX_IMPORT_CONTENTION_FACTOR: f64 = 0.05;
+
+/// Multiplier applied to marginal worker spawn contention beyond the estimated physical
+/// core count (`core_cap / 2` on 8+ logical-core hosts), modeling SMT/hyperthread
+/// oversubscription observed empirically at `p > physical_cores`.
+const SMT_CONTENTION_MULTIPLIER: f64 = 1.5;
+
+/// Estimate the physical-core inflection point from logical core count.
+fn physical_core_threshold(core_cap: usize) -> usize {
+    if core_cap >= 8 {
+        core_cap.div_ceil(2)
+    } else {
+        core_cap.max(1)
+    }
+}
+
+/// Effective marginal worker count above 1 for spawn contention, weighting workers
+/// beyond `phys_threshold` by [`SMT_CONTENTION_MULTIPLIER`].
+fn effective_contention_workers(workers: usize, phys_threshold: usize) -> f64 {
+    let extra_phys = workers.min(phys_threshold).saturating_sub(1) as f64;
+    let extra_smt = workers.saturating_sub(phys_threshold) as f64;
+    extra_phys + extra_smt * SMT_CONTENTION_MULTIPLIER
+}
 
 /// Minimum percentage of non-ubiquitous imports with cached costs required to enable
 /// the per-library import-cost auto-tuning model.
@@ -212,6 +241,12 @@ pub(super) fn choose_worker_count_internal_with_mode<'a>(
     } else {
         UNIX_CONTENTION_FACTOR
     };
+    let import_contention_factor = if is_windows {
+        WINDOWS_IMPORT_CONTENTION_FACTOR
+    } else {
+        UNIX_IMPORT_CONTENTION_FACTOR
+    };
+    let phys_threshold = physical_core_threshold(core_cap);
 
     let import_costs = cached_import_costs(cache);
     let excluded_libs = root
@@ -246,6 +281,8 @@ pub(super) fn choose_worker_count_internal_with_mode<'a>(
                 base_collection,
                 spawn_base,
                 contention,
+                import_contention_factor,
+                phys_threshold,
             },
             max_workers,
             max_work_units,
@@ -259,6 +296,7 @@ pub(super) fn choose_worker_count_internal_with_mode<'a>(
             worker_startup,
             collection_overhead,
             contention,
+            phys_threshold,
         };
         let p1_time = predicted_wall_time(1, total_est, unsplit_t_max, overhead);
         let (best_p, best_time) = tune_with_constant_overhead(
@@ -302,10 +340,11 @@ fn collect_file_profiles<'a>(
 ) -> CollectedProfiles<'a> {
     let mut total_est = 0.0_f64;
     let mut unsplit_t_max = 0.0_f64;
+    let fallback_collect_secs = cached_median_file_collect_secs(cache);
     let file_ests: Vec<f64> = parallel_tests
         .iter()
         .map(|test| {
-            let est = estimate_file_duration(test, cache);
+            let est = estimate_file_duration_with_collect(test, cache, fallback_collect_secs);
             total_est += est;
             unsplit_t_max = unsplit_t_max.max(est);
             est
@@ -392,6 +431,8 @@ struct ImportCostEvaluator<'a> {
     base_collection: f64,
     spawn_base: f64,
     contention: f64,
+    import_contention_factor: f64,
+    phys_threshold: usize,
 }
 
 impl<'a> ImportCostEvaluator<'a> {
@@ -449,8 +490,9 @@ impl<'a> ImportCostEvaluator<'a> {
         }
         let summary = score_work_units_interned(self.ctx, units_p, p, scratch);
         let dup_import_secs = (summary.total_bucket_imports - self.unique_import_secs).max(0.0);
-        let spawn_cost = self.spawn_base * (1.0 + self.contention * (p - 1) as f64);
-        let import_contention = dup_import_secs * self.contention;
+        let eff_extra = effective_contention_workers(p, self.phys_threshold);
+        let spawn_cost = self.spawn_base * (1.0 + self.contention * eff_extra);
+        let import_contention = dup_import_secs * self.import_contention_factor;
         let pred = summary.max_projected + self.base_collection + spawn_cost + import_contention;
         Some((
             pred,
@@ -628,6 +670,7 @@ struct OverheadModel {
     worker_startup: f64,
     collection_overhead: f64,
     contention: f64,
+    phys_threshold: usize,
 }
 
 fn tune_with_constant_overhead(
@@ -700,7 +743,8 @@ pub(super) fn resolve_overhead_model(cache: &TimingCache, is_windows: bool) -> (
 
 fn predicted_wall_time(workers: usize, total_est: f64, t_max: f64, overhead: OverheadModel) -> f64 {
     let parallel_work = t_max.max(total_est / workers as f64);
-    let startup_cost = overhead.worker_startup * (1.0 + overhead.contention * (workers - 1) as f64);
+    let eff_extra = effective_contention_workers(workers, overhead.phys_threshold);
+    let startup_cost = overhead.worker_startup * (1.0 + overhead.contention * eff_extra);
     parallel_work + startup_cost + overhead.collection_overhead
 }
 
@@ -721,6 +765,7 @@ pub(super) fn predicted_wall_time_parts(
             worker_startup,
             collection_overhead,
             contention: contention_factor,
+            phys_threshold: workers.max(1),
         },
     )
 }

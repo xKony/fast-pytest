@@ -36,6 +36,10 @@ pub const WORKER_STARTUP_KEY: &str = "__meta__/worker_startup_secs";
 /// stored as `__meta__/import_cost/<library>`.
 pub const IMPORT_COST_PREFIX: &str = "__meta__/import_cost/";
 
+/// Reserved cache key prefix for per-file non-shared module import/parse/collect
+/// durations (seconds), stored as `__meta__/file_collect/<file>` (#235).
+pub const FILE_COLLECT_PREFIX: &str = "__meta__/file_collect/";
+
 /// Reserved cache key prefix for slow parametrized test instance durations (seconds),
 /// stored as `__param__/<file>::<test>[<param>]` so base-node exact matching stays untouched.
 pub const PARAM_DURATION_PREFIX: &str = "__param__/";
@@ -320,6 +324,55 @@ pub fn merge_param_timings(
     for file_key in touched_files {
         if !has_cached_param_durations_for_file(cache, file_key) {
             cache.remove(&format!("{PARAM_FILE_FP_PREFIX}{file_key}"));
+        }
+    }
+}
+
+/// Return cached per-file non-shared module import/collect duration (seconds) for
+/// `file_key`, if present and valid.
+pub fn cached_file_collect_secs(cache: &TimingCache, file_key: &str) -> Option<f64> {
+    let key = format!("{FILE_COLLECT_PREFIX}{file_key}");
+    cache
+        .get(&key)
+        .copied()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+/// Return the median cached per-file collect duration across the suite (seconds), or
+/// `0.0` when no per-file collect measurements are cached. Used as the fallback for files
+/// whose module-import measurement always coincided with a shared library's first import.
+pub fn cached_median_file_collect_secs(cache: &TimingCache) -> f64 {
+    let mut vals: Vec<f64> = cache
+        .range::<str, _>((
+            std::ops::Bound::Included(FILE_COLLECT_PREFIX),
+            std::ops::Bound::Unbounded,
+        ))
+        .take_while(|(k, _)| k.starts_with(FILE_COLLECT_PREFIX))
+        .filter_map(|(_, &v)| (v.is_finite() && v >= 0.0).then_some(v))
+        .collect();
+    if vals.is_empty() {
+        return 0.0;
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let mid = vals.len() / 2;
+    if vals.len() % 2 == 1 {
+        vals[mid]
+    } else {
+        (vals[mid - 1] + vals[mid]) * 0.5
+    }
+}
+
+/// Merge observed clean per-file module collect durations into `cache` under
+/// [`FILE_COLLECT_PREFIX`] using EMA smoothing.
+pub fn merge_file_collect_timings(
+    cache: &mut TimingCache,
+    file_collect_durations: &BTreeMap<String, f64>,
+) {
+    for (file_key, &secs) in file_collect_durations {
+        if secs.is_finite() && secs >= 0.0 {
+            let clamped = secs.clamp(0.0, MAX_STARTUP_OVERHEAD_SECS);
+            let key = format!("{FILE_COLLECT_PREFIX}{file_key}");
+            insert_ema(cache, &key, clamped);
         }
     }
 }
@@ -1042,5 +1095,29 @@ mod tests {
             "tests/test_param.py",
             src
         ));
+    }
+
+    #[test]
+    fn merge_file_collect_timings_should_ema_smooth_and_compute_median() {
+        let mut cache = TimingCache::new();
+        assert_eq!(cached_median_file_collect_secs(&cache), 0.0);
+
+        merge_file_collect_timings(
+            &mut cache,
+            &BTreeMap::from([
+                ("tests/test_a.py".to_string(), 0.02),
+                ("tests/test_b.py".to_string(), 0.06),
+                ("tests/test_c.py".to_string(), 0.10),
+            ]),
+        );
+        assert!((cached_file_collect_secs(&cache, "tests/test_b.py").unwrap() - 0.06).abs() < 1e-9);
+        assert!((cached_median_file_collect_secs(&cache) - 0.06).abs() < 1e-9);
+
+        // EMA (alpha = 0.5): 0.5 * 0.06 + 0.5 * 0.14 = 0.10
+        merge_file_collect_timings(
+            &mut cache,
+            &BTreeMap::from([("tests/test_b.py".to_string(), 0.14)]),
+        );
+        assert!((cached_file_collect_secs(&cache, "tests/test_b.py").unwrap() - 0.10).abs() < 1e-9);
     }
 }

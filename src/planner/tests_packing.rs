@@ -531,3 +531,57 @@ fn build_plan_should_sort_split_node_ids_lexicographically_within_static_shard()
         plan.parallel_buckets
     );
 }
+
+#[test]
+fn build_plan_should_account_for_per_file_collect_cost_and_water_fill_past_outliers() {
+    let mut tests = Vec::new();
+    let mut cache = TimingCache::new();
+    // One unsplit slow outlier plus 16 fast files sharing ubiquitous `rich` and tiny
+    // `markdown_it` import cost, with per-file collect cost recorded on fast files.
+    tests.push(make_test(
+        "tests/test_live.py",
+        &["rich", "markdown_it"],
+        "",
+        false,
+    ));
+    cache.insert("tests/test_live.py".to_string(), 2.0);
+    for i in 0..16 {
+        let key = format!("tests/test_small_{i:02}.py");
+        let imps: &[&str] = if i < 12 {
+            &["rich", "markdown_it"]
+        } else {
+            &["rich"]
+        };
+        tests.push(make_test(&key, imps, "", false));
+        cache.insert(key.clone(), 0.01);
+        // Heavy per-file collect cost on half the files, light on the rest.
+        cache.insert(
+            format!("{}{key}", crate::cache::FILE_COLLECT_PREFIX),
+            if i % 2 == 0 { 0.08 } else { 0.01 },
+        );
+    }
+    cache.insert(format!("{IMPORT_COST_PREFIX}markdown_it"), 0.02);
+
+    let plan = build_plan(&tests, &cache, 5);
+    assert_eq!(plan.parallel_buckets.len(), 5);
+    // Bucket 0 gets the 2.0s outlier; the remaining 4 buckets should be tightly balanced
+    // across the 16 fast files instead of cramming 12 files into 2 buckets and starving the rest.
+    let non_outlier: Vec<&Bucket> = plan
+        .parallel_buckets
+        .iter()
+        .filter(|b| !b.files.iter().any(|f| f == "tests/test_live.py"))
+        .collect();
+    assert_eq!(non_outlier.len(), 4);
+    let max_est = non_outlier
+        .iter()
+        .map(|b| b.estimated_secs)
+        .fold(0.0_f64, f64::max);
+    let min_est = non_outlier
+        .iter()
+        .map(|b| b.estimated_secs)
+        .fold(f64::INFINITY, f64::min);
+    assert!(
+        max_est - min_est < 0.15,
+        "expected tight balance across non-outlier buckets: {non_outlier:?}"
+    );
+}
